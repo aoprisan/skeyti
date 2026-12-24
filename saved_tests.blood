@@ -1,0 +1,216 @@
+/// Saving and restoring a session: the bytes hold everything that matters, and bad bytes give an
+/// error.
+namespace skeyti.tests
+
+fn saved_options(id: str, clean: bool) -> skeyti.Options {
+    skeyti.Options {
+        connect: skeyti.Connect { client_id: id.clone(), clean_session: clean, username: .Some("USERNAME"), password: .Some(std.bytes.of_str("PASSWORD")) },
+        window: 4,
+    }
+}
+
+/// A session after `steps` random calls and packets, not all of them welcome.
+fn wander(mut t: std.Tape, steps: u64) -> skeyti.Session fails { skeyti.EncodeError } {
+    let s = skeyti.Session.new(saved_options("c", false))?
+    for _ in 0..steps {
+        let id = skeyti.PacketId((t.pick(5) + 1).to_u16())
+        match t.pick(12) {
+            0 | 1 => {
+                let m = skeyti.Message { topic: gen_topic(mut t), payload: t.bytes(20), qos: skeyti.Qos((t.pick(2) + 1).to_u8()), retain: t.bool() }
+                try { let _ = s.publish(m)?; () } catch { _ => () }
+            },
+            2 => { let _ = s.take_event(); () },
+            3 => { let _ = s.take_packet(0); () },
+            4 => s.disconnected(.ServerClosed),
+            5 | 6 => if !s.is_online() {
+                s.connected(0)
+                let _ = give(mut s, .ConnAck(.Accepted(t.bool())))
+            },
+            7 => { let _ = give(mut s, .PubAck(id)); () },
+            8 => { let _ = give(mut s, .PubRec(id)); () },
+            9 => { let _ = give(mut s, .PubComp(id)); () },
+            10 => { let _ = give(mut s, .PubRel(id)); () },
+            _ => { let _ = give(mut s, .Publish(gen_publish(mut t))); () },
+        }
+    }
+    s
+}
+
+/// How restoring `b` fails, or `None`.
+fn refusal(b: Vec<u8>, id: str) -> Option<skeyti.RestoreError> {
+    try { let _ = skeyti.Session.restore(saved_options(id, false), b)?; .None } catch {
+        skeyti.RestoreError.Damaged => .Some(.Damaged),
+        skeyti.RestoreError.OtherVersion { found } => .Some(.OtherVersion(found)),
+        skeyti.RestoreError.OtherClient => .Some(.OtherClient),
+        _ => .None,
+    }
+}
+
+fn put_sum(mut b: Vec<u8>) {
+    let end = b.len() - 4
+    let sum = std.hash.crc32(b.view_of()[0..end])
+    b.truncate(end)
+    b.push_u32_be(sum)
+}
+
+test "restoring gives a session that saves the same bytes" {
+    verify.property(seed: 1, trials: 400) { mut t =>
+        try {
+            let s = wander(mut t, 40)?
+            let b = s.save()
+            let again = skeyti.Session.restore(saved_options("c", false), b)?
+            again.save() == b && !again.needs_save()
+        } catch { _ => false }
+    }
+}
+
+test "a session says it needs saving whenever the bytes changed and the packet depends on it" {
+    // Whatever a packet promises is in the bytes: no save is asked for only when they are the same,
+    // apart from an event struck off that may come twice, and a doubt with nothing to doubt.
+    verify.property(seed: 2, trials: 400) { mut t =>
+        try {
+            let s = wander(mut t, 30)?
+            s.mark_saved()
+            let before = s.save()
+            let id = skeyti.PacketId((t.pick(5) + 1).to_u16())
+            let answers: [skeyti.Packet; 5] = [.PubAck(id), .PubRec(id), .PubComp(id), .PubRel(id), publish_of("t", .ExactlyOnce { id, dup: false })]
+            let _ = give(mut s, answers[t.pick(5)])
+            s.needs_save() || s.save() == before
+        } catch { _ => false }
+    }
+}
+
+test "damaged bytes give an error" {
+    verify.property(seed: 3, trials: 400) { mut t =>
+        try {
+            let b = wander(mut t, 30)?.save()
+            let at = t.pick(b.len())
+            if t.bool() { b.truncate(at) } else { b[at] = b[at] ^ (t.pick(255) + 1).to_u8() }
+            refusal(b, "c").is_some()
+        } catch { _ => false }
+    }
+}
+
+test "damage under a matching checksum never traps" {
+    verify.property(seed: 4, trials: 1500) { mut t =>
+        try {
+            let b = wander(mut t, 30)?.save()
+            for _ in 0..t.pick(4) + 1 {
+                let at = 7 + t.pick(b.len() - 11)
+                b[at] = if t.bool() { 0xFF } else { t.pick(256).to_u8() }
+            }
+            put_sum(mut b)
+            // Refused, or a session that works and saves what it was given.
+            let s: Option<skeyti.Session> = try { .Some(skeyti.Session.restore(saved_options("c", false), b)?) } catch { _ => .None }
+            match move s {
+                .None => true,
+                .Some(x) => {
+                    x.connected(0)
+                    let _ = give(mut x, .ConnAck(.Accepted(true)))
+                    for p in sent(mut x) { let _ = wire(p) }
+                    true
+                },
+            }
+        } catch { _ => false }
+    }
+}
+
+test "the saved form, byte by byte" {
+    let s = skeyti.Session.new(saved_options("c", false))?
+    let t = s.publish(skeyti.Message { topic: "a", payload: [7], qos: 2, retain: true })?
+    assert t.number() == 1
+    let want: Vec<u8> = std.bytes.of_str("SKEYTI")
+    want.push_bytes([1u8, 0, 1, 'c', 0])
+    want.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 2, 0, 1])                                     // next ticket, next identifier
+    want.push_bytes([0u8, 0, 0, 0])                                                       // in flight
+    want.push_bytes([0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 1, 'a', 0, 0, 0, 1, 7]) // queued
+    want.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0])                                           // held, events
+    want.push_bytes([0u8, 0, 0, 0])
+    put_sum(mut want)
+    assert s.save() == want
+}
+
+test "neither the user name nor the password is saved" {
+    let s = wander(mut std.tape.fresh(5), 60)?
+    let text = std.text.from_utf8_lossy(s.save())
+    assert !text.contains("USERNAME")
+    assert !text.contains("PASSWORD")
+}
+
+test "another client identifier and another version are refused" {
+    let b = skeyti.Session.new(saved_options("c", false))?.save()
+    assert refusal(b, "c") == .None
+    assert refusal(b, "d") == .Some(.OtherClient)
+    assert refusal([], "c") == .Some(.Damaged)
+    b[6] = 9
+    assert refusal(b, "c") == .Some(.OtherVersion(9))
+}
+
+test "4.4 after a restart a QoS 2 publish goes on at its stage" {
+    let s = online(false)?
+    let a = s.publish(msg("a", 2))?
+    let b = s.publish(msg("b", 2))?
+    assert give(mut s, .PubRec(1)) == .None
+    let back = skeyti.Session.restore(options(false), s.save())?
+    assert back.unfinished() == 2
+    back.connected(0)
+    assert sent(mut back).len() == 1
+    assert give(mut back, .ConnAck(.Accepted(true))) == .None
+    assert sent(mut back) == [skeyti.Packet.PubRel(1), publish_of("b", .ExactlyOnce { id: 2, dup: true })]
+    assert give(mut back, .PubComp(1)) == .None
+    assert give(mut back, .PubRec(2)) == .None
+    assert give(mut back, .PubComp(2)) == .None
+    assert events(mut back) == [
+        skeyti.Event.Connected(true), .Published { ticket: a, outcome: .Acknowledged }, .Published { ticket: b, outcome: .Acknowledged },
+    ]
+}
+
+test "4.3.3 after a restart a QoS 2 message is not delivered again" {
+    let s = online(false)?
+    assert give(mut s, publish_of("a", .ExactlyOnce { id: 9, dup: false })) == .None
+    assert events(mut s).len() == 1
+    let back = skeyti.Session.restore(options(false), s.save())?
+    back.connected(0)
+    assert give(mut back, .ConnAck(.Accepted(true))) == .None
+    assert give(mut back, publish_of("a", .ExactlyOnce { id: 9, dup: true })) == .None
+    assert events(mut back) == [skeyti.Event.Connected(true)]
+}
+
+test "a message the application had not finished with comes again after a restart, marked" {
+    let s = online(false)?
+    assert give(mut s, publish_of("a", .ExactlyOnce { id: 9, dup: false })) == .None
+    let disk = s.save()
+    s.mark_saved()
+    assert events(mut s) == [skeyti.Event.Received { message: msg("a", 2), dup: false }]
+    assert s.needs_save()
+    let back = skeyti.Session.restore(options(false), disk)?
+    assert events(mut back) == [skeyti.Event.Received { message: msg("a", 2), dup: true }]
+}
+
+test "a crash between CONNECT and CONNACK leaves a doubt (ADR 0004)" {
+    let s = online(false)?
+    let t = s.publish(msg("a", 2))?
+    s.disconnected(.ServerClosed)
+    s.mark_saved()
+    s.connected(0)
+    assert s.needs_save()
+    let back = skeyti.Session.restore(options(false), s.save())?
+    back.connected(0)
+    assert sent(mut back).len() == 1
+    assert give(mut back, .ConnAck(.Accepted(true))) == .None
+    assert events(mut back) == [skeyti.Event.Connected(true), .Published { ticket: t, outcome: .Unknown }]
+}
+
+test "a clean session does not outlive the process, but what was queued does" {
+    let s = online(true)?
+    let tickets: Vec<skeyti.Ticket> = []
+    for _ in 0..3 { tickets.push(s.publish(msg("a", 2))?) }
+    let disk = s.save()
+    for clean in [true, false] {
+        let back = skeyti.Session.restore(options(clean), disk)?
+        assert events(mut back) == [
+            skeyti.Event.Published { ticket: tickets[0], outcome: .Unknown }, .Published { ticket: tickets[1], outcome: .Unknown },
+        ]
+        assert back.unfinished() == 1
+    }
+}

@@ -1,0 +1,197 @@
+/// A session as bytes and back. Pure, like the session itself.
+///
+/// The form, integers big-endian: "SKEYTI", version, client identifier, flags (1 clean session,
+/// 2 in doubt), next ticket, next identifier, then four lists, each a u32 count and its items:
+/// publishes in flight, queued publishes, QoS 2 identifiers held, events not taken yet. A CRC-32 of
+/// everything before it ends the file.
+namespace skeyti
+
+priv const SAVED_VERSION: u8 = 1
+
+/// Why saved bytes cannot be used.
+@derive(Copy, Eq, Show)
+pub enum RestoreError {
+    /// Not a saved session, or not a whole one.
+    Damaged,
+    /// Written by a version of this package with another form.
+    OtherVersion { found: u8 },
+    /// Saved under another client identifier.
+    OtherClient,
+}
+
+/// Whether `e` has to outlive the process: a message the server was told we have, or an outcome.
+priv fn is_kept(e: Event) -> bool {
+    match e {
+        .Received { message, .. } => message.qos > 0,
+        .Published { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn put_bool(mut out: Vec<u8>, b: bool) { out.push(if b { 1 } else { 0 }) }
+
+priv fn put_message(mut out: Vec<u8>, m: Message) {
+    let qos: u8 = m.qos
+    out.push(qos)
+    put_bool(mut out, m.retain)
+    put_text(mut out, m.topic)
+    out.push_u32_be(m.payload.len().to_u32())
+    out.push_bytes(m.payload)
+}
+
+/// Everything a later process needs to go on: unfinished publishes, the QoS 2 identifiers held, and
+/// messages and outcomes the application has not taken. No user name, no password, no will. The
+/// payloads are in there in the clear.
+pub fn Session.save(s: Session) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("SKEYTI")
+    out.push(SAVED_VERSION)
+    put_text(mut out, s.options.connect.client_id)
+    // Saved before CONNECT goes out, and true from then until CONNACK is saved.
+    let in_doubt = s.in_doubt || s.phase is .Connecting { .. }
+    out.push((if s.options.connect.clean_session { 1u8 } else { 0u8 }) + (if in_doubt { 2u8 } else { 0u8 }))
+    out.push_u64_be(s.next_ticket)
+    out.push_u16_be(s.next_id)
+    out.push_u32_be(s.outgoing.len().to_u32())
+    for o in s.outgoing {
+        out.push_u64_be(o.ticket.n)
+        out.push_u16_be(o.id)
+        put_bool(mut out, o.stage is .Released)
+        put_message(mut out, o.message)
+    }
+    out.push_u32_be(s.queue.items.len().to_u32())
+    for i in 0..s.queue.items.len() {
+        let .Some(q) = s.queue.items.get(i) else { break }
+        out.push_u64_be(q.ticket.n)
+        put_message(mut out, q.message)
+    }
+    out.push_u32_be(s.incoming.len().to_u32())
+    for h in s.incoming {
+        out.push_u16_be(h.id)
+        put_bool(mut out, h.stale)
+    }
+    let kept: u32 = 0
+    for i in 0..s.events.items.len() { if s.events.items.get(i) is .Some(e) && is_kept(e) { kept = kept + 1 } }
+    out.push_u32_be(kept)
+    for i in 0..s.events.items.len() {
+        let .Some(e) = s.events.items.get(i) else { break }
+        match e {
+            .Published { ticket, outcome } => {
+                out.push(match outcome { .Acknowledged => 1, .Unknown => 2, .NotSent => 3 })
+                out.push_u64_be(ticket.n)
+            },
+            .Received { message, .. } => if message.qos > 0 {
+                out.push(0)
+                put_message(mut out, message)
+            },
+            _ => (),
+        }
+    }
+    let sum = std.hash.crc32(out)
+    out.push_u32_be(sum)
+    out
+}
+
+priv fn get_u32(mut r: std.bytes.Reader) -> u32 fails { DecodeError } {
+    let .Some(n) = r.u32_be() else { fail DecodeError.Truncated }
+    n
+}
+
+priv fn get_bool(mut r: std.bytes.Reader) -> bool fails { DecodeError } {
+    match get_u8(mut r)? { 0 => false, 1 => true, _ => fail DecodeError.BadLength }
+}
+
+/// A ticket below `next`, the first number not given out.
+priv fn get_ticket(mut r: std.bytes.Reader, next: u64) -> Ticket fails { DecodeError } {
+    let .Some(n) = r.u64_be() else { fail DecodeError.Truncated }
+    if n == 0 || n >= next { fail DecodeError.BadLength }
+    Ticket { n }
+}
+
+/// A message at QoS 1 or 2: nothing else is ever saved.
+priv fn get_message(mut r: std.bytes.Reader) -> Message fails { DecodeError } {
+    let qos = get_qos(get_u8(mut r)?)?
+    if qos == 0 { fail DecodeError.BadQos }
+    let retain = get_bool(mut r)?
+    let topic = get_topic(mut r)?
+    let n = get_u32(mut r)?
+    if topic.len() + 4 + n.to_u64() > MAX_REMAINING { fail DecodeError.BadLength }
+    let .Some(b) = r.take(n.to_u64()) else { fail DecodeError.Truncated }
+    Message { topic, payload: b.to_vec(), qos, retain }
+}
+
+/// Reads the lists into `s`. No count is trusted: each item has to be there to be stored.
+priv fn read_lists(mut s: Session, mut r: std.bytes.Reader) fails { DecodeError } {
+    let .Some(next) = r.u64_be() else { fail DecodeError.Truncated }
+    if next == 0 { fail DecodeError.BadLength }
+    s.next_ticket = next
+    let next_id: u16 = get_id(mut r)?
+    s.next_id = next_id
+    let flying = get_u32(mut r)?
+    if flying > 1024 { fail DecodeError.BadLength }
+    for _ in 0..flying {
+        let ticket = get_ticket(mut r, next)?
+        let id = get_id(mut r)?
+        let released = get_bool(mut r)?
+        let message = get_message(mut r)?
+        let used = s.outgoing.find_index { o => o.id == id }.is_some()
+        if used || (released && message.qos != 2) { fail DecodeError.BadLength }
+        s.outgoing.push(Outgoing { ticket, id, stage: if released { .Released } else { .Sent }, message })
+    }
+    let waiting = get_u32(mut r)?
+    for _ in 0..waiting {
+        let ticket = get_ticket(mut r, next)?
+        s.queue.items.push_back(Queued { ticket, message: get_message(mut r)? })
+    }
+    let held = get_u32(mut r)?
+    if held > 65535 { fail DecodeError.BadLength }
+    for _ in 0..held {
+        let id = get_id(mut r)?
+        s.incoming.push(Held { id, stale: get_bool(mut r)? })
+    }
+    s.open = s.outgoing.len() + s.queue.items.len()
+    let kept = get_u32(mut r)?
+    for _ in 0..kept {
+        let kind = get_u8(mut r)?
+        if kind == 0 {
+            // The last process may have shown it to the application and not lived to save that.
+            s.events.items.push_back(.Received { message: get_message(mut r)?, dup: true })
+        } else {
+            let outcome: Outcome = match kind { 1 => .Acknowledged, 2 => .Unknown, 3 => .NotSent, _ => fail DecodeError.BadLength }
+            s.events.items.push_back(.Published { ticket: get_ticket(mut r, next)?, outcome })
+            s.open = s.open + 1
+        }
+    }
+    if !r.is_empty() { fail DecodeError.TrailingBytes }
+}
+
+/// The session that `Session.save` wrote, offline, as if its connection had just been lost. The
+/// window, queue length and timeouts may differ from last time; the client identifier may not, and
+/// the server must be the same one, which nothing here can check. If either run asked for a clean
+/// session, what was in flight is reported as `Unknown`.
+pub fn Session.restore(move options: Options, saved: Vec<u8>) -> Session fails { EncodeError, RestoreError } {
+    let s = Session.new(move options)?
+    if saved.len() < 11 { fail RestoreError.Damaged }
+    let r = std.bytes.Reader.new(saved)
+    let named = if r.take(6) is .Some(name) { name == std.bytes.of_str("SKEYTI").view_of() } else { false }
+    if !named { fail RestoreError.Damaged }
+    let version = r.u8() ?? 0
+    if version != SAVED_VERSION { fail RestoreError.OtherVersion { found: version } }
+    let end = saved.len() - 4
+    let tail = std.bytes.Reader.new(saved.view_of()[end..saved.len()])
+    if tail.u32_be() != .Some(std.hash.crc32(saved.view_of()[0..end])) { fail RestoreError.Damaged }
+    let body = std.bytes.Reader.new(saved.view_of()[7..end])
+    let clean = s.options.connect.clean_session
+    let same = try {
+        let id = get_text(mut body)?
+        let flags = get_u8(mut body)?
+        if flags > 3 { fail DecodeError.BadLength }
+        clean = clean || flags % 2 == 1
+        s.in_doubt = flags >= 2
+        read_lists(mut s, mut body)?
+        id == s.options.connect.client_id
+    } catch { _ => fail RestoreError.Damaged }
+    if !same { fail RestoreError.OtherClient }
+    if clean { end_session(mut s) }
+    s
+}

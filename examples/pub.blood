@@ -5,8 +5,8 @@
 namespace examples.pub_cli
 
 fn publish(at: std.sys.SocketAddr, m: skeyti.Message) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio }
-    fails { skeyti.EncodeError, std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
 {
     let c = examples.connect(at, "", true)?
     let end = std.sys.Clock.now() + 30 * skeyti.SECOND
@@ -32,7 +32,7 @@ fn publish(at: std.sys.SocketAddr, m: skeyti.Message) -> u8
     status
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, skeyti.Store } {
     let a = std.os.args()
     if a.len() == 3 || a.len() == 4 {
         let level = if a.len() == 4 { a[3].clone() } else { "0" }
@@ -41,7 +41,8 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.En
                 publish(at, skeyti.Message { topic: a[1].clone(), payload: std.bytes.of_str(a[2]), qos })?
             } catch {
                 std.sys.IoError { kind, .. } => { examples.complain("pub: ${kind.message()}"); 1 },
-                e => { examples.complain("pub: $e"); 1 },
+                skeyti.RestoreError.Damaged | skeyti.RestoreError.OtherClient | skeyti.RestoreError.OtherVersion { .. } => { examples.complain("pub: the saved session cannot be used"); 1 },
+                _ => { examples.complain("pub: these options cannot be sent"); 1 },
             }
         }
     }

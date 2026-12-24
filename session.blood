@@ -46,6 +46,10 @@ impl Show for Message {
 @derive(Copy, Eq, Hash, Show)
 pub struct Ticket { priv n: u64 }
 
+/// The number behind the ticket, for a program that writes it down. A publish keeps its ticket
+/// across a restart when the session is saved.
+pub fn Ticket.number(t: Ticket) -> u64 { t.n }
+
 /// How a QoS 1 or 2 publish ended.
 @derive(Copy, Eq, Hash, Show)
 pub enum Outcome {
@@ -74,13 +78,16 @@ pub enum Down {
     Malformed { error: DecodeError },
     /// The server sent a packet it may not send at that point.
     Protocol { error: ProtocolError },
+    /// The session could not be saved, so the client stopped talking before it said anything it might
+    /// not remember. It tries again by itself.
+    Storage { kind: std.sys.IoKind },
 }
 
 impl Hash for Down {
     fn hash(x: Self) -> u64 {
         match x {
             .Asked => 0, .ServerClosed => 1, .Network(_) => 2, .NoReply => 3,
-            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6,
+            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6, .Storage(_) => 7,
         }
     }
 }
@@ -95,6 +102,7 @@ impl Show for Down {
             .Refused(why) => s.push("Refused { $why }"),
             .Malformed(error) => s.push("Malformed { $error }"),
             .Protocol(error) => s.push("Protocol { $error }"),
+            .Storage(kind) => s.push("Storage { ${kind.message()} }"),
         }
     }
 }
@@ -107,7 +115,8 @@ pub enum Event {
     /// The connection is gone, or an attempt to make one failed.
     Disconnected { why: Down },
     /// A message from the server. `dup` on QoS 1 means it may have been delivered before; QoS 2 is
-    /// delivered once within a session.
+    /// delivered once within a session. After `Session.restore`, a message at either QoS that the last
+    /// process may have been handling when it stopped comes again, with `dup` set.
     Received { message: Message, dup: bool },
     /// The end of a QoS 1 or 2 publish. A QoS 0 publish has no event: nobody learns what became of it.
     Published { ticket: Ticket, outcome: Outcome },
@@ -206,6 +215,8 @@ pub struct Session {
     /// A CONNECT went out and no CONNACK came back. The server may have started a new session for it,
     /// and the next `session_present` would then speak of that one, not of ours.
     priv in_doubt: bool,
+    /// Something `save` writes has changed since `mark_saved`.
+    priv unsaved: bool,
 }
 
 /// Fails when `options.connect` cannot be sent.
@@ -215,7 +226,7 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
         outgoing: [], queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
-        last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false,
+        last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, unsaved: false,
     }
 }
 
@@ -226,6 +237,14 @@ pub fn Session.unfinished(s: Session) -> u64 { s.open }
 
 /// Packets waiting in `take_packet`.
 pub fn Session.backlog(s: Session) -> u64 { s.outbox.len() }
+
+/// Whether `save` would write something the last saved bytes don't say. To keep the session across a
+/// restart, save it whenever this is true and before calling `take_packet`: a packet may promise the
+/// server something that only the new state remembers.
+pub fn Session.needs_save(s: Session) -> bool { s.unsaved }
+
+/// The bytes `save` gave are safe, and nothing was called in between.
+pub fn Session.mark_saved(mut s: Session) { s.unsaved = false }
 
 /// The next packet to write. `now` counts as the moment it is sent.
 pub fn Session.take_packet(mut s: Session, now: u64) -> Option<Packet> {
@@ -241,6 +260,12 @@ pub fn Session.has_event(s: Session) -> bool { !s.events.is_empty() }
 pub fn Session.take_event(mut s: Session) -> Option<Event> {
     let e = s.events.pop()
     if e is .Some(.Published { .. }) { s.open = s.open - 1 }
+    // A QoS 2 message is struck off at once. The rest may be told twice after a crash, so one save
+    // when the last event is gone will do.
+    if e is .Some(x) && is_kept(x) {
+        let exact = x is .Received { message, .. } && message.qos == 2
+        if exact || s.events.is_empty() { s.unsaved = true }
+    }
     e
 }
 
@@ -276,6 +301,7 @@ priv fn Session.fill_window(mut s: Session) {
         let .Some(q) = s.queue.pop() else { return }
         let Queued { ticket, message } = move q
         let o = Outgoing { ticket, id: s.new_id(), stage: .Sent, message }
+        s.unsaved = true
         s.outbox.push(publish_packet(o, false))
         s.outgoing.push(move o)
     }
@@ -296,6 +322,7 @@ pub fn Session.publish(mut s: Session, m: Message) -> Ticket fails { PublishErro
     if !direct && s.queue.len() >= s.options.max_queue { fail PublishError.QueueFull }
     let ticket = s.new_ticket()
     s.open = s.open + 1
+    s.unsaved = true
     s.queue.push(Queued { ticket, message: m.clone() })
     s.fill_window()
     ticket
@@ -331,6 +358,8 @@ pub fn Session.unsubscribe(mut s: Session, filters: Vec<str>) -> Ticket fails { 
 
 /// A new transport connection is open: CONNECT goes first (3.1), and nothing else until CONNACK.
 pub fn Session.connected(mut s: Session, now: u64) {
+    // The next process has to know that a CONNECT may have been out, if it has anything to doubt.
+    if !s.in_doubt && s.has_exchanges() { s.unsaved = true }
     s.outbox.clear()
     s.outbox.push(.Connect(s.options.connect.clone()))
     s.phase = .Connecting { since: now, asked: false }
@@ -339,11 +368,15 @@ pub fn Session.connected(mut s: Session, now: u64) {
     s.ping_since = .None
 }
 
+/// Whether any QoS 1 or 2 exchange is under way, in either direction.
+priv fn Session.has_exchanges(s: Session) -> bool { !s.outgoing.is_empty() || !s.incoming.is_empty() }
+
 /// Reports every publish in `outgoing` that `gone` picks as `Unknown`, and forgets it.
 priv fn Session.lose(mut s: Session, gone: (Outgoing) -> bool) {
     let kept: Vec<Outgoing> = []
     for o in move std.mem.take(mut s.outgoing) {
         if gone(o) {
+            s.unsaved = true
             s.events.push(.Published { ticket: o.ticket, outcome: .Unknown })
         } else {
             kept.push(move o)
@@ -362,10 +395,14 @@ pub fn Session.disconnected(mut s: Session, why: Down) {
     s.ping_since = .None
     s.events.push(.Disconnected(why))
     for r in move std.mem.take(mut s.requests) { s.events.push(.RequestLost(r.ticket)) }
-    if s.options.connect.clean_session {
-        s.incoming.clear()
-        s.lose { _ => true }
-    }
+    if s.options.connect.clean_session { end_session(mut s) }
+}
+
+/// Forgets every exchange under way. Queued publishes stay. A free function, because `saved.blood`
+/// needs it and a private method stays in its file.
+priv fn end_session(mut s: Session) {
+    s.incoming.clear()
+    s.lose { _ => true }
 }
 
 /// Sends DISCONNECT, which also makes the server drop the will (3.14).
@@ -378,6 +415,7 @@ pub fn Session.finish(mut s: Session) {
     s.lose { _ => true }
     loop {
         let .Some(q) = s.queue.pop() else { return }
+        s.unsaved = true
         s.events.push(.Published { ticket: q.ticket, outcome: .NotSent })
         continue()
     }
@@ -387,6 +425,7 @@ priv fn Session.accepted(mut s: Session, session_present: bool) fails { Protocol
     if session_present && s.options.connect.clean_session { fail ProtocolError.UnexpectedSession }
     s.phase = .Online
     s.events.push(.Connected(session_present))
+    if s.has_exchanges() { s.unsaved = true }
     if !session_present {
         // The server forgot which QoS 2 identifiers it had seen. Sending those publishes again could
         // deliver them twice, so they end here. QoS 1 may arrive twice and is sent again.
@@ -416,6 +455,7 @@ priv fn Session.find(s: Session, id: PacketId) -> Option<u64> { s.outgoing.find_
 priv fn Session.acknowledged(mut s: Session, at: u64) {
     let ticket = s.outgoing[at].ticket
     let id = s.outgoing[at].id
+    s.unsaved = true
     s.outgoing.retain { o => o.id != id }
     s.events.push(.Published { ticket, outcome: .Acknowledged })
     s.fill_window()
@@ -437,6 +477,7 @@ priv fn Session.answered(mut s: Session, id: PacketId, grants: Option<Vec<Grant>
 
 priv fn Session.delivered(mut s: Session, move p: Publish) {
     let Publish { topic, payload, delivery, retain } = move p
+    if delivery.qos() > 0 { s.unsaved = true }
     let dup = match delivery {
         .AtMostOnce => false,
         .AtLeastOnce { id, dup } => { s.outbox.push(.PubAck(id)); dup },
@@ -479,6 +520,7 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
         .PubRec(id) => {
             if s.find(id) is .Some(at) {
                 if s.outgoing[at].message.qos != 2 { fail ProtocolError.WrongAck { id } }
+                s.unsaved = true
                 s.outgoing[at].stage = .Released
                 s.outgoing[at].message.payload = []
             }
@@ -491,6 +533,7 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
             s.acknowledged(at)
         },
         .PubRel(id) => {
+            s.unsaved = true
             s.incoming.retain { h => h.id != id }
             s.outbox.push(.PubComp(id))
         },

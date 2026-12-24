@@ -1,0 +1,32 @@
+/// Where a client keeps its session between two runs of the program. The client only sees the
+/// service, so a program that keeps nothing never needs access to files.
+namespace skeyti
+
+/// One session's saved state. The bytes are `Session.save`'s and mean nothing to the store.
+pub service Store default NoStore {
+    /// Whether anything is kept at all.
+    fn keeps() -> bool;
+    /// What the last `save` that succeeded was given, or `None` when there was none.
+    fn load() -> Option<Vec<u8>> fails { std.sys.IoError };
+    /// Replaces the saved state, all or nothing, and returns only once it would survive a power cut.
+    fn save(bytes: Vec<u8>) fails { std.sys.IoError };
+}
+
+/// Keeps nothing: the session ends with the process.
+pub layer NoStore(): Store {
+    fn keeps() -> bool { false }
+    fn load() -> Option<Vec<u8>> { .None }
+    fn save(_bytes: Vec<u8>) { () }
+}
+
+/// Keeps the session in the file at `path`, replaced as a whole and synced on every save. It holds
+/// topics and payloads in the clear, readable by the owner only. Use one file for each pair of
+/// client identifier and server, from one process at a time.
+pub layer FileStore(move path: str): Store needs { std.sys.Fs } {
+    fn keeps() -> bool { true }
+    fn load() -> Option<Vec<u8>> fails { std.sys.IoError } {
+        if !std.sys.Fs.exists(path)? { return .None }
+        .Some(std.sys.Fs.read(path)?)
+    }
+    fn save(bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+}

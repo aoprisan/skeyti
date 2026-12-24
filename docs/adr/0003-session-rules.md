@@ -36,6 +36,6 @@ newer publish.
 **Bounds.** Window 1 to 1024, queue length chosen by the caller, 64 open requests, 1024 packets waiting
 to be written before QoS 0 is refused, 65535 identifiers held for incoming QoS 2.
 
-**Limit.** The state is in memory. A process that restarts with the same client identifier and
+**Limit.** The state is in memory unless it is saved (ADR 0006). Without that, a process that restarts with the same client identifier and
 `clean_session: false` meets a server that remembers more than it does. QoS 2 is then no longer exactly
 once, and `model_tests.blood` shows the counterexample.

@@ -164,7 +164,7 @@ fn numbered(n: u64, qos: skeyti.Qos) -> skeyti.Message {
     skeyti.Message { topic: "n", payload: [(n / 256).to_u8(), (n % 256).to_u8()], qos }
 }
 
-fn client(clean: bool) -> skeyti.Client needs { std.sys.Poll, std.sys.Clock } fails { skeyti.EncodeError, std.sys.IoError } {
+fn client(clean: bool) -> skeyti.Client needs { std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
     let connect = skeyti.Connect { client_id: "sim", clean_session: clean, keep_alive: 20 }
     let backoff = skeyti.Backoff { first: 100 * MS, max: 1600 * MS }
     skeyti.Client.new(
@@ -174,7 +174,7 @@ fn client(clean: bool) -> skeyti.Client needs { std.sys.Poll, std.sys.Clock } fa
 }
 
 /// Runs both sides in 10 ms turns for `time`, or until the client has an event.
-fn run(mut c: skeyti.Client, mut v: Server, time: u64) -> Option<skeyti.Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn run(mut c: skeyti.Client, mut v: Server, time: u64) -> Option<skeyti.Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
     let end = std.sys.Clock.now() + time
     while std.sys.Clock.now() < end {
         v.serve()
@@ -184,7 +184,7 @@ fn run(mut c: skeyti.Client, mut v: Server, time: u64) -> Option<skeyti.Event> n
 }
 
 test "connect, subscribe, publish at every QoS, receive, unsubscribe, disconnect" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(true)?
         errdefer { let _ = c.close() }
@@ -211,8 +211,8 @@ test "connect, subscribe, publish at every QoS, receive, unsubscribe, disconnect
 /// Publishes 40 messages while the network misbehaves, then lets it recover.
 /// The server keeps its session, so everything has to end, and the counts have to be right.
 fn chaos(seed: u64, faults: std.sim.NetFaults, cuts: bool) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl }
-    fails { skeyti.EncodeError, std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
 {
     std.sim.Env.seed(seed)
     let v = Server.start()?
@@ -264,28 +264,28 @@ fn chaos(seed: u64, faults: std.sim.NetFaults, cuts: bool) -> str
 }
 
 test "delays, short reads and writes" (seed: u64) {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let faults = std.sim.NetFaults { short_io: true, eagain_one_in: 4, base_delay_ns: 5 * MS, max_jitter_ns: 80 * MS }
         assert chaos(seed, faults, false)? == ""
     }
 }
 
 test "resets in the middle of anything" (seed: u64) {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let faults = std.sim.NetFaults { short_io: true, reset_one_in: 60, base_delay_ns: 2 * MS, max_jitter_ns: 30 * MS }
         assert chaos(seed, faults, false)? == ""
     }
 }
 
 test "a server that keeps hanging up, and dials that time out" (seed: u64) {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let faults = std.sim.NetFaults { base_delay_ns: 5 * MS, max_jitter_ns: 60 * MS, connect_timeout_one_in: 3 }
         assert chaos(seed, faults, true)? == ""
     }
 }
 
 test "a partition is noticed by the keep-alive, and healed over" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(false)?
         errdefer { let _ = c.close() }
@@ -311,7 +311,7 @@ test "a partition is noticed by the keep-alive, and healed over" {
 
 test "waits double up to the limit, whether the port is closed or the server hangs up" {
     for closed in [true, false] {
-        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
             let v = Server.start()?
             v.manner = .HangUp
             let c = client(true)?
@@ -339,7 +339,7 @@ test "waits double up to the limit, whether the port is closed or the server han
 }
 
 test "a refusal for good stops the client, and an unavailable server does not" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let v = Server.start()?
         v.manner = .Refuse(.ServerUnavailable)
         let c = client(true)?
@@ -358,7 +358,7 @@ test "a refusal for good stops the client, and an unavailable server does not" {
 }
 
 test "garbage, an oversized packet and silence each end the connection" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let v = Server.start()?
         v.manner = .Garbage
         let c = client(true)?
@@ -376,7 +376,7 @@ test "garbage, an oversized packet and silence each end the connection" {
 }
 
 test "closing reports what is still open" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(false)?
         errdefer { let _ = c.close() }
@@ -393,7 +393,7 @@ test "closing reports what is still open" {
 }
 
 test "a flood in small packets is delivered whole and in order" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(true)?
         errdefer { let _ = c.close() }
@@ -418,7 +418,7 @@ test "a flood in small packets is delivered whole and in order" {
 }
 
 test "an application that was away does not lose a healthy connection" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(true)?
         errdefer { let _ = c.close() }
@@ -439,7 +439,7 @@ test "an application that was away does not lose a healthy connection" {
 }
 
 test "pings go out while the application works through a backlog of events" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(true)?
         errdefer { let _ = c.close() }
@@ -454,6 +454,112 @@ test "pings go out while the application works through a backlog of events" {
         v.serve()
         assert run(mut c, mut v, 40 * skeyti.SECOND) == .None
         assert v.pings >= 3
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+fn post(mut c: skeyti.Client, m: skeyti.Message) -> Option<skeyti.Ticket> {
+    try { .Some(c.publish(m)?) } catch { _ => .None }
+}
+
+test "a crash and a restart at any moment lose nothing and repeat nothing" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, skeyti.FileStore("session"),
+    } {
+        std.sim.Env.seed(seed)
+        let v = Server.start()?
+        let c = client(false)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, base_delay_ns: 5 * MS, max_jitter_ns: 40 * MS })
+        let rng = std.rand.seeded(seed)
+        // Ticket numbers of the publishes known to be saved, and how each ended.
+        let saved: Vec<u64> = []
+        let outcomes: Map<u64, skeyti.Outcome> = Map.new()
+        let crashes: u64 = 0
+        let turn: u64 = 0
+        while turn < 60000 && (saved.len() < 40 || c.unfinished() > 0) {
+            turn = turn + 1
+            if saved.len() < 40 && turn % 10 == 0 {
+                let n = saved.len()
+                let .Some(t) = post(mut c, numbered(n, skeyti.Qos((n % 2 + 1).to_u8()))) else { break }
+                if move c.next(0) is .Some(.Published { ticket, outcome }) { outcomes.insert(ticket.number(), outcome) }
+                assert c.is_saved() || c.unfinished() > 0
+                // The next call has saved the publish, whether or not there is a connection.
+                saved.push(t.number())
+            }
+            if turn < 1500 && rng.below(60) == 0 {
+                crashes = crashes + 1
+                // The server is cut off first, so nothing the old client says while closing counts.
+                v.hang_up()
+                let disk: Option<Vec<u8>> = try { .Some(std.sys.Fs.read("session")?) } catch { _ => .None }
+                let _ = c.close()
+                if disk is .Some(b) { std.sys.Fs.write("session", b)? } else { std.sys.Fs.remove_tree("session")? }
+                c = client(false)?
+            }
+            v.serve()
+            if move c.next(10 * MS) is .Some(.Published { ticket, outcome }) { outcomes.insert(ticket.number(), outcome) }
+        }
+        assert crashes > 0
+        assert saved.len() == 40
+        for n in 0u64..40 {
+            let seen = v.delivered.lookup(n) ?? 0
+            let how = outcomes.lookup(saved[n])
+            assert how.is_some()
+            if how == .Some(.Acknowledged) { assert seen > 0 }
+            if n % 2 == 1 { assert seen <= 1 } else { assert how == .Some(.Acknowledged) }
+        }
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "nothing is sent while the session cannot be saved" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, skeyti.FileStore("dir/session"),
+    } {
+        let v = Server.start()?
+        let c = client(false)?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        // The directory is missing, so the save fails.
+        let t = c.publish(numbered(1, 2))?
+        assert run(mut c, mut v, skeyti.SECOND) is .Some(.Disconnected(.Storage(_)))
+        assert run(mut c, mut v, skeyti.SECOND) is .Some(.Disconnected(.Storage(_)))
+        assert !c.is_saved()
+        assert v.delivered.lookup(1) == .None
+        std.sys.Fs.make_dir_all("dir")?
+        let e = run(mut c, mut v, 10 * skeyti.SECOND)
+        while e is .Some(.Disconnected(_)) { e = run(mut c, mut v, 10 * skeyti.SECOND) }
+        assert e == .Some(.Connected(true))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Published { ticket: t, outcome: .Acknowledged })
+        assert v.delivered.lookup(1) == .Some(1)
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "closing with a store keeps open publishes for the next run" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, skeyti.FileStore("session"),
+    } {
+        let v = Server.start()?
+        let c = client(false)?
+        let t = post(mut c, numbered(7, 2))
+        assert !c.is_saved()
+        assert c.next(0) == .None
+        assert c.is_saved()
+        // Not even a dial has finished: nothing is given up, and only the end of the attempt is news.
+        for e in c.close() { assert e == .Disconnected(.Asked) }
+        v.hang_up()
+        c = client(false)?
+        assert c.unfinished() == 1
+        let e = run(mut c, mut v, 10 * skeyti.SECOND)
+        while e is .Some(.Disconnected(_)) || e is .Some(.Connected(_)) { e = run(mut c, mut v, 10 * skeyti.SECOND) }
+        assert e == t.map { move x => skeyti.Event.Published { ticket: x, outcome: .Acknowledged } }
+        assert v.delivered.lookup(7) == .Some(1)
+        let _ = c.close()
+        c = client(false)?
+        assert c.unfinished() == 0
         let _ = c.close()
         v.stop()
     }
