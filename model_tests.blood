@@ -13,6 +13,7 @@
 ///   known          `Unknown` is only reported when the broker lost the session, or when a connection
 ///                  was cut before CONNACK and the client cannot tell
 ///   progress       when nothing is under way and the connection is up, nothing is unfinished
+///   freed          and then the broker holds no QoS 2 identifier of ours either
 ///   quota          with MQTT 5, never more publishes on their way than the broker's receive maximum
 ///   refused        with MQTT 5, a publish reported as `Refused` was not delivered
 ///   accepted       the client never refuses what a correct broker sends
@@ -420,6 +421,7 @@ impl verify.Model<State, Act> for World {
         if quiet && (!s.client.is_online() || s.client.unfinished() > 0 || !s.broker.out.is_empty()) {
             broken.push(verify.FailureId.invariant("progress", .Custom("stuck")))
         }
+        if w.broken == .None && quiet && !s.broker.seen.is_empty() { broken.push(verify.FailureId.invariant("freed", .Custom("held"))) }
         if s.refused { broken.push(verify.FailureId.invariant("accepted", .Custom("refused"))) }
     }
 }
@@ -480,6 +482,9 @@ test "model: a clean session" {
 
 test "model: a cut before CONNACK three times over" {
     explored(World { up: [2], down: [], cuts: 3, losses: 2, doubles: 0 }, "cuts").assert_proved()
+    explored(World { up: [2, 1], down: [], cuts: 3, losses: 0, doubles: 0 }, "cuts, session kept").assert_proved()
+    explored(World { up: [2, 2], down: [], cuts: 3, losses: 0, doubles: 0, v5: true }, "cuts, v5").assert_proved()
+    explored(World { up: [2], down: [], cuts: 2, crashes: 2, losses: 0, doubles: 0 }, "cuts and crashes").assert_proved()
 }
 
 /// Asserts that `w` breaks exactly the promise `op`.

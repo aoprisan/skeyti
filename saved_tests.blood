@@ -120,14 +120,37 @@ test "the saved form, byte by byte" {
     let t = s.publish(skeyti.Message { topic: "a", payload: [7], qos: 2, retain: true })?
     assert t.number() == 1
     let want: Vec<u8> = std.bytes.of_str("SKEYTI")
-    want.push_bytes([2u8, 0, 1, 'c', 0])
+    want.push_bytes([3u8, 0, 1, 'c', 0])
     want.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 2, 0, 1])                                     // next ticket, next identifier
     want.push_bytes([0u8, 0, 0, 0])                                                       // in flight
     want.push_bytes([0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 1, 'a', 0, 0, 0, 1, 7, 0]) // queued, without properties
     want.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0])                                           // held, events
     want.push_bytes([0u8, 0, 0, 0])
+    want.push_bytes([0u8, 0, 0, 0])                                                       // to be freed
     put_sum(mut want)
     assert s.save() == want
+}
+
+test "the form without identifiers to be freed is still read, and one that is freed twice is not" {
+    let start: Vec<u8> = std.bytes.of_str("SKEYTI")
+    start.push_bytes([2u8, 0, 1, 'c', 0])
+    start.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 3, 0, 9])
+    start.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let old = start.clone()
+    old.push_bytes([0u8, 0, 0, 0])
+    put_sum(mut old)
+    assert refusal(old, "c") == .None
+    let twice = start.clone()
+    twice[6] = 3
+    let one = twice.clone()
+    one.push_bytes([0u8, 0, 0, 1, 0, 4])
+    one.push_bytes([0u8, 0, 0, 0])
+    put_sum(mut one)
+    assert refusal(one, "c") == .None
+    twice.push_bytes([0u8, 0, 0, 2, 0, 4, 0, 4])
+    twice.push_bytes([0u8, 0, 0, 0])
+    put_sum(mut twice)
+    assert refusal(twice, "c") == .Some(.Damaged)
 }
 
 test "the form before MQTT 5 is still read" {

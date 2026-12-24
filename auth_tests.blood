@@ -1,0 +1,522 @@
+/// Enhanced authentication. Section numbers are those of the OASIS MQTT 5.0 standard; those of an RFC say so.
+namespace skeyti.tests
+
+const PEPPER: str = "pencil"
+const ROUNDS: u32 = 4096
+
+/// The server's side of SCRAM-SHA-256, for one login.
+@derive(Eq, Hash)
+struct Peer {
+    password: str,
+    salt: Vec<u8> = [1, 2, 3, 4, 5],
+    rounds: u32 = ROUNDS,
+    opening: str = "",
+    challenge: str = "",
+    asked: u64 = 0,
+    /// Without, it only says that it knows the password.
+    signs: bool = true,
+}
+
+/// The server's first message in answer to the client's.
+fn Peer.challenged(mut p: Peer, first: Vec<u8>) -> str {
+    let text = std.text.from_utf8_slice(first) ?? ""
+    assert text.starts_with("n,,n=")
+    p.opening = text[3..text.len()].clone()
+    let parts = p.opening.split(",")
+    p.asked = p.asked + 1
+    p.challenge = "${parts[1]}%srv${p.asked},s=${std.enc.base64_str(p.salt, .Standard)},i=${p.rounds}"
+    p.challenge.clone()
+}
+
+/// The server's last message, or `None` when the client's proof is wrong.
+fn Peer.verdict(p: Peer, last: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8_slice(last) ?? ""
+    let cut = text.find(",p=") ?? 0
+    let without: str = text[0..cut].clone()
+    let nonce = p.challenge.split(",")[0].clone()
+    if without != "c=biws,$nonce" { return .None }
+    let salted = std.crypto.pbkdf2_hmac_sha256(std.bytes.of_str(p.password), p.salt, p.rounds, 32) ?? []
+    let all = std.bytes.of_str("${p.opening},${p.challenge},$without")
+    let stored = std.crypto.sha256(std.crypto.hmac_sha256(salted, std.bytes.of_str("Client Key")))
+    let mask = std.crypto.hmac_sha256(stored, all)
+    let key = std.enc.base64_decode_vec(std.bytes.of_str(text[cut + 3..text.len()].clone()), .Standard) ?? []
+    if key.len() != 32 { return .None }
+    // What the proof hides is the client's key: its hash is all that a server has to keep (RFC 5802, 3).
+    for i in 0..32 { key[i] = key[i] ^ mask[i] }
+    if std.crypto.sha256(key) != stored { return .None }
+    if !p.signs { return .Some("v=AQ==") }
+    let signature = std.crypto.hmac_sha256(std.crypto.hmac_sha256(salted, std.bytes.of_str("Server Key")), all)
+    .Some("v=${std.enc.base64_str(signature, .Standard)}")
+}
+
+fn login(password: str) -> skeyti.Scram needs { std.sys.Random } fails { skeyti.ScramError, std.os.Errno } { skeyti.Scram.new("user", password)? }
+
+fn auth_options(move auth: skeyti.Auth) -> skeyti.Options {
+    skeyti.Options { connect: skeyti.Connect { client_id: "c", clean_session: false, version: .V5, keep_alive: 60 }, auth: .Some(move auth) }
+}
+
+fn own(data: Vec<u8>) -> skeyti.Auth { .Own { method: "m", data: data.clone() } }
+
+fn step(code: u8, method: str, data: Vec<u8>) -> skeyti.Packet {
+    .Auth { reason: reason(code), properties: [.AuthMethod(method.clone()), .AuthData(data.clone())] }
+}
+
+fn text_step(code: u8, text: str) -> skeyti.Packet { step(code, "SCRAM-SHA-256", std.bytes.of_str(text)) }
+
+fn admits(method: str, data: Vec<u8>) -> skeyti.Packet { welcome(false, [.AuthMethod(method.clone()), .AuthData(data.clone())]) }
+
+/// The authentication data of the only packet in `all`, which is CONNECT or AUTH.
+fn data_in(all: Vec<skeyti.Packet>, code: u8) -> Vec<u8> {
+    assert all.len() == 1
+    let properties: Vec<skeyti.Property> = match all[0] {
+        .Connect(c) => { assert code == 0; c.properties.clone() },
+        .Auth { reason, properties } => { assert reason.code == code; properties.clone() },
+        _ => { assert false; [] },
+    }
+    for p in properties { if p is .AuthData(d) { return d.clone() } }
+    []
+}
+
+test "RFC 7677 3: the example" {
+    provide { std.sys.Random.Fixed } {
+        let l = login(PEPPER)?
+        let known: Vec<skeyti.Salted> = []
+        let nonce = "rOprNGfwEbeRWgbNEkqO"
+        assert l.opening(nonce) == "n=user,r=rOprNGfwEbeRWgbNEkqO"
+        let first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+        for _ in 0..2 {
+            let p = l.prove(l.opening(nonce), nonce, std.bytes.of_str(first), mut known)?
+            assert p.message == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+            skeyti.scram_verify(p.signature, std.bytes.of_str("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="))?
+            assert known.len() == 1
+        }
+    }
+}
+
+fn proof_error(l: skeyti.Scram, challenge: str) -> Option<skeyti.ScramError> {
+    let known: Vec<skeyti.Salted> = []
+    try { let _ = l.prove(l.opening("abc"), "abc", std.bytes.of_str(challenge), mut known)?; .None } catch { e => .Some(e) }
+}
+
+fn verdict_error(signature: Vec<u8>, last: str) -> Option<skeyti.ScramError> {
+    try { skeyti.scram_verify(signature, std.bytes.of_str(last))?; .None } catch { e => .Some(e) }
+}
+
+fn name_error(username: str, password: str) -> bool needs { std.sys.Random } {
+    try { let _ = skeyti.Scram.new(username, password)?; false } catch { _ => true }
+}
+
+test "RFC 5802 5: what the server may not say" {
+    provide { std.sys.Random.Fixed } {
+        let l = login(PEPPER)?
+        let cases: [(str, Option<skeyti.ScramError>); 23] = [
+            ("r=abcd,s=AQ==,i=4096", .None),
+            ("r=abcd,s=AQ==,i=4096,x=ignored", .None),
+            ("", .Some(.Malformed)),
+            ("e=other-error", .Some(.Malformed)),
+            ("m=must,r=abcd,s=AQ==,i=4096", .Some(.Malformed)),
+            ("r=abcd,i=4096,s=AQ==", .Some(.Malformed)),
+            ("r=abcd,s=AQ==", .Some(.Malformed)),
+            ("r=abcd,s=,i=4096", .Some(.Malformed)),
+            ("r=abcd,s=A,i=4096", .Some(.Malformed)),
+            ("r=abcd,s=AQ==,i=", .Some(.Malformed)),
+            ("r=abcd,s=AQ==,i=0", .Some(.Malformed)),
+            ("r=abcd,s=AQ==,i=04096", .Some(.Malformed)),
+            ("r=abcd,s=AQ==,i=-4096", .Some(.Malformed)),
+            ("r=abcd,s=AQ==,i=40x6", .Some(.Malformed)),
+            ("r=abcd\n,s=AQ==,i=4096", .Some(.Malformed)),
+            ("r=abc,s=AQ==,i=4096", .Some(.WrongNonce)),      // nothing of its own
+            ("r=xabcd,s=AQ==,i=4096", .Some(.WrongNonce)),
+            ("r=ab,s=AQ==,i=4096", .Some(.WrongNonce)),
+            ("r=abcd,s=AQ==,i=4095", .Some(.Iterations { asked: 4095 })),
+            ("r=abcd,s=AQ==,i=1", .Some(.Iterations { asked: 1 })),
+            ("r=abcd,s=AQ==,i=600001", .Some(.Iterations { asked: 600001 })),
+            ("r=abcd,s=AQ==,i=4294967296", .Some(.Iterations { asked: 4294967295 })),
+            ("r=abcd,s=AQ==,i=99999999999999999999999999999999999999", .Some(.Iterations { asked: 4294967295 })),
+        ]
+        for c in cases { assert proof_error(l, c.0) == c.1 }
+        l.max_iterations = 4096
+        assert proof_error(l, "r=abcd,s=AQ==,i=4096") == .None
+        assert proof_error(l, "r=abcd,s=AQ==,i=4097") == .Some(.Iterations { asked: 4097 })
+        assert verdict_error([1], "v=AQ==") == .None
+        assert verdict_error([1], "v=AQ==,x=ignored") == .None
+        assert verdict_error([1], "v=Ag==") == .Some(.WrongServer)
+        assert verdict_error([1, 2], "v=AQ==") == .Some(.WrongServer)
+        assert verdict_error([1], "") == .Some(.Malformed)
+        assert verdict_error([1], "v=") == .Some(.Malformed)
+        assert verdict_error([1], "e=invalid-proof") == .Some(.Rejected)
+        // A name is escaped (RFC 5802, 5.1), and what cannot be prepared is refused.
+        assert skeyti.Scram.new("a=b,c", "p")?.opening("n") == "n=a=3Db=2Cc,r=n"
+        assert name_error("", "p") && name_error("u", "") && name_error("Jón", "p") && name_error("u", "lykilorð") && name_error("u\n", "p")
+    }
+}
+
+/// Lets `s` connect to `p`, up to the client's proof, and gives the server's last word.
+fn meet(mut s: skeyti.Session, mut p: Peer, now: u64) -> Option<str> {
+    s.connected(now)
+    let first = data_in(sent(mut s), 0)
+    assert give(mut s, text_step(0x18, p.challenged(first))) == .None
+    p.verdict(data_in(sent(mut s), 0x18))
+}
+
+test "MQTT 5 4.12: SCRAM lets nothing out before the server has proven itself" {
+    provide { std.sys.Random.Fixed } {
+        let s = skeyti.Session.new(auth_options(.Scram(login(PEPPER)?)))?
+        let p = Peer { password: PEPPER.clone() }
+        let t = s.publish(msg("a", 1))?
+        let .Some(last) = meet(mut s, mut p, 0) else { assert false; return }
+        assert !s.is_online() && !s.has_event()
+        assert give(mut s, admits("SCRAM-SHA-256", std.bytes.of_str(last))) == .None
+        assert s.is_online()
+        assert events(mut s) == [skeyti.Event.Connected(false)]
+        assert sent(mut s) == [publish_of("a", .AtLeastOnce { id: 1, dup: false })]
+        assert give(mut s, .PubAck(1)) == .None
+        assert events(mut s) == [skeyti.Event.Published { ticket: t, outcome: .Acknowledged }]
+        // The next connection logs in anew, with a nonce of its own even at the same time. An old answer won't do.
+        let old = p.opening.clone()
+        let stale = p.challenge.clone()
+        s.disconnected(.ServerClosed)
+        let .Some(_) = meet(mut s, mut p, 0) else { assert false; return }
+        assert p.opening != old
+        s.disconnected(.ServerClosed)
+        s.connected(0)
+        let _ = sent(mut s)
+        assert give(mut s, text_step(0x18, stale)) == .Some(.Login(.WrongNonce))
+    }
+}
+
+test "a server may change salt and rounds between two logins" {
+    provide { std.sys.Random.Fixed } {
+        let s = skeyti.Session.new(auth_options(.Scram(login(PEPPER)?)))?
+        let p = Peer { password: PEPPER.clone() }
+        for n in 0..4 {
+            if n == 1 { p.salt = [9, 9] }
+            if n == 2 { p.rounds = ROUNDS + 1 }
+            let .Some(last) = meet(mut s, mut p, 0) else { assert false; return }
+            assert give(mut s, admits("SCRAM-SHA-256", std.bytes.of_str(last))) == .None
+            s.disconnected(.ServerClosed)
+        }
+    }
+}
+
+test "MQTT 5 4.12: SCRAM with the wrong server, or the wrong password" {
+    provide { std.sys.Random.Fixed } {
+        let s = skeyti.Session.new(auth_options(.Scram(login(PEPPER)?)))?
+        // Without the password a server cannot tell whether the proof is right, nor sign.
+        let other = Peer { password: "crayon" }
+        assert meet(mut s, mut other, 0) == .None
+        assert give(mut s, admits("SCRAM-SHA-256", std.bytes.of_str("v=AQ=="))) == .Some(.Login(.WrongServer))
+        assert !s.is_online() && !s.has_event()
+        s.disconnected(.Login(.WrongServer))
+        let _ = events(mut s)
+        // It lets us in without a word, before and after our proof.
+        s.connected(0)
+        let _ = sent(mut s)
+        assert give(mut s, welcome(false, [.AuthMethod("SCRAM-SHA-256")])) == .Some(.Login(.WrongServer))
+        s.disconnected(.Login(.WrongServer))
+        let p = Peer { password: PEPPER.clone() }
+        assert meet(mut s, mut p, 0).is_some()
+        assert give(mut s, welcome(false, [.AuthMethod("SCRAM-SHA-256")])) == .Some(.Login(.Malformed))
+        assert !s.is_online()
+        // A second challenge is not part of it.
+        assert give(mut s, text_step(0x18, "r=x,s=AQ==,i=4096")) == .Some(.Login(.Malformed))
+        s.disconnected(.Login(.Malformed))
+        // Once the password is right, or the server the right one, everything is well.
+        s.set_auth(.Some(.Scram(login("crayon")?)))?
+        let .Some(last) = meet(mut s, mut other, 0) else { assert false; return }
+        assert give(mut s, admits("SCRAM-SHA-256", std.bytes.of_str(last))) == .None
+        assert s.is_online()
+    }
+}
+
+test "MQTT 5 4.12.1: SCRAM again on a live connection" {
+    provide { std.sys.Random.Fixed } {
+        let s = skeyti.Session.new(auth_options(.Scram(login(PEPPER)?)))?
+        let p = Peer { password: PEPPER.clone() }
+        let .Some(last) = meet(mut s, mut p, 0) else { assert false; return }
+        assert give(mut s, admits("SCRAM-SHA-256", std.bytes.of_str(last))) == .None
+        let _ = events(mut s)
+        s.reauthenticate(5)?
+        assert give(mut s, text_step(0x18, p.challenged(data_in(sent(mut s), 0x19)))) == .None
+        let .Some(again) = p.verdict(data_in(sent(mut s), 0x18)) else { assert false; return }
+        assert events(mut s).is_empty()
+        assert give(mut s, text_step(0, again)) == .None
+        assert events(mut s) == [skeyti.Event.Reauthenticated(skeyti.Secret { bytes: [] })]
+        // Success without a signature is no success.
+        s.reauthenticate(5)?
+        assert give(mut s, text_step(0x18, p.challenged(data_in(sent(mut s), 0x19)))) == .None
+        assert give(mut s, .Auth { reason: reason(0), properties: [] }) == .Some(.Login(.Malformed))
+    }
+}
+
+fn answers(mut s: skeyti.Session, data: Vec<u8>) -> Option<skeyti.AuthError> {
+    try { s.answer(data)?; .None } catch { e => .Some(e) }
+}
+
+fn again(mut s: skeyti.Session) -> Option<skeyti.AuthError> {
+    try { s.reauthenticate(0)?; .None } catch { e => .Some(e) }
+}
+
+test "MQTT 5 4.12: a method of the program's own, step by step" {
+    let s = skeyti.Session.new(auth_options(own([1])))?
+    assert answers(mut s, []) == .Some(.NotAsked)
+    assert again(mut s) == .Some(.Offline)
+    let _ = s.publish(msg("a", 1))?
+    s.connected(0)
+    let first = sent(mut s)
+    assert first[0] is .Connect(c) && c.properties == [skeyti.Property.SessionExpiry(4294967295), .AuthMethod("m"), .AuthData([1])]
+    assert answers(mut s, [2]) == .Some(.NotAsked)
+    assert give(mut s, step(0x18, "m", [10])) == .None
+    assert events(mut s) == [skeyti.Event.Challenged(skeyti.Secret { bytes: [10] })]
+    assert sent(mut s).is_empty()
+    assert answers(mut s, Vec.filled(65536, 0u8)) == .Some(.Invalid { error: .FieldTooLong { size: 65536 } })
+    assert answers(mut s, [2]) == .None
+    assert answers(mut s, [2]) == .Some(.NotAsked)
+    assert sent(mut s) == [step(0x18, "m", [2])]
+    // As often as the server likes, with and without data.
+    assert give(mut s, .Auth { reason: reason(0x18), properties: [.AuthMethod("m")] }) == .None
+    assert events(mut s) == [skeyti.Event.Challenged(skeyti.Secret { bytes: [] })]
+    assert answers(mut s, []) == .None
+    assert sent(mut s) == [skeyti.Packet.Auth { reason: reason(0x18), properties: [.AuthMethod("m")] }]
+    assert give(mut s, admits("m", [11])) == .None
+    assert events(mut s) == [skeyti.Event.Connected(false)]
+    assert s.server_properties() == [skeyti.Property.AuthMethod("m"), .AuthData([11])]
+    assert sent(mut s) == [publish_of("a", .AtLeastOnce { id: 1, dup: false })]
+    // A new token, on this connection and the next.
+    s.set_auth(.Some(own([3])))?
+    assert again(mut s) == .None
+    assert again(mut s) == .Some(.Busy)
+    assert sent(mut s) == [step(0x19, "m", [3])]
+    // Everything else waits: Mosquitto 2.0.18 would hang up.
+    let _ = s.publish(msg("b", 0))?
+    assert give(mut s, publish_of("n", .AtLeastOnce { id: 9, dup: false })) == .None
+    assert sent(mut s).is_empty() && s.backlog() == 0
+    assert events(mut s).len() == 1
+    assert give(mut s, step(0x18, "m", [12])) == .None
+    assert events(mut s) == [skeyti.Event.Challenged(skeyti.Secret { bytes: [12] })]
+    assert answers(mut s, [4]) == .None
+    assert s.backlog() == 1 && sent(mut s) == [step(0x18, "m", [4])]
+    assert give(mut s, step(0, "m", [13])) == .None
+    assert s.backlog() == 2 && sent(mut s) == [publish_of("b", .AtMostOnce), .PubAck(9)]
+    assert events(mut s) == [skeyti.Event.Reauthenticated(skeyti.Secret { bytes: [13] })]
+    assert again(mut s) == .None
+    // Success may come without a word (3.15.2.1).
+    assert give(mut s, .Auth { reason: reason(0), properties: [] }) == .None
+    assert events(mut s) == [skeyti.Event.Reauthenticated(skeyti.Secret { bytes: [] })]
+    s.disconnected(.ServerClosed)
+    s.connected(0)
+    assert data_in(sent(mut s), 0) == [3u8]
+}
+
+test "MQTT 5 4.12: the method stays the same, and nobody speaks out of turn" {
+    let s = skeyti.Session.new(auth_options(own([])))?
+    let before: [(skeyti.Packet, skeyti.ProtocolError); 9] = [
+        (step(0x18, "M", []), .AuthMethod),
+        (.Auth { reason: reason(0x18), properties: [] }, .AuthMethod),
+        (.Auth { reason: reason(0x18), properties: [.AuthData([1])] }, .AuthMethod),
+        (admits("M", []), .AuthMethod),
+        (welcome(false, []), .AuthMethod),
+        (welcome(false, [.AuthData([1])]), .AuthMethod),
+        (step(0, "m", []), .Unexpected),            // that is for CONNACK to say
+        (step(0x19, "m", []), .Unexpected),         // only a client starts again
+        (.PingResp, .Unexpected),
+    ]
+    for c in before {
+        s.connected(0)
+        let _ = sent(mut s)
+        assert give(mut s, c.0) == .Some(.Protocol(c.1))
+        assert !s.is_online() && !s.has_event()
+    }
+    // Neither a second question nor consent before the answer.
+    for p in [step(0x18, "m", []), admits("m", [])] {
+        s.connected(0)
+        assert give(mut s, step(0x18, "m", [])) == .None
+        assert give(mut s, p) == .Some(.Protocol(.Unexpected))
+        let _ = events(mut s)
+    }
+    s.connected(0)
+    assert give(mut s, .ConnAck(.Refused(.NotAuthorized))) == .Some(.Refused(.NotAuthorized))
+    assert give(mut s, admits("m", [])) == .None
+    // Nobody asked the server to begin.
+    for p in [step(0x18, "m", []), step(0, "m", []), step(0x19, "m", [])] { assert give(mut s, p) == .Some(.Protocol(.Unexpected)) }
+    assert again(mut s) == .None
+    for p in [step(0x19, "m", []), admits("m", [])] { assert give(mut s, p) == .Some(.Protocol(.Unexpected)) }
+    assert give(mut s, step(0, "M", [])) == .Some(.Protocol(.AuthMethod))
+    assert give(mut s, step(0x18, "M", [])) == .Some(.Protocol(.AuthMethod))
+    assert give(mut s, .DisconnectWith(reason(0x87))) == .Some(.Told(reason(0x87)))
+    // Another method needs another connection.
+    let t = skeyti.Session.new(auth_options(own([])))?
+    greet(mut t, false, [.AuthMethod("m")])
+    t.set_auth(.Some(.Own { method: "n", data: [] }))?
+    assert again(mut t) == .Some(.OtherMethod)
+    t.set_auth(.None)?
+    assert again(mut t) == .Some(.OtherMethod)
+    // A server that brings up a method by itself (4.12), and a client that named none.
+    let u = skeyti.Session.new(options5(false, []))?
+    for p in [admits("m", []), admits("", []), welcome(false, [.AuthData([1])])] {
+        u.connected(0)
+        assert give(mut u, p) == .Some(.Protocol(.AuthMethod))
+    }
+    u.connected(0)
+    assert give(mut u, step(0x18, "m", [])) == .Some(.Protocol(.Unexpected))
+    assert give(mut u, welcome(false, [])) == .None
+    assert give(mut u, step(0x18, "m", [])) == .Some(.Protocol(.Unexpected))
+    u.set_auth(.Some(own([])))?
+    assert again(mut u) == .Some(.OtherMethod)
+}
+
+test "a question that nobody waits for any more is not asked" {
+    let s = skeyti.Session.new(auth_options(own([])))?
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, step(0x18, "m", [1])) == .None
+    s.disconnected(.ServerClosed)
+    assert answers(mut s, [9]) == .Some(.NotAsked)
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, step(0x18, "m", [2])) == .None
+    assert events(mut s) == [skeyti.Event.Disconnected(.ServerClosed), .Challenged(skeyti.Secret { bytes: [2] })]
+}
+
+test "authentication has to be over in time" {
+    let s = skeyti.Session.new(auth_options(own([])))?
+    let limit = 10 * skeyti.SECOND
+    // All of it counts from CONNECT on, however often the server asks.
+    s.connected(0)
+    let _ = sent(mut s)
+    for n in 1..4 {
+        try { s.receive(step(0x18, "m", []), n * skeyti.SECOND)? } catch { _ => { assert false } }
+        assert answers(mut s, []) == .None
+    }
+    assert s.deadline() == .Some(limit)
+    assert ticks(mut s, limit - 1) && !ticks(mut s, limit)
+    s.disconnected(.NoReply)
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, admits("m", [])) == .None
+    assert s.deadline() == .Some(45 * skeyti.SECOND)
+    // On a live connection a ping that falls due waits for the end like the rest.
+    s.reauthenticate(40 * skeyti.SECOND)?
+    assert s.deadline() == .Some(45 * skeyti.SECOND)
+    let _ = sent(mut s)
+    assert ticks(mut s, 45 * skeyti.SECOND)
+    assert sent(mut s).is_empty()
+    assert s.deadline() == .Some(50 * skeyti.SECOND)
+    assert ticks(mut s, 50 * skeyti.SECOND - 1) && !ticks(mut s, 50 * skeyti.SECOND)
+    try { s.receive(step(0, "m", []), 50 * skeyti.SECOND)? } catch { _ => { assert false } }
+    assert sent(mut s) == [skeyti.Packet.PingReq]
+    assert ticks(mut s, 60 * skeyti.SECOND - 1) && !ticks(mut s, 60 * skeyti.SECOND)
+    // Without keep-alive there is still an end to it.
+    let o = auth_options(own([]))
+    o.connect.keep_alive = 0
+    let u = skeyti.Session.new(move o)?
+    greet(mut u, false, [.AuthMethod("m")])
+    assert u.deadline() == .None
+    u.reauthenticate(0)?
+    assert u.deadline() == .Some(limit) && !ticks(mut u, limit)
+}
+
+test "leaving does not wait for a new login, and a server cannot pile up answers behind it" {
+    let s = skeyti.Session.new(auth_options(own([])))?
+    greet(mut s, false, [.AuthMethod("m")])
+    let _ = events(mut s)
+    s.reauthenticate(0)?
+    let _ = s.publish(msg("a", 0))?
+    s.disconnect()
+    assert sent(mut s) == [publish_of("a", .AtMostOnce), .Disconnect]
+    let t = skeyti.Session.new(auth_options(own([])))?
+    greet(mut t, false, [.AuthMethod("m")])
+    t.reauthenticate(0)?
+    let n = 0u64
+    while n < 200000 && give(mut t, .PubRel(1)) == .None { n = n + 1 }
+    assert n > 131070 && n < 200000
+    assert give(mut t, .PubRel(1)) == .Some(.Protocol(.TooMany))
+}
+
+test "authentication that cannot be sent is refused at once" {
+    let wrong: Vec<(skeyti.Auth, skeyti.EncodeError)> = [
+        (.Own { method: "", data: [] }, .BadProperty { id: 0x15 }),
+        (.Own { method: "a\0b", data: [] }, .NulInString),
+        (own(Vec.filled(65536, 0u8)), .FieldTooLong { size: 65536 }),
+    ]
+    let s = skeyti.Session.new(auth_options(own([7])))?
+    for c in wrong {
+        let e: Option<skeyti.EncodeError> = try { let _ = skeyti.Session.new(auth_options(c.0.clone()))?; .None } catch { e => .Some(e) }
+        assert e == .Some(c.1)
+        let f: Option<skeyti.EncodeError> = try { s.set_auth(.Some(c.0.clone()))?; .None } catch { e => .Some(e) }
+        assert f == .Some(c.1)
+    }
+    s.connected(0)
+    assert data_in(sent(mut s), 0) == [7u8]
+    // MQTT 3.1.1 has nothing of the kind.
+    let old = options(false)
+    old.auth = .Some(own([]))
+    let e: Option<skeyti.EncodeError> = try { let _ = skeyti.Session.new(move old)?; .None } catch { e => .Some(e) }
+    assert e == .Some(.NotInVersion)
+    // The server's limit holds for AUTH as well (3.2.2.3.6).
+    let t = skeyti.Session.new(auth_options(own(Vec.filled(50, 0u8))))?
+    greet(mut t, false, [.AuthMethod("m"), .MaximumPacketSize(40)])
+    assert again(mut t) == .Some(.Refused { reason: reason(0x95) })
+    t.set_auth(.Some(own([1])))?
+    assert again(mut t) == .None
+    assert give(mut t, step(0x18, "m", [])) == .None
+    assert answers(mut t, Vec.filled(50, 0u8)) == .Some(.Refused { reason: reason(0x95) })
+    assert answers(mut t, [1]) == .None
+}
+
+test "nothing that proves anything is ever printed" {
+    let secret = std.bytes.of_str("hunter2")
+    let e = "${skeyti.Event.Challenged(skeyti.Secret { bytes: secret.clone() })} ${skeyti.Event.Reauthenticated(skeyti.Secret { bytes: secret.clone() })}"
+    let p = "${step(0x18, "m", secret)} ${admits("m", secret)}"
+    // As text, and as a list of numbers.
+    for shown in [e, p] { assert !shown.contains("hunter2") && !shown.contains("104") }
+}
+
+test "a saved session holds nothing that proves anything" {
+    provide { std.sys.Random.Fixed } {
+        let s = skeyti.Session.new(auth_options(.Scram(login("hunter2hunter2")?)))?
+        let _ = s.publish(msg("a", 1))?
+        let p = Peer { password: "hunter2hunter2" }
+        let _ = meet(mut s, mut p, 0)
+        let bytes = s.save()
+        let word = std.bytes.of_str("hunter2")
+        for i in 0..bytes.len() - word.len() { assert bytes.view_of()[i..i + word.len()] != word.view_of() }
+        let t = skeyti.Session.new(auth_options(own([])))?
+        let _ = t.publish(msg("a", 1))?
+        t.connected(0)
+        assert bytes == t.save()
+    }
+}
+
+test "whatever a server says, SCRAM ends online only with its proof" {
+    provide { std.sys.Random.Fixed } {
+        let l = login(PEPPER)?
+        verify.property(seed: 61, trials: 400) { mut t =>
+            let made: Option<skeyti.Session> = try { .Some(skeyti.Session.new(auth_options(.Scram(l.clone())))?) } catch { _ => .None }
+            let .Some(s) = move made else { return false }
+            let p = Peer { password: PEPPER.clone() }
+            let right = 0u64
+            s.connected(t.pick(100))
+            let out = sent(mut s)
+            let ok = true
+            for _ in 0..t.pick(6) + 1 {
+                let said = if out.is_empty() { [] } else { data_in(out, if out[0] is .Auth { reason, .. } { reason.code } else { 0 }) }
+                let text = std.text.from_utf8_slice(said) ?? ""
+                let q: skeyti.Packet = match t.pick(6) {
+                    0 | 1 | 2 => if text.starts_with("n,,") { right = 1; text_step(0x18, p.challenged(said)) } else if text.starts_with("c=") {
+                        right = right + 1
+                        admits("SCRAM-SHA-256", std.bytes.of_str(p.verdict(said) ?? "e=x"))
+                    } else { admits("SCRAM-SHA-256", said) },
+                    3 => text_step(0x18, gen_text(mut t)),
+                    4 => admits("SCRAM-SHA-256", t.bytes(40)),
+                    _ => gen_packet5(mut t),
+                }
+                if give(mut s, q).is_some() { break }
+                if s.is_online() { ok = right == 2; break }
+                let more = sent(mut s)
+                if !more.is_empty() { out = move more } else { out = [] }
+            }
+            ok
+        }
+    }
+}

@@ -1,0 +1,541 @@
+/// TLS: `Channel` against the server side of Blood's package, and the client through it on the simulated network.
+/// The certificates are made here. The simulated clock starts in 1970, and so do they.
+namespace skeyti.tests
+
+const TRUSTED: u8 = 7
+const DAY: i64 = 86400000000000
+
+fn key_of(n: u8) -> [u8; 32] { [n; 32] }
+
+fn number_of(n: u8) -> [u8; 16] { [n; 16] }
+
+fn at_day(n: i64) -> std.time.Timestamp { std.time.Timestamp { ns: n * DAY } }
+
+/// The certificate of authority number `n`, good for ten days.
+fn authority(n: u8) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "authority $n", key: key_of(n), serial: number_of(n), validity: tls.CertValidity { not_before: at_day(0), not_after: at_day(10) } })?
+}
+
+fn pem_of(n: u8) -> Vec<u8> fails { tls.CertWriteError } { tls.cert_pem(authority(n)?) }
+
+/// The server's side of TLS, for one connection at a time.
+linear struct Guard {
+    server: tls.TlsServer,
+    shaking: Vec<tls.ServerHandshake>,
+    live: Vec<tls.Session>,
+    raw: std.bytes.Bytes,
+    out: std.bytes.Bytes,
+    met: u64,
+    shaken: u64,
+    /// close_notify from the client.
+    ends: u64,
+    alerts: Vec<u8>,
+    broken: bool,
+    /// Everything that came from the network, when `listens`.
+    listens: bool,
+    heard: Vec<u8>,
+}
+
+/// A server with a certificate for `host` from authority `by`, good from day `from` to day `to`.
+fn guard_of(host: str, by: u8, from: i64, to: i64) -> Guard fails { tls.CertWriteError, tls.ServerConfigError } {
+    let leaf = tls.cert_leaf_p256(host, tls.CertValidity { not_before: at_day(from), not_after: at_day(to) }, authority(by)?, key_of(by), key_of(99), number_of(9))?
+    let id = tls.ServerIdentity { chain: [move leaf], key: tls.ServerKey.p256(key_of(99))?, names: if host.ends_with(".example") { [host.clone()] } else { [] } }
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move id], fallback: .Some(0) })?
+    Guard {
+        server, shaking: Vec.new_linear<tls.ServerHandshake>(), live: Vec.new_linear<tls.Session>(), raw: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(),
+        met: 0, shaken: 0, ends: 0, alerts: [], broken: false, listens: false, heard: [],
+    }
+}
+
+fn Guard.drop_all(mut g: Guard) {
+    while !g.shaking.is_empty() {
+        let hs = try { g.shaking.pop_linear()? } catch { std.NotFound { .. } => break }
+        let _ = hs.abort()
+    }
+    while !g.live.is_empty() {
+        let s = try { g.live.pop_linear()? } catch { std.NotFound { .. } => break }
+        s.abort()
+    }
+    g.raw.clear()
+    g.out.clear()
+    g.broken = false
+}
+
+fn Guard.meet(mut g: Guard) {
+    g.drop_all()
+    g.met = g.met + 1
+    g.shaking.push_linear(g.server.handshake(tls.array32(std.crypto.sha256("guard ${g.met}"))))
+}
+
+fn Guard.failed(mut g: Guard, e: tls.Error) {
+    if e is .Alert { code, .. } { g.alerts.push(code) }
+    g.broken = true
+}
+
+/// What was inside `bytes`.
+fn Guard.uncover(mut g: Guard, bytes: std.bytes.Bytes) -> std.bytes.Bytes {
+    g.raw.push_bytes(bytes.view_of())
+    if g.listens { g.heard.push_bytes(bytes) }
+    let plain = std.bytes.Bytes.new()
+    if !g.shaking.is_empty() {
+        let hs = try { g.shaking.pop_linear()? } catch { std.NotFound { .. } => return plain }
+        try {
+            match hs.step(mut g.raw, mut g.out)? {
+                .NeedMore { hs: waiting } => g.shaking.push_linear(move waiting),
+                .Established { session, .. } => { g.live.push_linear(move session); g.shaken = g.shaken + 1 },
+            }
+        } catch { e => g.failed(e) }
+    }
+    while !g.live.is_empty() && !g.broken {
+        let got: Option<tls.Opened> = try { .Some(g.live[0].open(mut g.raw, mut plain, mut g.out)?) } catch { e => { g.failed(e); .None } }
+        if got == .Some(.PeerClosed) { g.ends = g.ends + 1; g.broken = true }
+        if got == .Some(.NeedMore) { break }
+    }
+    plain
+}
+
+/// Puts what the server says onto `out` as records, if the handshake got that far.
+fn Guard.seal(mut g: Guard, said: std.bytes.Bytes) {
+    if g.live.is_empty() || !g.live[0].is_alive() { return }
+    g.out.reserve(tls.sealed_len(said.len()))
+    let _ = g.live[0].seal(said.view_of(), mut g.out)
+}
+
+/// `seal`, and then everything there is to send in the place of `said`.
+fn Guard.cover(mut g: Guard, mut said: std.bytes.Bytes) {
+    g.seal(said)
+    said.clear()
+    said.push_bytes(g.out.view_of())
+    g.out.clear()
+}
+
+fn Guard.close(move g: Guard) {
+    g.drop_all()
+    let Guard { server, shaking, live, .. } = move g
+    shaking.drain_with { move hs => { let _ = hs.abort() } }
+    live.drain_with { move s => s.abort() }
+    server.close()
+}
+
+/// `guard_of`, where a server or none is asked for.
+fn guards(host: str, by: u8) -> Vec<Guard> fails { tls.CertWriteError, tls.ServerConfigError } {
+    let all = Vec.new_linear<Guard>()
+    errdefer { all.drain_with { move g => g.close() } }
+    all.push_linear(guard_of(host, by, 0, 10)?)
+    all
+}
+
+fn trusting(by: u8) -> skeyti.Tls needs { std.sys.Random } fails { skeyti.TlsError, std.os.Errno } {
+    let pem: Vec<u8> = try { pem_of(by)? } catch { _ => [] }
+    skeyti.Tls.trusting(pem)?
+}
+
+/// A client that trusts authority `by`, and expects 127.0.0.1.
+fn tls_client(by: u8, web: bool) -> skeyti.Client
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.TlsError, std.os.Errno, std.sys.IoError }
+{
+    tls_client_at(.Address(std.sys.SocketAddr.localhost(PORT)), trusting(by)?, web)?
+}
+
+fn tls_client_at(move place: skeyti.Place, move with: skeyti.Tls, web: bool) -> skeyti.Client
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
+{
+    let connect = skeyti.Connect { client_id: "sim", clean_session: false, keep_alive: 20 }
+    let websocket: Option<skeyti.WebSocket> = if web { .Some(skeyti.WebSocket.new("sim", "/mqtt")?) } else { .None }
+    skeyti.Client.new(move place, skeyti.ClientOptions {
+        session: skeyti.Options { connect: move connect, window: 5 }, backoff: skeyti.Backoff { first: 100 * MS, max: 1600 * MS }, dial_timeout: 2000 * MS,
+        max_packet: 1000, websocket, tls: .Some(move with),
+    })?
+}
+
+// Without a network: `Channel` and `Guard`, with the bytes carried by hand.
+
+fn bytes_of(v: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(v)
+    b
+}
+
+/// Carries bytes both ways until the handshake is over or failed.
+fn shake(mut c: skeyti.Channel, mut g: Guard, host: str, now: std.time.Timestamp) fails { skeyti.TlsError } {
+    let out = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    g.meet()
+    c.begin(host, now, mut out)?
+    for _ in 0..4 {
+        let _ = g.uncover(out)
+        out.clear()
+        let back = std.bytes.Bytes.new()
+        g.cover(mut back)
+        let failed: Option<skeyti.TlsError> = try { let _ = c.take(back, mut plain, mut out)?; .None } catch { e => .Some(e) }
+        if failed is .Some(e) { let _ = g.uncover(out); fail e }
+    }
+}
+
+/// How a client that trusts authority 7 fares with a server.
+fn verdict_on(host: str, by: u8, from: i64, to: i64, asked: str, name: Option<str>) -> Result<Vec<u8>, skeyti.TlsError>
+    needs { std.sys.Random } fails { skeyti.TlsError, tls.CertWriteError, tls.ServerConfigError, std.os.Errno }
+{
+    let with = trusting(TRUSTED)?
+    if name is .Some(n) { with.expect_name(n)? }
+    let g = guard_of(host, by, from, to)?
+    let c = skeyti.Channel.new(move with)
+    let r: Result<Vec<u8>, skeyti.TlsError> = try { shake(mut c, mut g, asked, at_day(3))?; .Ok(g.alerts.clone()) } catch { e => .Err(e) }
+    // A client that says no says why.
+    if r is .Err(_) && g.met == 1 && asked != "no name" { assert g.alerts.len() == 1 }
+    if r is .Ok(_) { assert c.is_open() } else { assert !c.is_open() }
+    c.close()
+    g.close()
+    r
+}
+
+test "RFC 9525: the certificate has to be for this server, from somebody we trust, and for today" {
+    provide { std.sys.Random.Fixed } {
+        assert verdict_on("a.example", 7, 0, 10, "a.example", .None)? == .Ok([])
+        assert verdict_on("a.example", 7, 0, 10, "A.Example", .None)? == .Ok([])
+        assert verdict_on("127.0.0.1", 7, 0, 10, "127.0.0.1", .None)? == .Ok([])
+        assert verdict_on("::1", 7, 0, 10, "[::1]", .None)? == .Ok([])
+        assert verdict_on("a.example", 7, 0, 10, "b.example", .None)? == .Err(.Certificate(.WrongName))
+        assert verdict_on("a.example", 7, 0, 10, "127.0.0.1", .None)? == .Err(.Certificate(.WrongName))
+        assert verdict_on("a.example", 7, 0, 10, "127.0.0.1", .Some("a.example"))? == .Ok([])
+        assert verdict_on("a.example", 7, 0, 10, "a.example", .Some("b.example"))? == .Err(.Certificate(.WrongName))
+        assert verdict_on("a.example", 8, 0, 10, "a.example", .None)? == .Err(.Certificate(.Untrusted))
+        assert verdict_on("a.example", 7, 0, 2, "a.example", .None)? == .Err(.Certificate(.Expired))
+        assert verdict_on("a.example", 7, 4, 10, "a.example", .None)? == .Err(.Certificate(.NotYetValid))
+        assert verdict_on("a.example", 7, 0, 10, "no name", .None)? == .Err(.BadName)
+    }
+}
+
+test "what cannot be trusted is refused at once" {
+    provide { std.sys.Random.Fixed, std.sys.TlsRoots.Test } {
+        for text in ["", "no pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", "-----BEGIN CERTIFICATE-----\nAAAA\n"] {
+            let e: Option<skeyti.TlsError> = try { let _ = skeyti.Tls.trusting(std.bytes.of_str(text))?; .None } catch { skeyti.TlsError.NoRoots => .Some(.NoRoots), _ => .None }
+            assert e == .Some(.NoRoots)
+        }
+        std.sys.TlsRoots.TestControl.set_pem(pem_of(7)?)
+        let _ = skeyti.Tls.system()?
+        std.sys.TlsRoots.TestControl.set_pem([])
+        let none: bool = try { let _ = skeyti.Tls.system()?; false } catch { skeyti.TlsError.NoRoots => true, _ => false }
+        assert none
+        std.sys.TlsRoots.TestControl.set_error(.NotFound, "roots")
+        let unread: bool = try { let _ = skeyti.Tls.system()?; false } catch { std.sys.IoError { kind, .. } => kind == .NotFound, _ => false }
+        assert unread
+        let t = trusting(7)?
+        for name in ["", "a b", "*.example", "1.2.3"] {
+            let bad: bool = try { t.expect_name(name)?; false } catch { skeyti.TlsError.BadName => true, _ => false }
+            assert bad
+        }
+    }
+}
+
+test "RFC 8446 5.1: any cutting of the stream gives the same bytes, also over a change of keys" (seed: u64) {
+    provide { std.sys.Random.Fixed } {
+        let r = std.rand.seeded(seed)
+        let with = trusting(7)?
+        let g = guard_of("a.example", 7, 0, 10)?
+        let c = skeyti.Channel.new(move with)
+        try { shake(mut c, mut g, "a.example", at_day(1))? } catch { e => assert "$e" == "" }
+        let sent: Vec<u8> = []
+        let stream = std.bytes.Bytes.new()
+        for _ in 0..20 {
+            let part: Vec<u8> = []
+            for _ in 0..r.below(if r.below(8) == 0 { 40000 } else { 300 }) { part.push(r.below(256).to_u8()) }
+            sent.push_bytes(part)
+            let b = bytes_of(part)
+            g.cover(mut b)
+            stream.push_bytes(b.view_of())
+            if r.below(3) == 0 { let _ = g.live[0].update_keys(if r.below(2) == 0 { .Requested } else { .NotRequested }, mut stream) }
+        }
+        let plain = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < stream.len() {
+            let n = std.num.min(r.below(if r.below(2) == 0 { 7 } else { 30000 }) + 1, stream.len() - at)
+            let ended = try { c.take(bytes_of(stream.view_range(at, at + n)), mut plain, mut out)? } catch { _ => true }
+            assert !ended
+            at = at + n
+            // Less than one record is kept.
+            assert c.raw.len() < 16645
+        }
+        assert plain.view_of().eq(sent)
+        // The answers to the changes of keys are good, and what follows them too.
+        try { c.wrap(sent, mut out)? } catch { e => assert "$e" == "" }
+        let back = g.uncover(out)
+        assert !g.broken
+        assert back.view_of().eq(sent)
+        c.close()
+        g.close()
+    }
+}
+
+test "RFC 8446 5.2: one changed bit and nothing after it is believed" (seed: u64) {
+    provide { std.sys.Random.Fixed } {
+        let r = std.rand.seeded(seed)
+        for _ in 0..10 {
+            let with = trusting(7)?
+            let g = guard_of("a.example", 7, 0, 10)?
+            let c = skeyti.Channel.new(move with)
+            try { shake(mut c, mut g, "a.example", at_day(1))? } catch { e => assert "$e" == "" }
+            let b = bytes_of("first")
+            g.cover(mut b)
+            let good = b.len()
+            let more = bytes_of("second")
+            g.cover(mut more)
+            b.push_bytes(more.view_of())
+            // The second record: not its header's version, which nobody looks at, but the rest.
+            let at = good + r.below(b.len() - good)
+            if at == good + 1 || at == good + 2 { at = good + 5 }
+            let old = b.view_of()[at]
+            b.set(at, old ^ (1u8 << r.below(8).to_u8()))
+            let plain = std.bytes.Bytes.new()
+            let out = std.bytes.Bytes.new()
+            let failed: bool = try { let _ = c.take(b, mut plain, mut out)?; false } catch { skeyti.TlsError.Broken { alert } => alert != 0, _ => false }
+            // A length that grew waits for bytes that never come.
+            assert failed || at == good + 3 || at == good + 4
+            assert plain.view_of().eq("first")
+            if failed {
+                let _ = g.uncover(out)
+                assert g.alerts.len() == 1
+                // Dead for good.
+                let again: bool = try { c.wrap("x", mut out)?; false } catch { _ => true }
+                assert again
+            }
+            c.close()
+            g.close()
+        }
+    }
+}
+
+test "bytes that are not TLS, and a length over the limit" {
+    provide { std.sys.Random.Fixed } {
+        for bad in [std.bytes.of_str("HTTP/1.1 400 Bad Request\r\n\r\n"), [32u8, 2, 0, 0, 0], [22u8, 3, 3, 0xFF, 0xFF], [23u8, 3, 3, 0, 1, 0]] {
+            let c = skeyti.Channel.new(trusting(7)?)
+            let out = std.bytes.Bytes.new()
+            let plain = std.bytes.Bytes.new()
+            try { c.begin("a.example", at_day(1), mut out)? } catch { e => assert "$e" == "" }
+            let broken: bool = try { let _ = c.take(bytes_of(bad), mut plain, mut out)?; false } catch { skeyti.TlsError.Broken { .. } => true, _ => false }
+            assert broken && plain.is_empty()
+            c.close()
+        }
+        // The server's alert for "no such version", and another one.
+        for (code, want) in [(70u8, skeyti.TlsError.OldVersion), (40u8, skeyti.TlsError.Refused { alert: 40 })] {
+            let c = skeyti.Channel.new(trusting(7)?)
+            let out = std.bytes.Bytes.new()
+            let plain = std.bytes.Bytes.new()
+            try { c.begin("a.example", at_day(1), mut out)? } catch { e => assert "$e" == "" }
+            let e: Option<skeyti.TlsError> = try { let _ = c.take(bytes_of([21u8, 3, 3, 0, 2, 2, code]), mut plain, mut out)?; .None } catch { e => .Some(e) }
+            assert e == .Some(want)
+            c.close()
+        }
+    }
+}
+
+test "every connection draws its own keys, and a seed that was used is gone" {
+    provide { std.sys.Random.Fixed } {
+        let c = skeyti.Channel.new(trusting(7)?)
+        let seen: Vec<Vec<u8>> = []
+        for _ in 0..3 {
+            let out = std.bytes.Bytes.new()
+            // The same moment each time.
+            try { c.begin("a.example", at_day(1), mut out)? } catch { e => assert "$e" == "" }
+            let hello = out.view_of().to_vec()
+            assert !seen.contains(hello)
+            seen.push(hello)
+        }
+        c.close()
+    }
+}
+
+// On the simulated network.
+
+test "MQTT over TLS: nothing readable on the wire, a proper end, and names that follow the place" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
+        let v = Server.start()?
+        let g = guards("127.0.0.1", TRUSTED)?
+        defer { g.drain_with { move x => x.close() } }
+        g[0].listens = true
+        let c = tls_client(TRUSTED, false)?
+        errdefer { let _ = c.close() }
+        let t = c.publish(skeyti.Message { topic: "secret/topic", payload: [0u8, 1], qos: 2 })?
+        assert run_by(mut c, mut v, mut g, skeyti.SECOND) == .Some(.Connected(false))
+        assert run_by(mut c, mut v, mut g, skeyti.SECOND) == .Some(.Published { ticket: t, outcome: .Acknowledged })
+        v.say(publish_of("n", .ExactlyOnce { id: 9, dup: false }))
+        assert run_by(mut c, mut v, mut g, skeyti.SECOND) == .Some(.Received { message: msg("n", 2), dup: false })
+        // Idle long enough for pings.
+        assert run_by(mut c, mut v, mut g, 60 * skeyti.SECOND) == .None
+        assert v.pings >= 2
+        assert c.close() == [skeyti.Event.Disconnected(.Asked)]
+        v.serve_by(mut g)
+        assert v.goodbyes == 1
+        assert g[0].ends == 1
+        assert g[0].heard.len() > 500
+        assert !std.text.from_utf8_lossy(g[0].heard).contains("secret")
+        v.stop()
+    }
+}
+
+test "a server that cannot prove its name hears no MQTT, and is asked again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
+        let v = Server.start()?
+        v.listens = true
+        let wrong = guards("127.0.0.1", 8)?
+        defer { wrong.drain_with { move x => x.close() } }
+        let c = tls_client(TRUSTED, false)?
+        errdefer { let _ = c.close() }
+        let t = c.publish(numbered(1, 1))?
+        for _ in 0..3 { assert run_by(mut c, mut v, mut wrong, 5 * skeyti.SECOND) == .Some(.Disconnected(.Tls(.Certificate(.Untrusted)))) }
+        assert !c.is_stopped()
+        assert c.connects() == 0
+        // unknown_ca
+        v.serve_by(mut wrong)
+        assert wrong[0].alerts.contains(48u8) && wrong[0].shaken == 0
+        // No TLS at all: the server hangs up on bytes that are no MQTT, or says nothing.
+        let e = run(mut c, mut v, 10 * skeyti.SECOND)
+        assert e == .Some(.Disconnected(.NoReply)) || e == .Some(.Disconnected(.ServerClosed))
+        assert c.connects() == 0
+        let right = guards("127.0.0.1", TRUSTED)?
+        defer { right.drain_with { move x => x.close() } }
+        assert run_by(mut c, mut v, mut right, 10 * skeyti.SECOND) == .Some(.Connected(false))
+        assert run_by(mut c, mut v, mut right, skeyti.SECOND) == .Some(.Published { ticket: t, outcome: .Acknowledged })
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "a client goes from one name to the next, and each has to prove its own" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
+        std.sys.DnsTable.set("a.example", ["127.0.0.2"])
+        std.sys.DnsTable.set("b.example", ["127.0.0.3"])
+        let a = Server.start_on(machine(2)?)?
+        let b = Server.start_on(machine(3)?)?
+        let at_a = guards("a.example", TRUSTED)?
+        defer { at_a.drain_with { move x => x.close() } }
+        let at_b = guards("b.example", TRUSTED)?
+        defer { at_b.drain_with { move x => x.close() } }
+        let c = tls_client_at(.Name { host: "a.example", port: PORT }, trusting(TRUSTED)?, false)?
+        errdefer { let _ = c.close() }
+        assert run_by(mut c, mut a, mut at_a, skeyti.SECOND) == .Some(.Connected(false))
+        a.hang_up()
+        assert run_by(mut c, mut a, mut at_a, skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
+        let _ = c.aim(.Name { host: "b.example", port: PORT }, [], true)
+        assert run_by(mut c, mut b, mut at_b, skeyti.SECOND) == .Some(.Connected(false))
+        b.hang_up()
+        assert run_by(mut c, mut b, mut at_b, skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
+        // The name leads to the wrong machine.
+        std.sys.DnsTable.set("b.example", ["127.0.0.2"])
+        assert run_by(mut c, mut a, mut at_a, skeyti.SECOND) == .Some(.Disconnected(.Tls(.Certificate(.WrongName))))
+        let _ = c.close()
+        a.stop()
+        b.stop()
+    }
+}
+
+test "a name no certificate can have stops the client" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
+        std.sys.DnsTable.set("a..b", ["127.0.0.1"])
+        let v = Server.start()?
+        let c = tls_client_at(.Name { host: "a..b", port: PORT }, trusting(TRUSTED)?, false)?
+        errdefer { let _ = c.close() }
+        assert c.next(skeyti.SECOND) == .Some(.Disconnected(.Tls(.BadName)))
+        assert c.is_stopped()
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "a server that takes the connection and is silent about TLS" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
+        let v = Server.start()?
+        let d = tls_client(TRUSTED, false)?
+        errdefer { let _ = d.close() }
+        let from = std.sys.Clock.now()
+        assert d.next(10 * skeyti.SECOND) == .Some(.Disconnected(.NoReply))
+        assert std.sys.Clock.now() - from >= 2 * skeyti.SECOND
+        // Closed in the middle of a handshake.
+        let _ = d.next(500 * MS)
+        let _ = d.close()
+        v.stop()
+    }
+}
+
+test "the last packet counts, also with the end of TLS right behind it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
+        let v = Server.start()?
+        let g = guards("127.0.0.1", TRUSTED)?
+        defer { g.drain_with { move x => x.close() } }
+        let c = tls_client(TRUSTED, false)?
+        errdefer { let _ = c.close() }
+        assert run_by(mut c, mut v, mut g, skeyti.SECOND) == .Some(.Connected(false))
+        v.say(publish_of("n", .AtMostOnce))
+        let last = std.bytes.Bytes.new()
+        last.push_bytes(v.out.view_of())
+        v.out.clear()
+        g[0].cover(mut last)
+        g[0].live[0].close_notify_in_place(mut last)
+        if v.conn is .Some(raw) { let _ = write_on(raw, last) }
+        assert c.next(skeyti.SECOND) == .Some(.Received { message: msg("n", 0), dup: false })
+        assert c.next(skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "a flood over TLS is delivered whole and in order" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
+        let v = Server.start()?
+        let g = guards("127.0.0.1", TRUSTED)?
+        defer { g.drain_with { move x => x.close() } }
+        let c = tls_client(TRUSTED, false)?
+        errdefer { let _ = c.close() }
+        assert run_by(mut c, mut v, mut g, skeyti.SECOND) == .Some(.Connected(false))
+        for n in 0u64..5000 { v.say(.Publish(skeyti.Publish { topic: "n", payload: [(n / 256).to_u8(), (n % 256).to_u8()], delivery: .AtMostOnce })) }
+        let next: u64 = 0
+        while next < 5000 {
+            match move run_by(mut c, mut v, mut g, skeyti.SECOND) {
+                .Some(.Received { message, .. }) => { if number(message.payload) != next { break }; next = next + 1 },
+                _ => break,
+            }
+        }
+        assert next == 5000
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "a server that does not read does not make the client's buffers grow" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
+        let v = Server.start()?
+        let g = guards("127.0.0.1", TRUSTED)?
+        defer { g.drain_with { move x => x.close() } }
+        let c = tls_client(TRUSTED, false)?
+        errdefer { let _ = c.close() }
+        assert run_by(mut c, mut v, mut g, skeyti.SECOND) == .Some(.Connected(false))
+        // Every write would block now.
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 1 })
+        let big: Vec<u8> = [7u8; 4000].to_vec()
+        let taken: u64 = 0
+        for _ in 0..50 {
+            for _ in 0..50 { try { let _ = c.publish(skeyti.Message { topic: "n", payload: big.clone() })?; taken = taken + 1 } catch { _ => () } }
+            let _ = c.next(0)
+        }
+        // The queue holds 1000, 64 KiB are on the way, and a write or two got through. As many as without TLS.
+        assert taken >= 1000 && taken < 1050
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "TLS, with and without a WebSocket, on a bad network" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
+        let g = guards("127.0.0.1", TRUSTED)?
+        defer { g.drain_with { move x => x.close() } }
+        for web in [false, true] {
+            assert chaos_by(seed, std.sim.NetFaults { short_io: true, eagain_one_in: 4, base_delay_ns: 5 * MS, max_jitter_ns: 80 * MS }, false, web, false, mut g)? == ""
+            assert chaos_by(seed, std.sim.NetFaults { base_delay_ns: 5 * MS, max_jitter_ns: 60 * MS, connect_timeout_one_in: 3 }, true, web, false, mut g)? == ""
+        }
+        assert chaos_by(seed, std.sim.NetFaults { short_io: true, reset_one_in: 200, base_delay_ns: 2 * MS, max_jitter_ns: 30 * MS }, false, false, false, mut g)? == ""
+    }
+}

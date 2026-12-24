@@ -17,6 +17,8 @@ impl Show for Reason {
         let name = match x.code {
             0x00 => "success",
             0x04 => "disconnect with will",
+            0x18 => "continue authentication",
+            0x19 => "re-authenticate",
             0x10 => "no matching subscribers",
             0x11 => "no subscription existed",
             0x80 => "unspecified error",
@@ -137,7 +139,7 @@ impl Show for Property {
     fn show(x: Self, mut s: str) { s.push("property ${x.id()}") }
 }
 
-/// Stands for the will's own properties beside the packet types 1 to 14 (3.1.3.2).
+/// Stands for the will's own properties beside the packet types 1 to 15 (3.1.3.2).
 priv const IN_WILL: u8 = 0
 
 /// Whether property `id` may stand in packet type `kind` (table 2-4).
@@ -147,11 +149,12 @@ priv fn fits(kind: u8, id: u8) -> bool {
         0x0B => kind == 3 || kind == 8,
         0x11 => kind == 1 || kind == 2 || kind == 14,
         0x12 | 0x13 | 0x1A | 0x24 | 0x25 | 0x28 | 0x29 | 0x2A => kind == 2,
-        0x15 | 0x16 | 0x21 | 0x22 | 0x27 => kind == 1 || kind == 2,
+        0x15 | 0x16 => kind == 1 || kind == 2 || kind == 15,
+        0x21 | 0x22 | 0x27 => kind == 1 || kind == 2,
         0x17 | 0x19 => kind == 1,
         0x18 => kind == IN_WILL,
         0x1C => kind == 2 || kind == 14,
-        0x1F => kind == 2 || (kind >= 4 && kind <= 7) || kind == 9 || kind == 11 || kind == 14,
+        0x1F => kind == 2 || (kind >= 4 && kind <= 7) || kind == 9 || kind == 11 || kind == 14 || kind == 15,
         0x23 => kind == 3,
         0x26 => true,
         _ => false,

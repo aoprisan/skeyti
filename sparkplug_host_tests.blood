@@ -206,10 +206,8 @@ test "Sparkplug host: limits, types it cannot read, and messages to ignore" {
     let p = plant()
     p.max_nodes = 1
     p.max_devices = 1
-    // A DataSet with an alias: known, but skipped, in the birth and later.
-    let b: Vec<u8> = [0x18u8, 0, 0x12, 9, 0x0A, 1, 'd', 0x10, 7, 0x20, 16, 0x8A, 1]
-    b[3] = 10
-    b.push(0)
+    // A DataSet of one column that is nowhere, with an alias: known, but skipped, in the birth and later.
+    let b: Vec<u8> = [0x18u8, 0, 0x12, 12, 0x0A, 1, 'd', 0x10, 7, 0x20, 16, 0x8A, 1, 2, 8, 1]
     p.hear(skeyti.Message { topic: "spBv1.0/plant/NBIRTH/line 1", payload: b.clone() }, 1, 1)
     assert told(mut p) == [HostEvent.NodeBorn { node: node_id(), metrics: [], skipped: 1 }]
     p.hear(skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: [0x18u8, 1, 0x12, 2, 0x10, 7] }, 1, 1)
@@ -332,7 +330,7 @@ fn pursuit(mut t: std.Tape) -> str {
 
 /// The host on the simulated network, with a node behind the server.
 fn watch(seed: u64, faults: std.sim.NetFaults, v5: bool) -> str
-    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    needs { std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
     fails { EdgeError, HostError, skeyti.EncodeError, skeyti.RestoreError, std.os.Errno, std.sys.IoError }
 {
     std.sim.Env.seed(seed)
@@ -342,7 +340,7 @@ fn watch(seed: u64, faults: std.sim.NetFaults, v5: bool) -> str
     let o = host_options(skeyti.SECOND)
     o.rebirth_wait = 300 * skeyti.tests.MS
     if v5 { o.client.session.connect.version = .V5 }
-    let h = HostApp.new(std.sys.SocketAddr.localhost(skeyti.tests.PORT), move o)?
+    let h = HostApp.new(.Address(std.sys.SocketAddr.localhost(skeyti.tests.PORT)), move o)?
     errdefer { h.close() }
     std.sim.Env.set_net_faults(faults)
     let e = Edge.new(options(.Some("scada"), seed % 2 == 0, false), metrics(), 10)?
@@ -439,7 +437,7 @@ fn stamp_of(b: Vec<u8>, online: bool) -> Option<u64> {
 }
 
 test "Sparkplug host: cuts, lost messages and its own death" (seed: u64) {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
         let faults = std.sim.NetFaults { short_io: true, reset_one_in: 500, base_delay_ns: 2 * skeyti.tests.MS, max_jitter_ns: 20 * skeyti.tests.MS }
         assert watch(seed, faults, false)? == ""
         assert watch(seed, faults, true)? == ""

@@ -6,7 +6,7 @@ fn entry(name: str, move value: Value) -> Entry {
     Entry { name: .Some(name.clone()), alias: .None, timestamp: 5, typed: true, historical: false, transient: false, value }
 }
 
-fn read(b: [u8], max: u64) -> Option<Incoming> { try { .Some(read_payload(b, max)?) } catch { _ => .None } }
+fn read(b: [u8], max: u64) -> Option<Incoming> { try { .Some(read_payload(b, max, 1000)?) } catch { _ => .None } }
 
 /// What a receiver makes of `value` when it knows the type.
 fn through(value: Value) -> Option<Value> {
@@ -102,7 +102,7 @@ test "Sparkplug: negative numbers in either width, and none that does not fit" {
 
 /// Why `b` is no payload.
 fn no_payload(b: Vec<u8>, max: u64) -> Option<PayloadError> {
-    try { let _ = read_payload(b, max)?; .None } catch { e => .Some(e) }
+    try { let _ = read_payload(b, max, 1000)?; .None } catch { e => .Some(e) }
 }
 
 test "Sparkplug: malformed payloads are errors, and unknown fields are not" {
@@ -115,8 +115,8 @@ test "Sparkplug: malformed payloads are errors, and unknown fields are not" {
         [0x08u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 2],
     ]
     for b in bad { assert no_payload(b, 10) == .Some(.Malformed) }
-    // uuid, body, an extension, and a metric with properties.
-    assert no_payload([0x22u8, 1, 'x', 0x2A, 1, 9, 0x30, 1, 0x12, 4, 0x4A, 2, 1, 2], 10) == .None
+    // uuid, body, an extension, and properties with a field nobody knows.
+    assert no_payload([0x22u8, 1, 'x', 0x2A, 1, 9, 0x30, 1, 0x12, 4, 0x4A, 2, 0x18, 2], 10) == .None
     assert no_payload([0x12u8, 0, 0x12, 0, 0x12, 0], 3) == .None
     assert no_payload([0x12u8, 0, 0x12, 0, 0x12, 0], 2) == .Some(.TooManyMetrics)
 }

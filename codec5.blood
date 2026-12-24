@@ -126,6 +126,9 @@ priv fn put_subscribe5(mut out: Vec<u8>, id: PacketId, filters: Vec<Subscription
     }
 }
 
+/// Whether AUTH may carry `r` (3.15.2.1).
+priv fn is_auth(r: Reason) -> bool { r.code == 0 || r.code == 0x18 || r.code == 0x19 }
+
 /// The first byte of `p` and everything after its length.
 priv fn body5(p: Packet) -> (u8, Vec<u8>) fails { EncodeError } {
     let b: Vec<u8> = []
@@ -213,6 +216,15 @@ priv fn body5(p: Packet) -> (u8, Vec<u8>) fails { EncodeError } {
             if !reason.is_failure() && reason.code != 4 { fail EncodeError.BadReason { code: reason.code } }
             b.push(reason.code)
             0xE0
+        },
+        .Auth { reason, properties } => {
+            if !is_auth(reason) { fail EncodeError.BadReason { code: reason.code } }
+            // Success without properties may be left out as a whole (3.15.2.1).
+            if reason.code != 0 || !properties.is_empty() {
+                b.push(reason.code)
+                put_properties(mut b, 15, properties)?
+            }
+            0xF0
         },
     }
     (first, b)
@@ -322,8 +334,7 @@ priv fn get_subscription5(mut r: std.bytes.Reader) -> Subscription fails { Decod
 priv fn packet5(first: u8, body: [u8]) -> Packet fails { DecodeError } {
     let kind = first / 16
     let flags = first % 16
-    // 15 is AUTH, which nobody may send to a client that named no method (4.12).
-    if kind == 0 || kind == 15 { fail DecodeError.BadType { kind } }
+    if kind == 0 { fail DecodeError.BadType { kind } }
     let reserved: u8 = if kind == 6 || kind == 8 || kind == 10 { 2 } else { 0 }
     if kind != 3 && flags != reserved { fail DecodeError.BadFlags { first } }
     let r = std.bytes.Reader.new(body)
@@ -380,6 +391,11 @@ priv fn packet5(first: u8, body: [u8]) -> Packet fails { DecodeError } {
         },
         12 => .PingReq,
         13 => .PingResp,
+        15 => {
+            let reason = Reason { code: if r.remaining() == 0 { 0 } else { get_u8(mut r)? } }
+            if !is_auth(reason) { fail DecodeError.BadReason { code: reason.code } }
+            .Auth { reason, properties: if r.remaining() == 0 { [] } else { get_properties(mut r, 15)? } }
+        },
         _ => {
             let reason = get_reason(mut r, 14)?
             if reason.code == 0 {

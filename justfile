@@ -26,6 +26,14 @@ interop:
 interop-mochi:
     interop/mochi.sh
 
+# Enhanced authentication; needs a C compiler, mosquitto-dev, libmosquitto-dev and libssl-dev
+interop-scram:
+    interop/scram.sh
+
+# TLS; needs openssl 3
+interop-tls:
+    interop/tls.sh
+
 # The Sparkplug edge node and host; needs `pip install paho-mqtt pysparkplug`
 interop-sparkplug:
     interop/sparkplug.sh

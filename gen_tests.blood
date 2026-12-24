@@ -163,7 +163,7 @@ fn gen_publish5(mut t: std.Tape) -> skeyti.Publish {
 
 /// A valid MQTT 5 packet that decodes to itself.
 fn gen_packet5(mut t: std.Tape) -> skeyti.Packet {
-    match t.pick(12) {
+    match t.pick(13) {
         0 => {
             let c = gen_connect(mut t)
             c.version = .V5
@@ -198,6 +198,7 @@ fn gen_packet5(mut t: std.Tape) -> skeyti.Packet {
             if properties.is_empty() { .Subscribe { id: gen_id(mut t), filters } } else { .SubscribeWith { id: gen_id(mut t), filters, properties } }
         },
         8 | 9 => .Publish(gen_publish5(mut t)),
+        10 => .Auth { reason: skeyti.Reason { code: match t.pick(3) { 0 => 0, 1 => 0x18, _ => 0x19 } }, properties: gen_properties(mut t, [0x15u8, 0x16, 0x1F]) },
         _ => loop {
             // What both versions have. MQTT 5 says the others with packets of its own.
             let p = gen_packet(mut t)

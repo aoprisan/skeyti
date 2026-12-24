@@ -1,0 +1,188 @@
+/// TLS 1.3 under MQTT and WebSocket, by Blood's own `tls` package. Experimental: that package is early,
+/// unaudited and, in its authors' words, not for production. Bytes in, bytes out: no `needs` but to make a `Tls`.
+/// Decisions are in ADR 0016.
+namespace skeyti
+
+/// Whom to trust, and what else a TLS connection needs. There is no way to do without the check of the
+/// certificate. Make a new one for every client: copies would draw the same keys.
+pub struct Tls {
+    priv roots: tls.TrustStore,
+    /// Instead of the host in `Place`.
+    priv name: Option<str>,
+    priv protocols: Vec<str>,
+    /// Makes the keys of the next connection, and is replaced then: whoever reads it later learns nothing of
+    /// connections that are over.
+    priv seed: [u8; 32],
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TlsError {
+    /// None of the certificates to trust can be used, or the text is not PEM.
+    NoRoots,
+    /// No certificate can be for a name like this. The client stops.
+    BadName,
+    /// The server showed no certificate that proves its name.
+    Certificate { error: CertificateError },
+    /// The server speaks no TLS 1.3.
+    OldVersion,
+    /// The server ended it with this alert (RFC 8446, 6).
+    Refused { alert: u8 },
+    /// What came is not TLS, or somebody changed it. The alert is what we answered.
+    Broken { alert: u8 },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CertificateError {
+    /// Also when the clock of this machine is wrong.
+    Expired,
+    NotYetValid,
+    /// It is for another server.
+    WrongName,
+    /// Nobody we trust signed it.
+    Untrusted,
+    /// It breaks a rule, or uses what Blood's package cannot check.
+    Unusable,
+}
+
+/// Trusts whom the machine trusts.
+pub fn Tls.system() -> Tls needs { std.sys.TlsRoots, std.sys.Random } fails { TlsError, std.sys.IoError, std.os.Errno } {
+    let roots = try { tls.TrustStore.system()? } catch {
+        tls.Error.Io { fault } => fail fault,
+        _ => fail TlsError.NoRoots,
+    }
+    Tls.over(move roots)?
+}
+
+/// Trusts only the certificates in `pem`, as from the file of a company's own authority. The machine's are not added.
+pub fn Tls.trusting(pem: [u8]) -> Tls needs { std.sys.Random } fails { TlsError, std.os.Errno } {
+    let roots = try { tls.TrustStore.from_pem(pem)? } catch { _ => fail TlsError.NoRoots }
+    Tls.over(move roots)?
+}
+
+priv fn Tls.over(move roots: tls.TrustStore) -> Tls needs { std.sys.Random } fails { TlsError, std.os.Errno } {
+    if roots.len() == 0 { fail TlsError.NoRoots }
+    let seed = tls.array32(std.sys.Random.bytes(32)?)
+    Tls { roots, name: .None, protocols: [], seed }
+}
+
+/// The certificate has to be for `name`, a host or an IP address, whatever the `Place` says.
+pub fn Tls.expect_name(mut t: Tls, name: str) fails { TlsError } {
+    let _ = server_name(name)?
+    t.name = .Some(name.clone())
+}
+
+/// Protocol names to offer (ALPN, RFC 7301), as some servers ask for on port 443. None are offered otherwise.
+pub fn Tls.offer(mut t: Tls, protocols: Vec<str>) { t.protocols = protocols.clone() }
+
+priv fn server_name(host: str) -> tls.ServerName fails { TlsError } { try { tls.ServerName.parse(host)? } catch { _ => fail TlsError.BadName } }
+
+/// 32 bytes for one handshake. The time is in there for programs that copy a `Tls` after all.
+priv fn Tls.draw(mut t: Tls, host: str, now: std.time.Timestamp) -> [u8; 32] {
+    let seed = tls.array32(std.crypto.hmac_sha256(t.seed, "skeyti hello ${now.ns} $host"))
+    t.seed = tls.array32(std.crypto.hmac_sha256(t.seed, "skeyti next"))
+    seed
+}
+
+/// The TLS of one client: the settings for good, the keys for one connection at a time.
+linear struct Channel {
+    with: Tls,
+    roots: std.sync.Shared<tls.TrustStore>,
+    /// One at most between them. Lists, because the value inside an `Option` cannot be changed in place, and
+    /// keys that are moved leave copies behind.
+    shaking: Vec<tls.TlsHandshake>,
+    live: Vec<tls.Session>,
+    /// What came and is not a whole record yet: less than one record.
+    raw: std.bytes.Bytes,
+}
+
+fn Channel.new(move with: Tls) -> Channel {
+    let roots = std.mem.replace(mut with.roots, tls.TrustStore.new())
+    Channel { with, roots: std.sync.Shared.new(move roots), shaking: Vec.new_linear<tls.TlsHandshake>(), live: Vec.new_linear<tls.Session>(), raw: std.bytes.Bytes.new() }
+}
+
+/// Starts a connection to `host`, on a channel that is new or was `reset`, and puts the first message onto `out`.
+fn Channel.begin(mut c: Channel, host: str, now: std.time.Timestamp, mut out: std.bytes.Bytes) fails { TlsError } {
+    let name: str = match c.with.name { .Some(n) => n.clone(), .None => host.clone() }
+    let server = server_name(name)?
+    let seed = c.with.draw(name, now)
+    let maker = tls.Client.from_shared(move server, c.roots.share(), c.with.protocols.clone(), [])
+    let hs = maker.handshake(seed, now)
+    maker.close()
+    c.shaking.push_linear(move hs)
+    let plain = std.bytes.Bytes.new()
+    let _ = c.take(std.bytes.Bytes.new(), mut plain, mut out)?
+}
+
+/// Whether the server has proven its name, and bytes can go both ways.
+fn Channel.is_open(c: Channel) -> bool { !c.live.is_empty() }
+
+/// Takes bytes from the network. What was inside goes onto `plain`, and what has to be answered onto `out`, also
+/// on failure. Answers whether the server said that nothing follows.
+fn Channel.take(mut c: Channel, bytes: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool fails { TlsError } {
+    c.raw.push_bytes(bytes.view_of())
+    if !c.shaking.is_empty() {
+        let hs = try { c.shaking.pop_linear()? } catch { std.NotFound { .. } => return false }
+        match (try { hs.step(mut c.raw, mut out)? } catch { e => fail told(e) }) {
+            .NeedMore { hs: waiting } => { c.shaking.push_linear(move waiting); return false },
+            .Established { session, .. } => c.live.push_linear(move session),
+        }
+    }
+    if c.live.is_empty() { return false }
+    loop {
+        match (try { c.live[0].open(mut c.raw, mut plain, mut out)? } catch { e => fail told(e) }) {
+            .NeedMore => return false,
+            .PeerClosed => return true,
+            .Data | .Handled => continue(),
+        }
+    }
+}
+
+/// Puts `plain` onto `out` so that only the server can read it.
+fn Channel.wrap(mut c: Channel, plain: [u8], mut out: std.bytes.Bytes) fails { TlsError } {
+    if c.live.is_empty() { fail TlsError.Broken { alert: 80 } }
+    out.reserve(tls.sealed_len(plain.len))
+    if c.live[0].seal(plain, mut out) is .Err(e) { fail told(e) }
+}
+
+/// Says that nothing follows, so that the server can tell the end from a cut.
+fn Channel.goodbye(mut c: Channel, mut out: std.bytes.Bytes) { if !c.live.is_empty() { c.live[0].close_notify_in_place(mut out) } }
+
+/// The connection is gone, and its keys with it.
+fn Channel.reset(mut c: Channel) {
+    while !c.shaking.is_empty() {
+        let hs = try { c.shaking.pop_linear()? } catch { std.NotFound { .. } => break }
+        let _ = hs.abort()
+    }
+    // In place first: a move would leave a copy.
+    if !c.live.is_empty() { c.live[0].mark_failed() }
+    while !c.live.is_empty() {
+        let s = try { c.live.pop_linear()? } catch { std.NotFound { .. } => break }
+        s.abort()
+    }
+    c.raw.clear()
+}
+
+fn Channel.close(move c: Channel) {
+    c.reset()
+    let Channel { roots, shaking, live, .. } = move c
+    roots.release()
+    shaking.drain_with { move hs => { let _ = hs.abort() } }
+    live.drain_with { move s => s.abort() }
+}
+
+priv const PROTOCOL_VERSION: u8 = 70
+
+priv fn told(e: tls.Error) -> TlsError {
+    match e {
+        .Cert { fault, .. } => .Certificate { error: match fault {
+            .Expired => .Expired,
+            .NotYetValid => .NotYetValid,
+            .NameMismatch => .WrongName,
+            .UnknownIssuer | .BadSignature => .Untrusted,
+            _ => .Unusable,
+        } },
+        .Alert { code, .. } => if code == PROTOCOL_VERSION { .OldVersion } else { .Refused { alert: code } },
+        .Protocol { rule, .. } => if rule == .VersionDowngrade { .OldVersion } else { .Broken { alert: rule.alert().code() } },
+        .Truncated { .. } | .Io { .. } => .Broken { alert: 0 },
+    }
+}
