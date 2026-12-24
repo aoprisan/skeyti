@@ -99,3 +99,116 @@ fn wire(p: skeyti.Packet) -> Vec<u8> {
     try { skeyti.encode(mut out, p)? } catch { e => assert "$e" == "no error" }
     out
 }
+
+// ---- MQTT 5 ----
+
+fn gen_text(mut t: std.Tape) -> str { "${gen_level(mut t)}-${t.pick(1000)}" }
+
+fn gen_property(mut t: std.Tape, id: u8) -> skeyti.Property {
+    let n = t.pick(65536)
+    let big = (n * 65536 + t.pick(65536)).to_u32()
+    match id {
+        0x01 => .PayloadIsText(t.bool()),
+        0x02 => .MessageExpiry(big),
+        0x03 => .ContentType(gen_text(mut t)),
+        0x08 => .ResponseTopic(gen_topic(mut t)),
+        0x09 => .CorrelationData(t.bytes(20)),
+        0x0B => .SubscriptionId(big % 268435455 + 1),
+        0x11 => .SessionExpiry(big),
+        0x12 => .AssignedClientId(gen_text(mut t)),
+        0x13 => .ServerKeepAlive(n.to_u16()),
+        0x15 => .AuthMethod(gen_text(mut t)),
+        0x16 => .AuthData(t.bytes(20)),
+        0x17 => .RequestProblemInfo(t.bool()),
+        0x18 => .WillDelay(big),
+        0x19 => .RequestResponseInfo(t.bool()),
+        0x1A => .ResponseInfo(gen_text(mut t)),
+        0x1C => .ServerReference(gen_text(mut t)),
+        0x1F => .ReasonText(gen_text(mut t)),
+        0x21 => .ReceiveMaximum(std.num.max(n, 1).to_u16()),
+        0x22 => .TopicAliasMaximum(n.to_u16()),
+        0x23 => .TopicAlias(std.num.max(n, 1).to_u16()),
+        0x24 => .MaximumQos(if t.bool() { 1 } else { 0 }),
+        0x25 => .RetainAvailable(t.bool()),
+        0x27 => .MaximumPacketSize(std.num.max(big, 1)),
+        0x28 => .WildcardsAvailable(t.bool()),
+        0x29 => .SubscriptionIdsAvailable(t.bool()),
+        0x2A => .SharedAvailable(t.bool()),
+        _ => .User { name: gen_text(mut t), value: gen_text(mut t) },
+    }
+}
+
+/// Some of the properties `ids`, in random order, and any number of user properties.
+fn gen_properties(mut t: std.Tape, ids: Vec<u8>) -> Vec<skeyti.Property> {
+    let all: Vec<skeyti.Property> = []
+    let left = ids.clone()
+    while !left.is_empty() && t.pick(4) != 0 {
+        let at = t.pick(left.len())
+        all.push(gen_property(mut t, left[at]))
+        let gone = left[at]
+        left.retain { x => x != gone }
+        if t.pick(3) == 0 { all.push(gen_property(mut t, 0x26)) }
+    }
+    all
+}
+
+fn gen_failure(mut t: std.Tape) -> skeyti.Reason { skeyti.Reason { code: (0x80 + t.pick(0x23)).to_u8() } }
+
+fn gen_publish5(mut t: std.Tape) -> skeyti.Publish {
+    let p = gen_publish(mut t)
+    p.properties = gen_properties(mut t, [1u8, 2, 3, 8, 9, 0x0B, 0x23])
+    p
+}
+
+/// A valid MQTT 5 packet that decodes to itself.
+fn gen_packet5(mut t: std.Tape) -> skeyti.Packet {
+    match t.pick(12) {
+        0 => {
+            let c = gen_connect(mut t)
+            c.version = .V5
+            c.properties = gen_properties(mut t, [0x11u8, 0x15, 0x16, 0x17, 0x19, 0x21, 0x22, 0x27])
+            let will = c.will.clone()
+            if move will is .Some(w) {
+                w.properties = gen_properties(mut t, [1u8, 2, 3, 8, 9, 0x18])
+                c.will = .Some(move w)
+            }
+            .Connect(c)
+        },
+        1 => .Welcome {
+            session_present: t.bool(),
+            properties: gen_properties(mut t, [0x11u8, 0x12, 0x13, 0x15, 0x16, 0x1A, 0x1C, 0x1F, 0x21, 0x22, 0x24, 0x25, 0x27, 0x28, 0x29, 0x2A]),
+        },
+        2 => .ConnAck(.Refused(.Code(skeyti.Reason { code: (0x89 + t.pick(0x17)).to_u8() }))),
+        3 => .PubAckFailed { id: gen_id(mut t), reason: gen_failure(mut t) },
+        4 => .PubRecFailed { id: gen_id(mut t), reason: gen_failure(mut t) },
+        5 => .DisconnectWith(if t.pick(3) == 0 { skeyti.Reason { code: 4 } } else { gen_failure(mut t) }),
+        6 => {
+            let reasons: Vec<skeyti.Reason> = []
+            for _ in 0..t.pick(4) + 1 { reasons.push(match t.pick(3) { 0 => skeyti.Reason { code: 0 }, 1 => skeyti.Reason { code: 0x11 }, _ => gen_failure(mut t) }) }
+            .UnsubAckCodes { id: gen_id(mut t), reasons }
+        },
+        7 => {
+            let filters: Vec<skeyti.Subscription> = []
+            for _ in 0..t.pick(4) + 1 {
+                let retained: skeyti.Retained = match t.pick(3) { 0 => .Send, 1 => .SendIfNew, _ => .Skip }
+                filters.push(skeyti.Subscription { filter: gen_filter(mut t), qos: gen_qos(mut t), no_local: t.bool(), as_published: t.bool(), retained })
+            }
+            .Subscribe { id: gen_id(mut t), filters }
+        },
+        8 | 9 => .Publish(gen_publish5(mut t)),
+        _ => loop {
+            // What both versions have. MQTT 5 says the others with packets of its own.
+            let p = gen_packet(mut t)
+            let same = !(p is .Connect(_)) && !(p is .ConnAck(.Accepted(_))) && !(p is .UnsubAck(_))
+            if same { break p }
+            continue()
+        },
+    }
+}
+
+/// The bytes of an MQTT 5 packet that must encode.
+fn wire5(p: skeyti.Packet) -> Vec<u8> {
+    let out: Vec<u8> = []
+    try { skeyti.encode_as(.V5, mut out, p)? } catch { e => assert "$e" == "no error" }
+    out
+}

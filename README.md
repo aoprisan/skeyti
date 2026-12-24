@@ -1,6 +1,6 @@
 # skeyti
 
-An MQTT 3.1.1 client for Blood.
+An MQTT 3.1.1 and MQTT 5 client for Blood.
 
 **Experimental.** Blood is early pre-alpha, and so is this package. Do not use it to control real equipment.
 
@@ -21,8 +21,8 @@ The name: Icelandic for "message" or "telegram".
 - **An outcome can be `Unknown`**: sent, and the connection's session ended before the answer. Nothing can
   tell whether the message was published. Sending it again may publish it twice.
 - **One QoS 2 case stays open.** When the server loses its session and the next connection is cut before
-  CONNACK arrives, a message from the server can be mistaken for an old one and dropped. MQTT 3.1.1 gives
-  a client no way to tell ([ADR 0004](docs/adr/0004-session-present-in-doubt.md)).
+  CONNACK arrives, a message from the server can be mistaken for an old one and dropped. Neither version of
+  MQTT gives a client no way to tell ([ADR 0004](docs/adr/0004-session-present-in-doubt.md)).
 - **Received messages are acknowledged when they are read from the network**, before your code has them.
   With a `FileStore` they are saved first, so a crash does not lose them.
 - **Subscriptions are not repeated for you.** Subscribe again after `Connected { session_present: false }`.
@@ -31,7 +31,9 @@ The name: Icelandic for "message" or "telegram".
   kept alive between calls.
 - **WebSocket is `ws://` only.** There is no `wss://`, for the same reason as no TLS. The masks in a
   WebSocket hide nothing.
-- No MQTT 5, no name lookup: `Client.new` takes an IP address and a port.
+- **MQTT 5 without topic aliases, enhanced authentication and subscription identifiers.** A `MessageExpiry`
+  does not count the time a message waited in the client's own queue.
+- No name lookup: `Client.new` takes an IP address and a port.
 - Tested on Linux, against the simulated network and Mosquitto 2.0.18. No other server was tried.
 
 ## Use
@@ -88,6 +90,33 @@ skeyti.ClientOptions { session: options, websocket: .Some(skeyti.WebSocket.new("
 `Client.new` still takes the IP address and port to connect to. The host is for the request. `WebSocket.new`
 needs `std.sys.Random`, and so your package the `.Random` capability; nothing else does.
 
+## MQTT 5
+
+```blood
+fn careful(client_id: str) -> skeyti.Options {
+    skeyti.Options { connect: skeyti.Connect { client_id: client_id.clone(), clean_session: false, version: .V5, properties: [.SessionExpiry(3600)] } }
+}
+
+fn reading() -> skeyti.Message {
+    skeyti.Message { topic: "greenhouse/7/temperature", payload: std.bytes.of_str("21.5"), qos: 1, properties: [.MessageExpiry(60), .User { name: "unit", value: "C" }] }
+}
+```
+
+MQTT 3.1.1 stays the default. With `version: .V5`:
+
+- Messages, the will and CONNECT carry `properties`. MQTT 3.1.1 refuses them instead of dropping them.
+- The client keeps to the limits the server names: publishes in flight, highest QoS, packet size, retained
+  messages, keep-alive. `Client.server_properties` shows what the server said.
+- A publish can end as `Refused` with the server's reason. That means it was not published. If it had been
+  sent twice, the outcome is `Unknown` instead.
+- `clean_session: false` keeps the session for ever, as in 3.1.1, unless you set a `SessionExpiry`.
+- When the server hangs up it can say why: `Disconnected(.Told { reason })`. If another client took over the
+  session, this one stops.
+- There is no falling back to 3.1.1 with a server that does not know MQTT 5: the client stops with
+  `Refused(.ProtocolVersion)`.
+
+The decisions are in [ADR 0008](docs/adr/0008-mqtt-5.md).
+
 ## Command line
 
 ```sh
@@ -97,13 +126,13 @@ blood build examples.sub_cli.main -o sub
 ./pub 127.0.0.1:1883 greenhouse/7/temperature 21.5 1
 ```
 
-Instead of `127.0.0.1:1883` both take `ws://127.0.0.1:8080/mqtt`. A user name and password come from `MQTT_USER` and `MQTT_PASSWORD`.
+Instead of `127.0.0.1:1883` both take `ws://127.0.0.1:8080/mqtt`. Put `5:` in front for MQTT 5. A user name and password come from `MQTT_USER` and `MQTT_PASSWORD`.
 
 ## Inside
 
 | File | What it does | Needs |
 |---|---|---|
-| `lib.blood`, `packet.blood`, `codec.blood`, `decoder.blood` | bytes to packets and back | nothing |
+| `lib.blood`, `packet.blood`, `codec.blood`, `properties.blood`, `codec5.blood`, `decoder.blood` | bytes to packets and back | nothing |
 | `session.blood`, `saved.blood` | identifiers, QoS, keep-alive, resending; the session as bytes | nothing; takes the time as an argument |
 | `websocket.blood` | MQTT bytes into a WebSocket and out of it | `Random`, once, in `WebSocket.new` |
 | `store.blood` | where the session is kept | `NoStore` nothing, `FileStore` `Fs` |

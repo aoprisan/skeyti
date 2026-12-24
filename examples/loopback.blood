@@ -12,6 +12,9 @@ fn payload(n: u64) -> Vec<u8> {
     b
 }
 
+/// What travels with message `n` over MQTT 5.
+fn marks(n: u64) -> Vec<skeyti.Property> { [.CorrelationData(payload(n % 10 + 1)), .User { name: "n", value: "$n" }] }
+
 fn check(to: examples.Target, count: u64) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, skeyti.Store }
     fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
@@ -20,7 +23,7 @@ fn check(to: examples.Target, count: u64) -> u8
     // get what that one left unfinished (ADR 0003), under the same numbers.
     let name = "loopback-${std.sys.Clock.now()}"
     let topic = "skeyti/$name"
-    let connect = skeyti.Connect { client_id: name.clone(), clean_session: false, keep_alive: 5 }
+    let connect = skeyti.Connect { client_id: name.clone(), clean_session: false, keep_alive: 5, version: to.version }
     let backoff = skeyti.Backoff { first: skeyti.SECOND / 50, max: skeyti.SECOND / 5 }
     let c = skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect }, backoff, websocket: to.websocket()? })?
     let received: Vec<u64> = Vec.filled(count, 0u64)
@@ -39,6 +42,7 @@ fn check(to: examples.Target, count: u64) -> u8
         // A few at a time, so that cuts fall between and inside handshakes.
         while ready && sent < count && c.unfinished() < 30 {
             let m = skeyti.Message { topic: topic.clone(), payload: payload(sent), qos: if sent % 2 == 0 { 1 } else { 2 } }
+            if to.version is .V5 { m.properties = marks(sent) }
             let ok = try { tickets.push(c.publish(m)?); true } catch { _ => false }
             if !ok { break }
             sent = sent + 1
@@ -61,8 +65,8 @@ fn check(to: examples.Target, count: u64) -> u8
             .Some(.Received { message, .. }) => {
                 let r = std.bytes.Reader.new(message.payload)
                 let n = r.u64_be() ?? count
-                if n >= count || message.payload != payload(n) {
-                    examples.complain("loopback: a payload came back changed")
+                if n >= count || message.payload != payload(n) || (to.version is .V5 && message.properties != marks(n)) {
+                    examples.complain("loopback: a message came back changed")
                     let _ = c.close()
                     return 1
                 }

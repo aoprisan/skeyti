@@ -1,0 +1,383 @@
+/// MQTT 5 packets to bytes and back. The same rules as in `codec.blood` hold: no I/O, and nothing
+/// from the network may trap or make the client allocate more than it received.
+namespace skeyti
+
+/// Appends `p` to `out` as `version` writes it. On failure `out` is unchanged.
+pub fn encode_as(version: Version, mut out: Vec<u8>, p: Packet) fails { EncodeError } {
+    if version is .V311 { return encode(mut out, p)? }
+    let (first, body) = body5(p)?
+    let size = body.len()
+    let .Some(n) = Remaining.check(size) else { fail EncodeError.PacketTooLarge { size } }
+    out.push(first)
+    put_length(mut out, n)
+    out.push_bytes(body)
+}
+
+/// See `decode`, for `version`.
+pub fn decode_as(version: Version, b: [u8], max_packet: u64) -> Decoded fails { DecodeError } {
+    if version is .V311 { return decode(b, max_packet)? }
+    if b.len() == 0 { return .NeedMore }
+    match read_length(b[1..]) {
+        .NeedMore => .NeedMore,
+        .Malformed => fail DecodeError.BadLength,
+        .Ready { value, used } => {
+            let start = 1 + used
+            let end = start + value
+            if end > max_packet { fail DecodeError.TooLarge { size: end, limit: max_packet } }
+            if b.len() < end { return .NeedMore }
+            let packet = packet5(b[0], b[start..end])?
+            .Got { packet: move packet, used: end }
+        },
+    }
+}
+
+// ---- encoding ----
+
+/// The size of a packet with this remaining length.
+priv fn packet_size(remaining: u64) -> u64 {
+    remaining + (if remaining < 128 { 2u64 } else if remaining < 16384 { 3u64 } else if remaining < 2097152 { 4u64 } else { 5u64 })
+}
+
+/// Checks that `version` can send `p`, and gives its size.
+priv fn checked_size(version: Version, p: Packet) -> u64 fails { EncodeError } {
+    let out: Vec<u8> = []
+    encode_as(version, mut out, p)?
+    out.len()
+}
+
+/// The remaining length of the PUBLISH for `m`, without copying the payload.
+priv fn publish_size(version: Version, m: Message) -> u64 fails { EncodeError } {
+    let size = topic_size(m.topic)? + m.payload.len()
+    if m.qos != 0 { size = size + 2 }
+    if version is .V311 {
+        if !m.properties.is_empty() { fail EncodeError.NotInVersion }
+        return size
+    }
+    let properties: Vec<u8> = []
+    put_properties(mut properties, 3, m.properties)?
+    size + properties.len()
+}
+
+priv fn put_connect5(mut out: Vec<u8>, c: Connect) fails { EncodeError } {
+    // The server would name the client itself. Coming back to a session needs a name we know.
+    if c.client_id.is_empty() && !c.clean_session { fail EncodeError.NoClientId }
+    put_text(mut out, "MQTT")
+    out.push(5)
+    let flags: u8 = 0
+    if c.clean_session { flags = flags + 2 }
+    if c.will is .Some(w) {
+        let qos: u8 = w.qos
+        flags = flags + 4 + qos * 8
+        if w.retain { flags = flags + 32 }
+    }
+    // A password alone is fine in MQTT 5 (3.1.2.9).
+    if c.password.is_some() { flags = flags + 64 }
+    if c.username.is_some() { flags = flags + 128 }
+    out.push(flags)
+    out.push_u16_be(c.keep_alive)
+    put_properties(mut out, 1, c.properties)?
+    put_checked_text(mut out, c.client_id)?
+    if c.will is .Some(w) {
+        put_properties(mut out, IN_WILL, w.properties)?
+        let _ = topic_size(w.topic)?
+        put_text(mut out, w.topic)
+        put_checked_blob(mut out, w.payload)?
+    }
+    if c.username is .Some(u) { put_checked_text(mut out, u)? }
+    if c.password is .Some(p) { put_checked_blob(mut out, p)? }
+}
+
+priv fn refusal_code(why: Refusal) -> u8 {
+    match why {
+        .ProtocolVersion => 0x84,
+        .ClientId => 0x85,
+        .BadCredentials => 0x86,
+        .NotAuthorized => 0x87,
+        .ServerUnavailable => 0x88,
+        .Code(reason) => reason.code,
+    }
+}
+
+priv fn put_failure(mut out: Vec<u8>, id: PacketId, reason: Reason) fails { EncodeError } {
+    if !reason.is_failure() { fail EncodeError.BadReason { code: reason.code } }
+    out.push_u16_be(id)
+    out.push(reason.code)
+}
+
+/// The first byte of `p` and everything after its length.
+priv fn body5(p: Packet) -> (u8, Vec<u8>) fails { EncodeError } {
+    let b: Vec<u8> = []
+    let first: u8 = match p {
+        .Connect(c) => { put_connect5(mut b, c)?; 0x10 },
+        .Welcome { session_present, properties } => {
+            put_flag(mut b, session_present)
+            b.push(0)
+            put_properties(mut b, 2, properties)?
+            0x20
+        },
+        // MQTT 5 says it with `Welcome`.
+        .ConnAck(.Accepted(_)) => fail EncodeError.NotInVersion,
+        .ConnAck(.Refused(why)) => {
+            let code = refusal_code(why)
+            if code < 0x80 { fail EncodeError.BadReason { code } }
+            b.push(0)
+            b.push(code)
+            b.push(0)
+            0x20
+        },
+        .Publish(m) => {
+            let _ = topic_size(m.topic)?
+            put_text(mut b, m.topic)
+            let flags: u8 = match m.delivery {
+                .AtMostOnce => 0,
+                .AtLeastOnce { id, dup } => { b.push_u16_be(id); if dup { 10 } else { 2 } },
+                .ExactlyOnce { id, dup } => { b.push_u16_be(id); if dup { 12 } else { 4 } },
+            }
+            put_properties(mut b, 3, m.properties)?
+            b.push_bytes(m.payload)
+            0x30 + flags + (if m.retain { 1u8 } else { 0u8 })
+        },
+        // Reason 0 and no properties may be left out (3.4.2.1).
+        .PubAck(id) => { b.push_u16_be(id); 0x40 },
+        .PubRec(id) => { b.push_u16_be(id); 0x50 },
+        .PubRel(id) => { b.push_u16_be(id); 0x62 },
+        .PubComp(id) => { b.push_u16_be(id); 0x70 },
+        .PubAckFailed { id, reason } => { put_failure(mut b, id, reason)?; 0x40 },
+        .PubRecFailed { id, reason } => { put_failure(mut b, id, reason)?; 0x50 },
+        .Subscribe { id, filters } => {
+            if filters.is_empty() { fail EncodeError.NothingListed }
+            b.push_u16_be(id)
+            b.push(0)
+            for f in filters {
+                let _ = filter_size(f.filter)?
+                // Not together (3.8.3.1).
+                if f.no_local && f.filter.starts_with("$$share/") { fail EncodeError.InvalidFilter }
+                put_text(mut b, f.filter)
+                let qos: u8 = f.qos
+                let retained: u8 = match f.retained { .Send => 0, .SendIfNew => 16, .Skip => 32 }
+                b.push(qos + (if f.no_local { 4u8 } else { 0u8 }) + (if f.as_published { 8u8 } else { 0u8 }) + retained)
+            }
+            0x82
+        },
+        .SubAck { id, grants } => {
+            if grants.is_empty() { fail EncodeError.NothingListed }
+            b.push_u16_be(id)
+            b.push(0)
+            for g in grants {
+                b.push(match g {
+                    .Granted(qos) => qos,
+                    .Failed => 0x80,
+                    .Refused(reason) => {
+                        if !reason.is_failure() { fail EncodeError.BadReason { code: reason.code } }
+                        reason.code
+                    },
+                })
+            }
+            0x90
+        },
+        .Unsubscribe { id, filters } => {
+            if filters.is_empty() { fail EncodeError.NothingListed }
+            b.push_u16_be(id)
+            b.push(0)
+            for f in filters {
+                let _ = filter_size(f)?
+                put_text(mut b, f)
+            }
+            0xA2
+        },
+        .UnsubAck(_) => fail EncodeError.NotInVersion,
+        .UnsubAckCodes { id, reasons } => {
+            if reasons.is_empty() { fail EncodeError.NothingListed }
+            b.push_u16_be(id)
+            b.push(0)
+            for r in reasons {
+                if !r.is_failure() && r.code != 0 && r.code != 0x11 { fail EncodeError.BadReason { code: r.code } }
+                b.push(r.code)
+            }
+            0xB0
+        },
+        .PingReq => 0xC0,
+        .PingResp => 0xD0,
+        .Disconnect => 0xE0,
+        .DisconnectWith(reason) => {
+            if !reason.is_failure() && reason.code != 4 { fail EncodeError.BadReason { code: reason.code } }
+            b.push(reason.code)
+            0xE0
+        },
+    }
+    (first, b)
+}
+
+// ---- decoding ----
+
+priv fn get_connect5(mut r: std.bytes.Reader) -> Connect fails { DecodeError } {
+    let name = get_blob(mut r)?
+    if name != std.bytes.of_str("MQTT") { fail DecodeError.BadProtocolName }
+    let level = get_u8(mut r)?
+    if level != 5 { fail DecodeError.BadProtocolLevel { level } }
+    let flags = get_u8(mut r)?
+    let clean_session = flags & 2 != 0
+    let has_will = flags & 4 != 0
+    let will_qos = flags / 8 % 4
+    let will_retain = flags & 32 != 0
+    if flags & 1 != 0 || will_qos == 3 || (!has_will && (will_qos != 0 || will_retain)) { fail DecodeError.BadConnectFlags { flags } }
+    let keep_alive = get_u16(mut r)?
+    let properties = get_properties(mut r, 1)?
+    let client_id = get_text(mut r)?
+    if client_id.is_empty() && !clean_session { fail DecodeError.EmptyClientId }
+    let will: Option<Will> = .None
+    if has_will {
+        let more = get_properties(mut r, IN_WILL)?
+        let topic = get_topic(mut r)?
+        let payload = get_blob(mut r)?
+        will = .Some(Will { topic, payload, qos: get_qos(will_qos)?, retain: will_retain, properties: more })
+    }
+    let username: Option<str> = .None
+    if flags & 128 != 0 { username = .Some(get_text(mut r)?) }
+    let password: Option<Vec<u8>> = .None
+    if flags & 64 != 0 { password = .Some(get_blob(mut r)?) }
+    Connect { client_id, clean_session, keep_alive, will, username, password, version: .V5, properties }
+}
+
+priv fn get_connack5(mut r: std.bytes.Reader) -> Packet fails { DecodeError } {
+    let flags = get_u8(mut r)?
+    let code = get_u8(mut r)?
+    if flags > 1 || (flags == 1 && code != 0) { fail DecodeError.BadConnAck }
+    // A server that only knows MQTT 3.1.1 refuses in its own form, without properties.
+    if r.remaining() == 0 && code == 1 { return .ConnAck(.Refused(.ProtocolVersion)) }
+    let properties = get_properties(mut r, 2)?
+    if code == 0 { return .Welcome { session_present: flags == 1, properties } }
+    if code < 0x80 { fail DecodeError.BadReason { code } }
+    .ConnAck(.Refused(match code {
+        0x84 => .ProtocolVersion,
+        0x85 => .ClientId,
+        0x86 => .BadCredentials,
+        0x87 => .NotAuthorized,
+        0x88 => .ServerUnavailable,
+        _ => .Code(Reason { code }),
+    }))
+}
+
+/// The end of an acknowledgement: a reason, and properties nobody asked for.
+priv fn get_reason(mut r: std.bytes.Reader, kind: u8) -> Reason fails { DecodeError } {
+    let code: u8 = if r.remaining() == 0 { 0 } else { get_u8(mut r)? }
+    if r.remaining() > 0 { let _ = get_properties(mut r, kind)? }
+    Reason { code }
+}
+
+priv fn get_ack5(mut r: std.bytes.Reader, kind: u8) -> Packet fails { DecodeError } {
+    let id = get_id(mut r)?
+    let reason = get_reason(mut r, kind)?
+    let code = reason.code
+    if kind == 6 || kind == 7 {
+        // "Identifier not found" is no error while a session recovers (3.6.2.1): the exchange is over.
+        if code != 0 && code != 0x92 { fail DecodeError.BadReason { code } }
+        return if kind == 6 { .PubRel(id) } else { .PubComp(id) }
+    }
+    if reason.is_failure() { return if kind == 4 { .PubAckFailed { id, reason } } else { .PubRecFailed { id, reason } } }
+    if code != 0 && code != 0x10 { fail DecodeError.BadReason { code } }
+    if kind == 4 { .PubAck(id) } else { .PubRec(id) }
+}
+
+priv fn get_publish5(mut r: std.bytes.Reader, first: u8) -> Publish fails { DecodeError } {
+    let dup = first & 8 != 0
+    let qos = first / 2 % 4
+    if qos == 3 { fail DecodeError.BadQos }
+    if qos == 0 && dup { fail DecodeError.DupOnQos0 }
+    // Only a topic alias could stand for a missing topic, and we never offer any (3.3.2.3.4).
+    let topic = get_topic(mut r)?
+    let delivery: Delivery = if qos == 0 {
+        .AtMostOnce
+    } else {
+        let id = get_id(mut r)?
+        if qos == 1 { .AtLeastOnce { id, dup } } else { .ExactlyOnce { id, dup } }
+    }
+    let properties = get_properties(mut r, 3)?
+    let .Some(rest) = r.take(r.remaining()) else { fail DecodeError.Truncated }
+    Publish { topic, payload: rest.to_vec(), delivery, retain: first & 1 != 0, properties }
+}
+
+priv fn get_subscription5(mut r: std.bytes.Reader) -> Subscription fails { DecodeError } {
+    let filter = get_filter(mut r)?
+    let b = get_u8(mut r)?
+    if b >= 48 { fail DecodeError.BadQos }
+    let retained: Retained = match b / 16 { 0 => .Send, 1 => .SendIfNew, _ => .Skip }
+    let no_local = b & 4 != 0
+    if no_local && filter.starts_with("$$share/") { fail DecodeError.BadFilter }
+    Subscription { filter, qos: get_qos(b % 4)?, no_local, as_published: b & 8 != 0, retained }
+}
+
+priv fn packet5(first: u8, body: [u8]) -> Packet fails { DecodeError } {
+    let kind = first / 16
+    let flags = first % 16
+    // 15 is AUTH, which nobody may send to a client that named no method (4.12).
+    if kind == 0 || kind == 15 { fail DecodeError.BadType { kind } }
+    let reserved: u8 = if kind == 6 || kind == 8 || kind == 10 { 2 } else { 0 }
+    if kind != 3 && flags != reserved { fail DecodeError.BadFlags { first } }
+    let r = std.bytes.Reader.new(body)
+    let packet: Packet = match kind {
+        1 => .Connect(get_connect5(mut r)?),
+        2 => get_connack5(mut r)?,
+        3 => .Publish(get_publish5(mut r, first)?),
+        4 | 5 | 6 | 7 => get_ack5(mut r, kind)?,
+        8 => {
+            let id = get_id(mut r)?
+            let _ = get_properties(mut r, 8)?
+            let filters: Vec<Subscription> = []
+            while r.remaining() > 0 { filters.push(get_subscription5(mut r)?) }
+            if filters.is_empty() { fail DecodeError.EmptyList }
+            .Subscribe { id, filters }
+        },
+        9 => {
+            let id = get_id(mut r)?
+            let _ = get_properties(mut r, 9)?
+            let grants: Vec<Grant> = []
+            while r.remaining() > 0 {
+                let code = get_u8(mut r)?
+                if code == 0x80 {
+                    grants.push(.Failed)
+                } else if code > 0x80 {
+                    grants.push(.Refused(Reason { code }))
+                } else {
+                    let .Some(qos) = Qos.check(code) else { fail DecodeError.BadGrant { code } }
+                    grants.push(.Granted(qos))
+                }
+            }
+            if grants.is_empty() { fail DecodeError.EmptyList }
+            .SubAck { id, grants }
+        },
+        10 => {
+            let id = get_id(mut r)?
+            let _ = get_properties(mut r, 10)?
+            let filters: Vec<str> = []
+            while r.remaining() > 0 { filters.push(get_filter(mut r)?) }
+            if filters.is_empty() { fail DecodeError.EmptyList }
+            .Unsubscribe { id, filters }
+        },
+        11 => {
+            let id = get_id(mut r)?
+            let _ = get_properties(mut r, 11)?
+            let reasons: Vec<Reason> = []
+            while r.remaining() > 0 {
+                let code = get_u8(mut r)?
+                if code != 0 && code != 0x11 && code < 0x80 { fail DecodeError.BadReason { code } }
+                reasons.push(Reason { code })
+            }
+            if reasons.is_empty() { fail DecodeError.EmptyList }
+            .UnsubAckCodes { id, reasons }
+        },
+        12 => .PingReq,
+        13 => .PingResp,
+        _ => {
+            let reason = get_reason(mut r, 14)?
+            if reason.code == 0 {
+                .Disconnect
+            } else {
+                if reason.code != 4 && !reason.is_failure() { fail DecodeError.BadReason { code: reason.code } }
+                .DisconnectWith(reason)
+            }
+        },
+    }
+    if r.remaining() > 0 { fail DecodeError.TrailingBytes }
+    packet
+}

@@ -9,12 +9,16 @@ pub struct Decoder {
     /// Bytes of `buffer` already handed out.
     priv start: u64,
     priv max_packet: u64,
+    priv version: Version,
     priv broken: Option<DecodeError>,
 }
 
 /// A decoder that refuses any packet over `max_packet` bytes, header included.
-pub fn Decoder.new(max_packet: u64) -> Decoder {
-    Decoder { buffer: std.bytes.Bytes.new(), start: 0, max_packet, broken: .None }
+pub fn Decoder.new(max_packet: u64) -> Decoder { Decoder.speaking(.V311, max_packet) }
+
+/// `Decoder.new` for the packets of `version`.
+pub fn Decoder.speaking(version: Version, max_packet: u64) -> Decoder {
+    Decoder { buffer: std.bytes.Bytes.new(), start: 0, max_packet, version, broken: .None }
 }
 
 /// Adds bytes as they came off the wire. Take every packet out with `next` before feeding more, and
@@ -31,7 +35,7 @@ pub fn Decoder.next(mut d: Decoder) -> Option<Packet> fails { DecodeError } {
     if d.broken is .Some(e) { fail e }
     let end = d.buffer.len()
     let got = try {
-        decode(d.buffer.view_range(d.start, end), d.max_packet)?
+        decode_as(d.version, d.buffer.view_range(d.start, end), d.max_packet)?
     } catch {
         e => {
             d.broken = .Some(e)

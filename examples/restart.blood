@@ -16,7 +16,7 @@ fn logged(log: str, word: str) -> Vec<u64> {
     found
 }
 
-fn go_on(at: std.sys.SocketAddr, count: u64, dir: str) -> u8
+fn go_on(to: examples.Target, count: u64, dir: str) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, skeyti.Store }
     fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
 {
@@ -28,9 +28,10 @@ fn go_on(at: std.sys.SocketAddr, count: u64, dir: str) -> u8
     let tried = logged(before, "try")
     let next: u64 = if tried.is_empty() { 0 } else { tried[tried.len() - 1] + 1 }
     let subscribed = !logged(before, "subscribed").is_empty()
-    let connect = skeyti.Connect { client_id: "skeyti-restart", clean_session: false, keep_alive: 5 }
+    let name = if to.version is .V5 { "skeyti-restart-5" } else { "skeyti-restart" }
+    let connect = skeyti.Connect { client_id: name.clone(), clean_session: false, keep_alive: 5, version: to.version }
     let backoff = skeyti.Backoff { first: skeyti.SECOND / 100, max: skeyti.SECOND / 10 }
-    let c = skeyti.Client.new(at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect }, backoff })?
+    let c = skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect }, backoff })?
     errdefer { let _ = c.close() }
     std.sys.Fs.write_all(log, "start $next\n")?
     // Published, and not known to be saved yet: number and ticket.
@@ -42,7 +43,7 @@ fn go_on(at: std.sys.SocketAddr, count: u64, dir: str) -> u8
         while subscribed && next < count && c.unfinished() < 10 {
             std.sys.Fs.write_all(log, "try $next\n")?
             let payload = std.bytes.of_str("$next")
-            let t = try { c.publish(skeyti.Message { topic: "skeyti/restart", payload, qos: if next % 2 == 0 { 1 } else { 2 } })? } catch { _ => break }
+            let t = try { c.publish(skeyti.Message { topic: name.clone(), payload, qos: if next % 2 == 0 { 1 } else { 2 } })? } catch { _ => break }
             fresh.push((next, t.number()))
             next = next + 1
         }
@@ -56,7 +57,7 @@ fn go_on(at: std.sys.SocketAddr, count: u64, dir: str) -> u8
         quiet_since = now
         match e {
             .Connected(_) => if !subscribed {
-                try { let _ = c.subscribe([skeyti.Subscription { filter: "skeyti/restart", qos: 2 }])?; () } catch { _ => () }
+                try { let _ = c.subscribe([skeyti.Subscription { filter: name.clone(), qos: 2 }])?; () } catch { _ => () }
             },
             .Subscribed { .. } => {
                 std.sys.Fs.write_all(log, "subscribed 1\n")?
@@ -77,9 +78,9 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.En
     let a = std.os.args()
     if a.len() == 3 {
         let count: u64 = std.num.parse_u64(a[1]) ?? 0
-        if examples.address(a[0]) is .Some(at) && count > 0 {
+        if examples.target(a[0]) is .Some(to) && count > 0 {
             return provide { skeyti.FileStore("${a[2]}/session") } {
-                try { go_on(at, count, a[2])? } catch {
+                try { go_on(to, count, a[2])? } catch {
                     std.sys.IoError { kind, .. } => { examples.complain("restart: ${kind.message()}"); 1 },
                     skeyti.RestoreError.Damaged | skeyti.RestoreError.OtherClient | skeyti.RestoreError.OtherVersion { .. } => {
                         examples.complain("restart: the saved session cannot be used")
@@ -90,6 +91,6 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.En
             }
         }
     }
-    examples.complain("usage: restart ADDRESS COUNT DIRECTORY")
+    examples.complain("usage: restart ADDRESS COUNT DIRECTORY   (ADDRESS like 127.0.0.1:1883, or 5:127.0.0.1:1883 for MQTT 5)")
     2
 }

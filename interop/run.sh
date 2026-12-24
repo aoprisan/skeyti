@@ -4,8 +4,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 port=${PORT:-18883}
-cut=$((port + 1))
-web=$((port + 2))
+web=$((port + 1))
+few=$((port + 2))
+# This one and the two after it.
+cut=$((port + 3))
 work=$(mktemp -d)
 pids=""
 stop() { for p in $pids; do kill "$p" 2>/dev/null || :; done; rm -rf "$work"; }
@@ -25,6 +27,8 @@ cat > "$work/broker.conf" <<CONF
 listener $port 127.0.0.1
 listener $web 127.0.0.1
 protocol websockets
+listener $few 127.0.0.1
+max_qos 1
 allow_anonymous true
 max_queued_messages 0
 persistence false
@@ -64,25 +68,60 @@ done
 "$work/loopback" "ws://127.0.0.1:$web/mqtt" 2000 || fail "loopback over a WebSocket"
 echo "interop: pub, sub and loopback over WebSockets"
 
+# MQTT 5, against Mosquitto's clients in both directions, with a user property each way.
+for q in 0 1 2; do
+    "$work/sub" 5:$at "v/+" $q 1 > "$work/out" 2> "$work/err" &
+    waiting=$!
+    until_in "$work/err" subscribed
+    mosquitto_pub -V 5 -h 127.0.0.1 -p "$port" -t v/a -m "five $q" -q $q -D PUBLISH user-property a b -D PUBLISH message-expiry-interval 60
+    wait $waiting || fail "sub over MQTT 5 at QoS $q"
+    same "$work/out" "v/a five $q" "sub over MQTT 5 at QoS $q"
+    mosquitto_sub -V 5 -h 127.0.0.1 -p "$port" -t 'v/#' -q $q -C 1 -W 10 -v -i "five-$q" > "$work/out" &
+    waiting=$!
+    until_in "$work/broker.log" "Sending SUBACK to five-$q"
+    "$work/pub" 5:$at v/b "hæ $q" $q || fail "pub over MQTT 5 at QoS $q"
+    wait $waiting || fail "mosquitto_sub over MQTT 5 at QoS $q"
+    grep -qx "v/b hæ $q" "$work/out" || fail "pub over MQTT 5 at QoS $q: $(cat "$work/out")"
+done
+# A listener that takes no QoS 2 says so in CONNACK, and the client does not try.
+if "$work/pub" "5:127.0.0.1:$few" v/c no 2 2> "$work/err"; then fail "a publish over the server's maximum QoS went out"; fi
+until_in "$work/err" "QoS not supported"
+"$work/pub" "5:127.0.0.1:$few" v/c yes 1 || fail "pub at the server's maximum QoS"
+echo "interop: pub and sub over MQTT 5 against Mosquitto's clients, and a limit of the server's"
+
 "$work/loopback" $at 2000 || fail "loopback"
+"$work/loopback" 5:$at 2000 || fail "loopback over MQTT 5"
+
+# Every loopback has a session and a topic of its own, so those of one seed run side by side.
 for seed in 1 2 3; do
+    running=""
+    cutters=""
+    listen=$cut
     # Mosquitto 2.0.18 takes 100 ms to answer any WebSocket upgrade.
-    for to in "$port 0 127.0.0.1:$cut" "$web 0.1 ws://127.0.0.1:$cut/mqtt"; do
+    for to in "$port 0 HOST" "$web 0.1 ws://HOST/mqtt" "$port 0 5:HOST"; do
         set -- $to
-        python3 interop/cutter.py "$cut" "$1" $seed "$2" &
-        cutter=$!
-        pids="$pids $cutter"
+        python3 interop/cutter.py "$listen" "$1" $seed "$2" &
+        cutters="$cutters $!"
+        pids="$pids $!"
         sleep 0.3
-        "$work/loopback" "$3" 1500 || fail "loopback to $3 with cuts, seed $seed"
-        kill $cutter
-        wait $cutter 2>/dev/null || :
+        "$work/loopback" "$(echo "$3" | sed "s/HOST/127.0.0.1:$listen/")" 1500 &
+        running="$running $!"
+        listen=$((listen + 1))
     done
+    for p in $running; do wait "$p" || fail "loopback with cuts, seed $seed"; done
+    for p in $cutters; do kill "$p"; wait "$p" 2>/dev/null || :; done
 done
 for seed in 1 2 3; do
-    mkdir "$work/restart-$seed"
     # A new session for each seed: this one empties what the broker kept for the last.
     mosquitto_sub -h 127.0.0.1 -p "$port" -i skeyti-restart -t none -E
-    python3 interop/killer.py "$work/restart" $at 6000 "$work/restart-$seed" $seed || fail "restart, seed $seed"
+    mosquitto_sub -h 127.0.0.1 -p "$port" -i skeyti-restart-5 -t none -E
+    mkdir "$work/restart-$seed" "$work/restart5-$seed"
+    python3 interop/killer.py "$work/restart" $at 6000 "$work/restart-$seed" $seed &
+    old=$!
+    python3 interop/killer.py "$work/restart" 5:$at 6000 "$work/restart5-$seed" $seed &
+    new=$!
+    wait $old || fail "restart, seed $seed"
+    wait $new || fail "restart over MQTT 5, seed $seed"
 done
 if grep -iq "protocol error\|malformed" "$work/broker.log"; then fail "the broker saw a protocol error"; fi
 echo "interop: ok"

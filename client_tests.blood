@@ -41,6 +41,12 @@ struct Server {
     framed: std.bytes.Bytes,
     /// Close frames from the client.
     closes: u64,
+    /// MQTT 5, and what its CONNACK says.
+    v5: bool,
+    said: Vec<skeyti.Property>,
+    /// The most publishes that were unanswered at once, and those that are.
+    flying: Vec<u16>,
+    most: u64,
 }
 
 fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
@@ -50,6 +56,7 @@ fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
         listener: std.os.into_raw(move listener), conn: .None, manner: .Normal, decoder: skeyti.Decoder.new(100000), out: std.bytes.Bytes.new(),
         has_session: false, seen: [], delivered: Map.new(), dials: 0, goodbyes: 0, pings: 0,
         web: false, denial: .None, upgraded: false, raw: [], framed: std.bytes.Bytes.new(), closes: 0,
+        v5: false, said: [], flying: [], most: 0,
     }
 }
 
@@ -60,7 +67,15 @@ fn Server.hang_up(mut v: Server) needs { std.sys.Net } {
     v.upgraded = false
     v.raw.clear()
     v.framed.clear()
-    v.decoder = skeyti.Decoder.new(100000)
+    v.flying.clear()
+    v.decoder = skeyti.Decoder.speaking(if v.v5 { .V5 } else { .V311 }, 100000)
+}
+
+/// Makes `v` a server of MQTT 5.
+fn Server.speak5(mut v: Server, move said: Vec<skeyti.Property>) {
+    v.v5 = true
+    v.said = move said
+    v.decoder = skeyti.Decoder.speaking(.V5, 100000)
 }
 
 fn Server.stop(move v: Server) needs { std.sys.Net } {
@@ -68,7 +83,7 @@ fn Server.stop(move v: Server) needs { std.sys.Net } {
     std.sys.Net.close_quiet(std.os.from_raw(v.listener))
 }
 
-fn Server.say(mut v: Server, p: skeyti.Packet) { v.out.push_bytes(wire(p)) }
+fn Server.say(mut v: Server, p: skeyti.Packet) { v.out.push_bytes(if v.v5 { wire5(p) } else { wire(p) }) }
 
 fn Server.take(mut v: Server, p: skeyti.Packet) {
     match p {
@@ -77,7 +92,8 @@ fn Server.take(mut v: Server, p: skeyti.Packet) {
             .Silent => (),
             .Garbage => v.out.push_bytes([0xF0u8, 0]),
             _ => {
-                v.say(.ConnAck(.Accepted(v.has_session && !c.clean_session)))
+                let session_present = v.has_session && !c.clean_session
+                v.say(if v.v5 { .Welcome { session_present, properties: v.said.clone() } } else { .ConnAck(.Accepted(session_present)) })
                 if c.clean_session { v.seen.clear() }
                 v.has_session = !c.clean_session
             },
@@ -86,8 +102,14 @@ fn Server.take(mut v: Server, p: skeyti.Packet) {
             let n = number(m.payload)
             let new = match m.delivery {
                 .AtMostOnce => true,
-                .AtLeastOnce { id, .. } => { v.say(.PubAck(id)); true },
+                .AtLeastOnce { id, .. } => {
+                    v.fly(id)
+                    v.say(.PubAck(id))
+                    v.land(id)
+                    true
+                },
                 .ExactlyOnce { id, .. } => {
+                    v.fly(id)
                     v.say(.PubRec(id))
                     let raw: u16 = id
                     let first = !v.seen.contains(raw)
@@ -101,6 +123,7 @@ fn Server.take(mut v: Server, p: skeyti.Packet) {
             let raw: u16 = id
             v.seen.retain { x => x != raw }
             v.say(.PubComp(id))
+            v.land(id)
         },
         .PubRec(id) => v.say(.PubRel(id)),
         .Subscribe { id, filters } => {
@@ -108,11 +131,25 @@ fn Server.take(mut v: Server, p: skeyti.Packet) {
             for f in filters { grants.push(.Granted(f.qos)) }
             v.say(.SubAck { id, grants })
         },
-        .Unsubscribe { id, .. } => v.say(.UnsubAck(id)),
+        .Unsubscribe { id, filters } => {
+            let reasons: Vec<skeyti.Reason> = Vec.filled(filters.len(), skeyti.Reason { code: 0 })
+            v.say(if v.v5 { .UnsubAckCodes { id, reasons } } else { .UnsubAck(id) })
+        },
         .PingReq => { v.pings = v.pings + 1; if v.manner != .Silent { v.say(.PingResp) } },
         .Disconnect => { v.goodbyes = v.goodbyes + 1 },
         _ => (),
     }
+}
+
+fn Server.fly(mut v: Server, id: skeyti.PacketId) {
+    let n: u16 = id
+    if !v.flying.contains(n) { v.flying.push(n) }
+    v.most = std.num.max(v.most, v.flying.len())
+}
+
+fn Server.land(mut v: Server, id: skeyti.PacketId) {
+    let n: u16 = id
+    v.flying.retain { x => x != n }
 }
 
 /// The next connection waiting on the raw listener `raw`, which stays open.
@@ -232,7 +269,14 @@ fn web_client() -> skeyti.Client
 }
 
 fn client_over(clean: bool, move websocket: Option<skeyti.WebSocket>) -> skeyti.Client needs { std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
-    let connect = skeyti.Connect { client_id: "sim", clean_session: clean, keep_alive: 20 }
+    client_of(skeyti.Connect { client_id: "sim", clean_session: clean, keep_alive: 20 }, move websocket)?
+}
+
+fn client5() -> skeyti.Client needs { std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
+    client_of(skeyti.Connect { client_id: "sim", clean_session: false, keep_alive: 20, version: .V5 }, .None)?
+}
+
+fn client_of(move connect: skeyti.Connect, move websocket: Option<skeyti.WebSocket>) -> skeyti.Client needs { std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
     let backoff = skeyti.Backoff { first: 100 * MS, max: 1600 * MS }
     skeyti.Client.new(
         std.sys.SocketAddr.localhost(PORT),
@@ -267,7 +311,7 @@ test "connect, subscribe, publish at every QoS, receive, unsubscribe, disconnect
         v.say(publish_of("n", .ExactlyOnce { id: 9, dup: false }))
         assert run(mut c, mut v, skeyti.SECOND) == .Some(.Received { message: msg("n", 2), dup: false })
         let u = c.unsubscribe(["n"])?
-        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Unsubscribed(u))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Unsubscribed { ticket: u, reasons: [] })
         assert c.close() == [skeyti.Event.Disconnected(.Asked)]
         v.serve()
         assert v.goodbyes == 1
@@ -281,10 +325,19 @@ fn chaos(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool) -> str
     needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
     fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
 {
+    chaos_in(seed, faults, cuts, web, false)?
+}
+
+/// `chaos`, with MQTT 5 and a server that takes two publishes at a time when `v5`.
+fn chaos_in(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: bool) -> str
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
+{
     std.sim.Env.seed(seed)
     let v = Server.start()?
     v.web = web
-    let c = if web { web_client()? } else { client(false)? }
+    if v5 { v.speak5([.ReceiveMaximum(2)]) }
+    let c = if v5 { client5()? } else if web { web_client()? } else { client(false)? }
     errdefer { let _ = c.close() }
     std.sim.Env.set_net_faults(faults)
     let tickets: Vec<skeyti.Ticket> = []
@@ -325,6 +378,7 @@ fn chaos(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool) -> str
         // The server never loses its session: QoS 1 is always resent until acknowledged.
         if n % 2 == 0 && !acked { wrong.push("$n not acknowledged; ") }
     }
+    if v5 && v.most > 2 { wrong.push("${v.most} publishes in flight at once; ") }
     if (cuts || faults.reset_one_in > 0) && drops == 0 { wrong.push("no connection was lost, so this tested nothing; ") }
     let _ = c.close()
     v.stop()
@@ -336,6 +390,7 @@ test "delays, short reads and writes" (seed: u64) {
         let faults = std.sim.NetFaults { short_io: true, eagain_one_in: 4, base_delay_ns: 5 * MS, max_jitter_ns: 80 * MS }
         assert chaos(seed, faults, false, false)? == ""
         assert chaos(seed, faults, false, true)? == ""
+        assert chaos_in(seed, faults, false, false, true)? == ""
     }
 }
 
@@ -344,6 +399,7 @@ test "resets in the middle of anything" (seed: u64) {
         let faults = std.sim.NetFaults { short_io: true, reset_one_in: 60, base_delay_ns: 2 * MS, max_jitter_ns: 30 * MS }
         assert chaos(seed, faults, false, false)? == ""
         assert chaos(seed, faults, false, true)? == ""
+        assert chaos_in(seed, faults, false, false, true)? == ""
     }
 }
 
@@ -352,6 +408,7 @@ test "a server that keeps hanging up, and dials that time out" (seed: u64) {
         let faults = std.sim.NetFaults { base_delay_ns: 5 * MS, max_jitter_ns: 60 * MS, connect_timeout_one_in: 3 }
         assert chaos(seed, faults, true, false)? == ""
         assert chaos(seed, faults, true, true)? == ""
+        assert chaos_in(seed, faults, true, false, true)? == ""
     }
 }
 
@@ -667,6 +724,72 @@ test "MQTT 6: over a WebSocket, a refused upgrade, silence, then everything work
         v.serve()
         assert v.goodbyes == 1
         assert v.closes == 1
+        v.stop()
+    }
+}
+
+test "MQTT 5: connect, limits, publish, receive, unsubscribe" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+        let v = Server.start()?
+        v.speak5([.MaximumQos(1), .ResponseInfo("here")])
+        let c = client5()?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        assert c.server_properties() == [skeyti.Property.MaximumQos(1), .ResponseInfo("here")]
+        let e: Option<skeyti.PublishError> = try { let _ = c.publish(numbered(1, 2))?; .None } catch { e => .Some(e) }
+        assert e == .Some(.Refused(skeyti.Reason { code: 0x9B }))
+        let t = c.publish(numbered(1, 1))?
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Published { ticket: t, outcome: .Acknowledged })
+        let m = skeyti.Publish { topic: "n", payload: [], properties: [.User { name: "a", value: "b" }] }
+        v.say(.Publish(m))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Received { message: skeyti.Message { topic: "n", payload: [], properties: [.User { name: "a", value: "b" }] }, dup: false })
+        let u = c.unsubscribe(["n"])?
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Unsubscribed { ticket: u, reasons: [skeyti.Reason { code: 0 }] })
+        assert c.close() == [skeyti.Event.Disconnected(.Asked)]
+        v.serve()
+        assert v.goodbyes == 1
+        v.stop()
+    }
+}
+
+test "MQTT 5: a client told that its session was taken over stays away, one told to wait comes back" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+        let v = Server.start()?
+        v.speak5([])
+        v.manner = .Refuse(.Code(skeyti.Reason { code: 0x9F }))
+        let c = client5()?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Refused(.Code(skeyti.Reason { code: 0x9F }))))
+        assert !c.is_stopped()
+        v.manner = .Normal
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        v.say(.DisconnectWith(skeyti.Reason { code: 0x8B }))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Told(skeyti.Reason { code: 0x8B })))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(true))
+        v.say(.DisconnectWith(skeyti.Reason { code: 0x8E }))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Told(skeyti.Reason { code: 0x8E })))
+        assert c.is_stopped()
+        assert run(mut c, mut v, 100 * skeyti.SECOND) == .None
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "MQTT 5: a server that only knows 3.1.1 stops the client" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+        let v = Server.start()?
+        v.manner = .Garbage
+        v.speak5([])
+        let c = client5()?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Malformed(.BadType { kind: 15 })))
+        // The CONNACK of 3.1.1 for a level it does not have (3.2.2.3 there).
+        v.manner = .Silent
+        for _ in 0..200 { v.serve(); if c.next(10 * MS).is_some() { break }; if v.dials == 2 { break } }
+        v.out.push_bytes([0x20u8, 2, 0, 1])
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Refused(.ProtocolVersion)))
+        assert c.is_stopped()
+        let _ = c.close()
         v.stop()
     }
 }

@@ -47,6 +47,7 @@ pub linear struct Client {
     /// One at most. A list, because the value inside an `Option` cannot be changed in place.
     priv websocket: Vec<WebSocket>,
     priv decoder: Decoder,
+    priv version: Version,
     priv address: std.sys.SocketAddr,
     priv max_packet: u64,
     priv dial_timeout: u64,
@@ -73,6 +74,12 @@ pub fn Client.new(address: std.sys.SocketAddr, move options: ClientOptions) -> C
     let ClientOptions { session: with, max_packet, dial_timeout, websocket: wanted, backoff } = move options
     let websocket: Vec<WebSocket> = []
     if move wanted is .Some(w) { websocket.push(move w) }
+    let version = with.connect.version
+    if version is .V5 {
+        // The server drops what is too large for us instead of ending the connection.
+        let set = (with.connect.properties.find_index { p => p is .MaximumPacketSize(_) }).is_some()
+        if !set { with.connect.properties.push(.MaximumPacketSize(std.num.clamp(max_packet, 1, 4294967295).to_u32())) }
+    }
     let now = std.sys.Clock.now()
     let rng = Hash.hash(with.connect.client_id) ^ now
     let session = match move Store.load()? {
@@ -81,7 +88,7 @@ pub fn Client.new(address: std.sys.SocketAddr, move options: ClientOptions) -> C
     }
     let poller = std.sys.Poll.open()?
     Client {
-        session, websocket, decoder: Decoder.new(max_packet), address, max_packet, dial_timeout, backoff, poller, ready: [],
+        session, websocket, decoder: Decoder.speaking(version, max_packet), version, address, max_packet, dial_timeout, backoff, poller, ready: [],
         link: .Waiting(now), fd: .None, watching: (false, false),
         out: std.bytes.Bytes.new(), out_at: 0, scratch: std.bytes.Bytes.new(),
         last_wait: 0, online_since: .None, rng: if rng == 0 { 1 } else { rng },
@@ -90,7 +97,11 @@ pub fn Client.new(address: std.sys.SocketAddr, move options: ClientOptions) -> C
 
 pub fn Client.is_online(c: Client) -> bool { c.session.is_online() }
 
-/// Whether the client gave up because the server refused it for good. `next` then only waits.
+/// See `Session.server_properties`.
+pub fn Client.server_properties(c: Client) -> Vec<Property> { c.session.server_properties() }
+
+/// Whether the client gave up, because the server refused it for good or, with MQTT 5, told it not to
+/// come back. `next` then only waits.
 pub fn Client.is_stopped(c: Client) -> bool { c.link is .Stopped }
 
 /// QoS 1 and 2 publishes whose outcome `next` has not given yet.
@@ -324,10 +335,10 @@ priv fn Client.write_out(mut c: Client, now: u64) needs { std.sys.Net, Store } f
             let ok = try {
                 if !c.websocket.is_empty() {
                     let packet: Vec<u8> = []
-                    encode(mut packet, p)?
+                    encode_as(c.version, mut packet, p)?
                     c.websocket[0].wrap(mut bytes, packet)
                 } else {
-                    encode(mut bytes, p)?
+                    encode_as(c.version, mut bytes, p)?
                 }
                 true
             } catch { _ => false }
@@ -416,7 +427,7 @@ priv fn Client.drop_link(mut c: Client, why: Down) needs { std.sys.Net, std.sys.
     c.watching = (false, false)
     c.out.clear()
     c.out_at = 0
-    c.decoder = Decoder.new(c.max_packet)
+    c.decoder = Decoder.speaking(c.version, c.max_packet)
     c.session.disconnected(why)
     // Start over from the shortest wait only when the connection outlived the last one. A server that
     // accepts and hangs up at once is met with longer and longer waits, too.
@@ -424,7 +435,11 @@ priv fn Client.drop_link(mut c: Client, why: Down) needs { std.sys.Net, std.sys.
     c.online_since = .None
     c.link = match why {
         .Refused(.ServerUnavailable) => c.plan(now),
+        .Refused(.Code(reason)) => if may_pass(reason) { c.plan(now) } else { .Stopped },
         .Refused(_) => .Stopped,
+        // Not authorized, use another server, server moved, and session taken over: two clients with one
+        // identifier would otherwise throw each other out for ever.
+        .Told(reason) => match reason.code { 0x87 | 0x8E | 0x9C | 0x9D => .Stopped, _ => c.plan(now) },
         _ => c.plan(now),
     }
 }

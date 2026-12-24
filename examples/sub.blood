@@ -22,7 +22,7 @@ fn subscribe(to: examples.Target, filter: str, qos: skeyti.Qos, count: u64) -> u
                 if why is .Some(e) { examples.complain("sub: $e"); status = 1; break }
             },
             .Some(.Subscribed { grants, .. }) => {
-                if grants[0] is .Failed { examples.complain("sub: the server refused the filter"); status = 1; break }
+                if !(grants[0] is .Granted(_)) { examples.complain("sub: the server refused the filter"); status = 1; break }
                 examples.complain("sub: subscribed")
             },
             .Some(.Received { message, .. }) => {
@@ -54,6 +54,6 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Ra
             }
         }
     }
-    examples.complain("usage: sub ADDRESS FILTER [QOS] [COUNT]   (ADDRESS like 127.0.0.1:1883 or ws://127.0.0.1:8080/mqtt, QOS 0, 1 or 2)")
+    examples.complain("usage: sub ADDRESS FILTER [QOS] [COUNT]   (ADDRESS like 127.0.0.1:1883 or ws://127.0.0.1:8080/mqtt, with 5: in front for MQTT 5, QOS 0, 1 or 2)")
     2
 }

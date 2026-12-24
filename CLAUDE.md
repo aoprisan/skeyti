@@ -1,6 +1,6 @@
 # skeyti
 
-An MQTT 3.1.1 client for Blood.
+An MQTT 3.1.1 and MQTT 5 client for Blood.
 
 ## Toolchain
 
@@ -23,7 +23,8 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 
 ## Design rules
 
-- Target MQTT 3.1.1 first. MQTT 5 is a separate later decision.
+- MQTT 3.1.1 is the default, MQTT 5 a choice in `Connect.version` (ADR 0008). Both share the session. What a version does not
+  have is refused, never dropped.
 - Three layers: codec (no `needs`; `websocket.blood` belongs here too), session (no `needs`, takes the time as an argument), connection (`Net`, `Poll`, `Clock`, and `Store`, which only needs `Fs` when the program provides `FileStore`).
 - Network bytes are hostile. Malformed input gives a typed error and closes the connection. It never traps, and a length field never causes an allocation before it passes a limit the caller set.
 - Use refinement types for wire limits: remaining length, packet identifiers (never 0), QoS 0 to 2.
@@ -43,6 +44,8 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - Match an owned result with `match move f() { ... }`, or its payload is only a view.
 - `loop { ... continue() }`, not `while true`, when every exit is a `return`.
 - `$$` is a literal dollar sign in a string.
+- A trailing closure in an `if` condition needs parentheses: `if (v.find_index { x => x == 1 }).is_some() { ... }`.
+- A closure cannot be stored in a variable, only passed as an argument. Write a named function and call it from the closure.
 
 ## Compiler findings (0.0.22)
 

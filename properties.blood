@@ -1,0 +1,307 @@
+/// What MQTT 5 adds to packets: reason codes and properties. Section numbers in this file and in
+/// `codec5.blood` refer to the OASIS MQTT 5.0 standard.
+namespace skeyti
+
+/// Which MQTT a client speaks.
+@derive(Copy, Eq, Hash, Show)
+pub enum Version { V311, V5 }
+
+/// Why something was accepted or not (2.4). 0x80 and up mean failure.
+@derive(Copy, Eq, Hash)
+pub struct Reason { pub code: u8 }
+
+pub fn Reason.is_failure(r: Reason) -> bool { r.code >= 0x80 }
+
+impl Show for Reason {
+    fn show(x: Self, mut s: str) {
+        let name = match x.code {
+            0x00 => "success",
+            0x04 => "disconnect with will",
+            0x10 => "no matching subscribers",
+            0x11 => "no subscription existed",
+            0x80 => "unspecified error",
+            0x81 => "malformed packet",
+            0x82 => "protocol error",
+            0x83 => "implementation specific error",
+            0x84 => "unsupported protocol version",
+            0x85 => "client identifier not valid",
+            0x86 => "bad user name or password",
+            0x87 => "not authorized",
+            0x88 => "server unavailable",
+            0x89 => "server busy",
+            0x8A => "banned",
+            0x8B => "server shutting down",
+            0x8C => "bad authentication method",
+            0x8D => "keep alive timeout",
+            0x8E => "session taken over",
+            0x8F => "topic filter invalid",
+            0x90 => "topic name invalid",
+            0x91 => "packet identifier in use",
+            0x92 => "packet identifier not found",
+            0x93 => "receive maximum exceeded",
+            0x94 => "topic alias invalid",
+            0x95 => "packet too large",
+            0x96 => "message rate too high",
+            0x97 => "quota exceeded",
+            0x98 => "administrative action",
+            0x99 => "payload format invalid",
+            0x9A => "retain not supported",
+            0x9B => "QoS not supported",
+            0x9C => "use another server",
+            0x9D => "server moved",
+            0x9E => "shared subscriptions not supported",
+            0x9F => "connection rate exceeded",
+            0xA0 => "maximum connect time",
+            0xA1 => "subscription identifiers not supported",
+            0xA2 => "wildcard subscriptions not supported",
+            _ => "unknown reason",
+        }
+        s.push("${x.code} $name")
+    }
+}
+
+/// Whether coming back later with the same CONNECT may help.
+priv fn may_pass(r: Reason) -> bool {
+    match r.code { 0x80 | 0x83 | 0x88 | 0x89 | 0x97 | 0x9F => true, _ => false }
+}
+
+/// One property (2.2.2). Which packet may carry which is checked when it is encoded or decoded.
+@derive(Eq, Hash)
+pub enum Property {
+    /// Whether the payload is UTF-8 text. Nobody checks the payload against it here.
+    PayloadIsText { yes: bool },
+    MessageExpiry { seconds: u32 },
+    ContentType { value: str },
+    ResponseTopic { topic: str },
+    CorrelationData { data: Vec<u8> },
+    SubscriptionId { id: u32 },
+    /// 4294967295 means that the session never expires.
+    SessionExpiry { seconds: u32 },
+    AssignedClientId { id: str },
+    ServerKeepAlive { seconds: u16 },
+    AuthMethod { name: str },
+    AuthData { data: Vec<u8> },
+    RequestProblemInfo { yes: bool },
+    WillDelay { seconds: u32 },
+    RequestResponseInfo { yes: bool },
+    ResponseInfo { value: str },
+    ServerReference { value: str },
+    ReasonText { text: str },
+    ReceiveMaximum { count: u16 },
+    TopicAliasMaximum { count: u16 },
+    TopicAlias { alias: u16 },
+    /// The highest QoS the server takes, 0 or 1. It leaves this out for 2.
+    MaximumQos { qos: Qos },
+    RetainAvailable { yes: bool },
+    User { name: str, value: str },
+    MaximumPacketSize { bytes: u32 },
+    WildcardsAvailable { yes: bool },
+    SubscriptionIdsAvailable { yes: bool },
+    SharedAvailable { yes: bool },
+}
+
+fn Property.id(p: Property) -> u8 {
+    match p {
+        .PayloadIsText(_) => 0x01,
+        .MessageExpiry(_) => 0x02,
+        .ContentType(_) => 0x03,
+        .ResponseTopic(_) => 0x08,
+        .CorrelationData(_) => 0x09,
+        .SubscriptionId(_) => 0x0B,
+        .SessionExpiry(_) => 0x11,
+        .AssignedClientId(_) => 0x12,
+        .ServerKeepAlive(_) => 0x13,
+        .AuthMethod(_) => 0x15,
+        .AuthData(_) => 0x16,
+        .RequestProblemInfo(_) => 0x17,
+        .WillDelay(_) => 0x18,
+        .RequestResponseInfo(_) => 0x19,
+        .ResponseInfo(_) => 0x1A,
+        .ServerReference(_) => 0x1C,
+        .ReasonText(_) => 0x1F,
+        .ReceiveMaximum(_) => 0x21,
+        .TopicAliasMaximum(_) => 0x22,
+        .TopicAlias(_) => 0x23,
+        .MaximumQos(_) => 0x24,
+        .RetainAvailable(_) => 0x25,
+        .User { .. } => 0x26,
+        .MaximumPacketSize(_) => 0x27,
+        .WildcardsAvailable(_) => 0x28,
+        .SubscriptionIdsAvailable(_) => 0x29,
+        .SharedAvailable(_) => 0x2A,
+    }
+}
+
+// Values can be anybody's data, so only the identifier is ever printed.
+impl Show for Property {
+    fn show(x: Self, mut s: str) { s.push("property ${x.id()}") }
+}
+
+/// Stands for the will's own properties beside the packet types 1 to 14 (3.1.3.2).
+priv const IN_WILL: u8 = 0
+
+/// Whether property `id` may stand in packet type `kind` (table 2-4).
+priv fn fits(kind: u8, id: u8) -> bool {
+    match id {
+        0x01 | 0x02 | 0x03 | 0x08 | 0x09 => kind == 3 || kind == IN_WILL,
+        0x0B => kind == 3 || kind == 8,
+        0x11 => kind == 1 || kind == 2 || kind == 14,
+        0x12 | 0x13 | 0x1A | 0x24 | 0x25 | 0x28 | 0x29 | 0x2A => kind == 2,
+        0x15 | 0x16 | 0x21 | 0x22 | 0x27 => kind == 1 || kind == 2,
+        0x17 | 0x19 => kind == 1,
+        0x18 => kind == IN_WILL,
+        0x1C => kind == 2 || kind == 14,
+        0x1F => kind == 2 || (kind >= 4 && kind <= 7) || kind == 9 || kind == 11 || kind == 14,
+        0x23 => kind == 3,
+        0x26 => true,
+        _ => false,
+    }
+}
+
+/// Whether property `id` may stand more than once in packet type `kind`.
+priv fn repeats(kind: u8, id: u8) -> bool { id == 0x26 || (id == 0x0B && kind == 3) }
+
+priv fn put_flag(mut out: Vec<u8>, yes: bool) { out.push(if yes { 1 } else { 0 }) }
+
+priv fn put_checked_text(mut out: Vec<u8>, s: str) fails { EncodeError } {
+    let _ = text_size(s)?
+    put_text(mut out, s)
+}
+
+priv fn put_checked_blob(mut out: Vec<u8>, b: Vec<u8>) fails { EncodeError } {
+    let _ = blob_size(b)?
+    put_blob(mut out, b)
+}
+
+/// Appends the length and the properties of a packet of type `kind` (2.2.2). `out` may hold a part
+/// of them after a failure.
+priv fn put_properties(mut out: Vec<u8>, kind: u8, all: Vec<Property>) fails { EncodeError } {
+    let body: Vec<u8> = []
+    for i in 0..all.len() {
+        let id = all[i].id()
+        if !fits(kind, id) { fail EncodeError.BadProperty { id } }
+        if !repeats(kind, id) { for j in 0..i { if all[j].id() == id { fail EncodeError.BadProperty { id } } } }
+        body.push(id)
+        match all[i] {
+            .PayloadIsText(yes) | .RequestProblemInfo(yes) | .RequestResponseInfo(yes) | .RetainAvailable(yes)
+            | .WildcardsAvailable(yes) | .SubscriptionIdsAvailable(yes) | .SharedAvailable(yes) => put_flag(mut body, yes),
+            .MaximumQos(qos) => {
+                if qos == 2 { fail EncodeError.BadProperty { id } }
+                put_flag(mut body, qos == 1)
+            },
+            .MessageExpiry(n) | .SessionExpiry(n) | .WillDelay(n) => body.push_u32_be(n),
+            .MaximumPacketSize(n) => {
+                if n == 0 { fail EncodeError.BadProperty { id } }
+                body.push_u32_be(n)
+            },
+            .ServerKeepAlive(n) | .TopicAliasMaximum(n) => body.push_u16_be(n),
+            .ReceiveMaximum(n) | .TopicAlias(n) => {
+                if n == 0 { fail EncodeError.BadProperty { id } }
+                body.push_u16_be(n)
+            },
+            .SubscriptionId(n) => {
+                if n == 0 || n > 268435455 { fail EncodeError.BadProperty { id } }
+                put_length(mut body, Remaining(n.to_u64()))
+            },
+            .ContentType(s) | .AssignedClientId(s) | .AuthMethod(s) | .ResponseInfo(s) | .ServerReference(s) | .ReasonText(s) => put_checked_text(mut body, s)?,
+            .ResponseTopic(s) => {
+                let _ = topic_size(s)?
+                put_text(mut body, s)
+            },
+            .CorrelationData(b) | .AuthData(b) => put_checked_blob(mut body, b)?,
+            .User { name, value } => {
+                put_checked_text(mut body, name)?
+                put_checked_text(mut body, value)?
+            },
+        }
+    }
+    let .Some(n) = Remaining.check(body.len()) else { fail EncodeError.PacketTooLarge { size: body.len() } }
+    put_length(mut out, n)
+    out.push_bytes(body)
+}
+
+priv fn get_u32(mut r: std.bytes.Reader) -> u32 fails { DecodeError } {
+    let .Some(n) = r.u32_be() else { fail DecodeError.Truncated }
+    n
+}
+
+/// A variable byte integer in its shortest form (1.5.5).
+priv fn get_varint(mut r: std.bytes.Reader) -> u64 fails { DecodeError } {
+    let value: u64 = 0
+    let scale: u64 = 1
+    for i in 0..4 {
+        let byte = get_u8(mut r)?
+        value = value + byte.to_u64() % 128 * scale
+        if byte < 128 {
+            if i > 0 && byte == 0 { fail DecodeError.BadLength }
+            return value
+        }
+        scale = scale * 128
+    }
+    fail DecodeError.BadLength
+}
+
+priv fn get_flag(mut r: std.bytes.Reader, id: u64) -> bool fails { DecodeError } {
+    let b = get_u8(mut r)?
+    if b > 1 { fail DecodeError.BadProperty { id } }
+    b == 1
+}
+
+priv fn get_property(mut r: std.bytes.Reader, id: u8) -> Property fails { DecodeError } {
+    let bad = DecodeError.BadProperty { id: id.to_u64() }
+    let p: Property = match id {
+        0x01 => .PayloadIsText(get_flag(mut r, 0x01)?),
+        0x02 => .MessageExpiry(get_u32(mut r)?),
+        0x03 => .ContentType(get_text(mut r)?),
+        0x08 => .ResponseTopic(get_topic(mut r)?),
+        0x09 => .CorrelationData(get_blob(mut r)?),
+        0x0B => .SubscriptionId(get_varint(mut r)?.to_u32()),
+        0x11 => .SessionExpiry(get_u32(mut r)?),
+        0x12 => .AssignedClientId(get_text(mut r)?),
+        0x13 => .ServerKeepAlive(get_u16(mut r)?),
+        0x15 => .AuthMethod(get_text(mut r)?),
+        0x16 => .AuthData(get_blob(mut r)?),
+        0x17 => .RequestProblemInfo(get_flag(mut r, 0x17)?),
+        0x18 => .WillDelay(get_u32(mut r)?),
+        0x19 => .RequestResponseInfo(get_flag(mut r, 0x19)?),
+        0x1A => .ResponseInfo(get_text(mut r)?),
+        0x1C => .ServerReference(get_text(mut r)?),
+        0x1F => .ReasonText(get_text(mut r)?),
+        0x21 => .ReceiveMaximum(get_u16(mut r)?),
+        0x22 => .TopicAliasMaximum(get_u16(mut r)?),
+        0x23 => .TopicAlias(get_u16(mut r)?),
+        0x24 => .MaximumQos(if get_flag(mut r, 0x24)? { 1 } else { 0 }),
+        0x25 => .RetainAvailable(get_flag(mut r, 0x25)?),
+        0x26 => {
+            let name = get_text(mut r)?
+            .User { name, value: get_text(mut r)? }
+        },
+        0x27 => .MaximumPacketSize(get_u32(mut r)?),
+        0x28 => .WildcardsAvailable(get_flag(mut r, 0x28)?),
+        0x29 => .SubscriptionIdsAvailable(get_flag(mut r, 0x29)?),
+        0x2A => .SharedAvailable(get_flag(mut r, 0x2A)?),
+        _ => fail bad,
+    }
+    // None of these may be 0 (3.1.2.11.3, 3.1.2.11.4, 3.3.2.3.4, 3.8.2.1.2).
+    if p is .SubscriptionId(0) || p is .ReceiveMaximum(0) || p is .TopicAlias(0) || p is .MaximumPacketSize(0) { fail bad }
+    p
+}
+
+/// The properties of a packet of type `kind`, whose length comes first.
+priv fn get_properties(mut r: std.bytes.Reader, kind: u8) -> Vec<Property> fails { DecodeError } {
+    let n = get_varint(mut r)?
+    let .Some(body) = r.take(n) else { fail DecodeError.Truncated }
+    let inner = std.bytes.Reader.new(body)
+    let all: Vec<Property> = []
+    // One bit for each identifier; all are below 64.
+    let seen: u64 = 0
+    while inner.remaining() > 0 {
+        let raw = get_varint(mut inner)?
+        if raw > 0x2A || !fits(kind, raw.to_u8()) { fail DecodeError.BadProperty { id: raw } }
+        let bit = 1u64 << raw
+        if seen & bit != 0 && !repeats(kind, raw.to_u8()) { fail DecodeError.BadProperty { id: raw } }
+        seen = seen | bit
+        all.push(get_property(mut inner, raw.to_u8())?)
+    }
+    all
+}
