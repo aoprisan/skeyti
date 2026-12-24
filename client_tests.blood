@@ -98,7 +98,11 @@ fn Server.take(mut v: Server, p: skeyti.Packet) {
         match p {
             .Connect(c) => if c.will is .Some(w) { v.heard_before.push(v.heard.len()); v.wills.push(w.clone()) },
             .Subscribe { .. } => { v.subscribes = v.subscribes + 1 },
-            .Publish(m) => { v.heard.push(m.clone()); return },
+            .Publish(m) => {
+                v.heard.push(m.clone())
+                if m.delivery is .AtLeastOnce { id, .. } { v.say(.PubAck(id)) }
+                return
+            },
             .Disconnect | .DisconnectWith(_) => v.farewells.push(p.clone()),
             _ => (),
         }

@@ -30,8 +30,8 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - Use refinement types for wire limits: remaining length, packet identifiers (never 0), QoS 0 to 2.
 - QoS rules are exact. QoS 1 may deliver twice. QoS 2 delivers once within a session. A publish whose acknowledgement never came has an unknown outcome, and the API says so.
 - In-flight messages and the offline queue are bounded.
-- Sparkplug (`sparkplug*.blood`, namespace `skeyti.sparkplug`) sits on the client: `Edge` is pure, `EdgeNode` the shell (ADR 0009). Its
-  tests name requirements by `tck-id-...`.
+- Sparkplug (`sparkplug*.blood`, namespace `skeyti.sparkplug`) sits on the client: `Edge` and `Plant` are pure, `EdgeNode`
+  and `HostApp` the shells (ADR 0009, 0010). The tests name requirements by `tck-id-...`.
 - Never log payloads or passwords.
 - Work from the OASIS specification and cite section numbers in tests. Do not copy code from another client.
 

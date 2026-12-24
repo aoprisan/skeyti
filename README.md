@@ -1,6 +1,6 @@
 # skeyti
 
-An MQTT 3.1.1 and MQTT 5 client for Blood, with a Sparkplug B edge node.
+An MQTT 3.1.1 and MQTT 5 client for Blood, with a Sparkplug B edge node and host application.
 
 **Experimental.** Blood is early pre-alpha, and so is this package. Do not use it to control real equipment.
 
@@ -33,7 +33,7 @@ The name: Icelandic for "message" or "telegram".
   WebSocket hide nothing.
 - **MQTT 5 without topic aliases, enhanced authentication and subscription identifiers.** A `MessageExpiry`
   does not count the time a message waited in the client's own queue.
-- **Sparkplug: only the edge node.** No host application, no DataSet, Template or property sets, one server.
+- **Sparkplug without DataSet, Template and property sets,** and with one server only.
   The official test kit was not run. Values that change while the node is offline are lost, except the last
   of each metric, unless you keep them yourself.
 - No name lookup: `Client.new` takes an IP address and a port.
@@ -151,7 +151,36 @@ births and deaths, the sequence numbers and requests for a rebirth.
 - Sparkplug has no acknowledgements: values go at QoS 0, and nobody tells you whether they arrived.
 - Anyone who may publish to the server can send commands. Check every value before it moves something.
 
-`examples/edge.blood` is a whole program. The decisions are in [ADR 0009](docs/adr/0009-sparkplug.md).
+The other side is a host application:
+
+```blood
+fn control_room(at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.sparkplug.HostError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
+    let client = skeyti.ClientOptions { session: skeyti.Options { connect: skeyti.Connect { client_id: "control-room" } } }
+    let h = skeyti.sparkplug.HostApp.new(at, skeyti.sparkplug.HostOptions { id: "control-room", groups: ["plant"], client: move client })?
+    errdefer { h.close() }
+    while !h.is_stopped() {
+        match move h.next(skeyti.SECOND) {
+            .Some(.DeviceBorn { node, device, .. }) => {
+                // Sent, not done: the device did it when it reports the new value.
+                h.write(node, .Some(device), [skeyti.sparkplug.Reading { name: "on", value: .Boolean(true) }]) ?? ()
+            },
+            .Some(.Data { node, device, readings, .. }) => (), // new values, in the order they were sent
+            .Some(.NodeStale { node, .. }) => (),              // messages were lost: wait for the next birth
+            _ => (),
+        }
+    }
+    h.close()
+}
+```
+
+- `current` gives the last value of a metric, and since when it is stale: because its node or device died,
+  messages were lost, or the host was offline.
+- The host asks for a rebirth by itself when it missed something. A node that was there before the host, does
+  not wait for it and says nothing stays unknown until it speaks.
+- Edge nodes name the host's `id` as their `primary_host`. No two hosts may share one.
+
+`examples/edge.blood` and `examples/host.blood` are whole programs. The decisions are in
+[ADR 0009](docs/adr/0009-sparkplug.md) and [ADR 0010](docs/adr/0010-sparkplug-host.md).
 
 ## Command line
 
@@ -173,7 +202,7 @@ Instead of `127.0.0.1:1883` both take `ws://127.0.0.1:8080/mqtt`. Put `5:` in fr
 | `websocket.blood` | MQTT bytes into a WebSocket and out of it | `Random`, once, in `WebSocket.new` |
 | `store.blood` | where the session is kept | `NoStore` nothing, `FileStore` `Fs` |
 | `client.blood` | the socket, timers, reconnecting | `Net`, `Poll`, `Clock`, `Store` |
-| `sparkplug_payload.blood`, `sparkplug.blood` | the Sparkplug payload, and the edge node on top of the client | the payload and the rules nothing, `EdgeNode` as the client |
+| `sparkplug_payload.blood`, `sparkplug.blood`, `sparkplug_host.blood` | the Sparkplug payload, and edge node and host on top of the client | the payload and the rules nothing, `EdgeNode` and `HostApp` as the client |
 
 `model_tests.blood` checks the QoS promises over every interleaving of a small bounded world, with the real
 session code against a reference broker, crashes of the client included. The decisions are in `docs/adr`.

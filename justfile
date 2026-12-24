@@ -22,6 +22,6 @@ lint:
 interop:
     interop/run.sh
 
-# The Sparkplug edge node; needs `pip install paho-mqtt pysparkplug`
+# The Sparkplug edge node and host; needs `pip install paho-mqtt pysparkplug`
 interop-sparkplug:
     interop/sparkplug.sh

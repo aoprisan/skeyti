@@ -1,0 +1,86 @@
+/// host ADDRESS HOST_ID SECONDS [GROUP]
+///
+/// A Sparkplug host application that watches every edge node, or those of GROUP. It says what happens on
+/// standard error and once a second flips the switch `pump` of every device that has one, as
+/// `examples/edge.blood` does. At the end it prints the last value of everything as
+/// `GROUP/NODE/DEVICE NAME VALUE`, with `stale` when it can no longer be trusted.
+namespace examples.host_cli
+
+struct Seen { node: skeyti.sparkplug.NodeId, device: Option<str>, name: str }
+
+fn text(v: skeyti.sparkplug.Value) -> str {
+    match v {
+        .Boolean(x) => "$x", .Int32(x) => "$x", .Int64(x) => "$x", .UInt32(x) => "$x", .UInt64(x) => "$x", .Double(x) => "$x", .String(x) => x.clone(),
+        _ => "${v}",
+    }
+}
+
+fn watch(to: examples.Target, id: str, seconds: u64, groups: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
+    fails { skeyti.sparkplug.HostError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
+{
+    let password: Option<Vec<u8>> = if std.sys.Env.var("MQTT_PASSWORD") is .Some(p) { .Some(std.bytes.of_str(p)) } else { .None }
+    let connect = skeyti.Connect { client_id: "host-$id", keep_alive: 10, username: std.sys.Env.var("MQTT_USER"), password, version: to.version }
+    let client = skeyti.ClientOptions {
+        session: skeyti.Options { connect: move connect }, websocket: to.websocket()?,
+        backoff: skeyti.Backoff { first: skeyti.SECOND / 5, max: 5 * skeyti.SECOND },
+    }
+    let h = skeyti.sparkplug.HostApp.new(to.at, skeyti.sparkplug.HostOptions { id: id.clone(), groups: groups.clone(), client: move client })?
+    errdefer { h.close() }
+    let seen: Vec<Seen> = []
+    let start = std.sys.Clock.now()
+    let flip = start + skeyti.SECOND
+    let data: u64 = 0
+    while !h.is_stopped() && std.sys.Clock.now() - start < seconds * skeyti.SECOND {
+        match move h.next(skeyti.SECOND / 20) {
+            .Some(.NodeBorn { node, metrics, .. }) => {
+                examples.complain("host: born ${node.group}/${node.node}")
+                for m in metrics { remember(mut seen, node, .None, m.name) }
+            },
+            .Some(.DeviceBorn { node, device, metrics, .. }) => for m in metrics { remember(mut seen, node, .Some(device.clone()), m.name) },
+            .Some(.Data { .. }) => { data = data + 1 },
+            .Some(e) => examples.complain("host: $e"),
+            .None => (),
+        }
+        if std.sys.Clock.now() >= flip {
+            flip = flip + skeyti.SECOND
+            for s in seen {
+                if s.name == "pump" && s.device.is_some() && h.current(s.node, s.device, s.name) is .Some(c) && c.value is .Boolean(on) {
+                    // Offline or not alive: the next second will do.
+                    try { h.write(s.node, s.device, [skeyti.sparkplug.Reading { name: "pump", value: .Boolean(!on) }])? } catch { e => examples.complain("host: $e") }
+                }
+            }
+        }
+    }
+    for s in seen {
+        if h.current(s.node, s.device, s.name) is .Some(c) {
+            let stale: str = if c.stale_since.is_some() { " stale" } else { "" }
+            examples.say("${s.node.group}/${s.node.node}/${s.device ?? ""} ${s.name} ${text(c.value)}$stale")
+        }
+    }
+    examples.complain("host: $data data messages")
+    let online = h.is_online()
+    h.close()
+    if online { 0 } else { 1 }
+}
+
+fn remember(mut seen: Vec<Seen>, node: skeyti.sparkplug.NodeId, device: Option<str>, name: str) {
+    for s in seen { if s.node == node && s.device == device && s.name == name { return } }
+    seen.push(Seen { node: node.clone(), device: device.clone(), name: name.clone() })
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store } {
+    let a = std.os.args()
+    if a.len() == 3 || a.len() == 4 {
+        let seconds: Option<u64> = try { .Some(std.num.parse_u64(a[2])?) } catch { _ => .None }
+        let groups: Vec<str> = if a.len() == 4 { [a[3].clone()] } else { [] }
+        if examples.target(a[0]) is .Some(to) && seconds is .Some(s) {
+            return try { watch(to, a[1], s, groups)? } catch {
+                std.sys.IoError { kind, .. } => { examples.complain("host: ${kind.message()}"); 1 },
+                _ => { examples.complain("host: these options cannot be used"); 1 },
+            }
+        }
+    }
+    examples.complain("usage: host ADDRESS HOST_ID SECONDS [GROUP]   (ADDRESS as for pub)")
+    2
+}

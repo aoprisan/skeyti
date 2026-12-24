@@ -22,6 +22,17 @@ pub fn DataType.code(t: DataType) -> u32 {
     }
 }
 
+/// The type with number `n`, unless it is unknown or left out here.
+priv fn type_of(n: u32) -> Option<DataType> {
+    let all: [DataType; 30] = [
+        .Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64, .Float, .Double, .Boolean, .String, .DateTime, .Text, .Uuid,
+        .Bytes, .File, .Int8Array, .Int16Array, .Int32Array, .Int64Array, .UInt8Array, .UInt16Array, .UInt32Array, .UInt64Array,
+        .FloatArray, .DoubleArray, .BooleanArray, .StringArray, .DateTimeArray,
+    ]
+    for t in all { if t.code() == n { return .Some(t) } }
+    .None
+}
+
 /// The value of a metric, and with it its type.
 @derive(Eq)
 pub enum Value {
@@ -195,6 +206,7 @@ priv struct RawMetric {
     alias: Option<u64> = .None,
     timestamp: Option<u64> = .None,
     kind: Option<u32> = .None,
+    historical: bool = false,
     is_null: bool = false,
     raw: Raw = .Missing,
 }
@@ -256,6 +268,7 @@ priv fn read_metric(b: [u8]) -> RawMetric fails { PayloadError } {
             (2, .Number(n)) => { m.alias = .Some(n) },
             (3, .Number(n)) => { m.timestamp = .Some(n) },
             (4, .Number(n)) => { m.kind = .Some(n.to_u32()) },
+            (5, .Number(n)) => { m.historical = n != 0 },
             (7, .Number(n)) => { m.is_null = n != 0 },
             (10, .Number(n)) => { m.raw = .Int(n.to_u32()) },
             (11, .Number(n)) => { m.raw = .Long(n) },
@@ -265,7 +278,7 @@ priv fn read_metric(b: [u8]) -> RawMetric fails { PayloadError } {
             (15, .Block(x)) => { m.raw = .Text(text_of(x)?) },
             (16, .Block(x)) => { m.raw = .Block(x.to_vec()) },
             (17, .Block(_)) | (18, .Block(_)) | (19, .Block(_)) => { m.raw = .Other },
-            (n, _) => if n <= 4 || n == 7 || (n >= 10 && n <= 19) { fail PayloadError.Malformed },
+            (n, _) => if n <= 5 || n == 7 || (n >= 10 && n <= 19) { fail PayloadError.Malformed },
         }
     }
     m
