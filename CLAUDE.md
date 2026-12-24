@@ -65,7 +65,8 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
   declared as (`Edge` is a plain `struct` for that reason).
 - A linear variable named in an `errdefer` cannot be given a new value after it was consumed
   (`use_after_move`), so a function that closes a client and makes another one goes without `errdefer`.
-- A capability is checked where a layer is provided, not where it is defined: this package defines `FileStore`
-  without holding `.Fs`, and only its tests hold it (`test_caps`).
+- In the workspace a capability is checked where a layer is provided, but in a package fetched from Git where it is
+  defined. `caps` therefore has `.Fs` for `FileStore` and `.Random` for `WebSocket.new`: without them `blood check` here passes,
+  and refuses skeyti in every program that depends on it. Try a change to `caps` from a package outside.
 - The value inside an `Option` cannot be changed in place: `is .Some(w)` binds a copy or a view, and neither
   `if mut o is` nor `.Some(mut w)` parses. `Client.websocket` is a `Vec` of at most one for that reason.

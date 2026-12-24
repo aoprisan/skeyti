@@ -43,6 +43,15 @@ The name: Icelandic for "message" or "telegram".
 - **Mosquitto 2.0.18 can itself send a QoS 2 message twice** when the connection drops twice in a row at a bad
   moment. No client can tell. `interop/stepped_back.py` says how.
 
+## Add it
+
+```blood
+Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti.git", rev: "COMMIT" }, caps: [.Net, .Clock, .Fs, .Random] }
+```
+
+Blood 0.0.22 wants all four granted, and in your own package's `caps` if it has any. `.Fs` is only used by `FileStore` and
+`.Random` only by `WebSocket.new`: a program that uses neither touches no files and draws no random bytes.
+
 ## Use
 
 ```blood
@@ -69,8 +78,7 @@ everything still open.
 
 ## Surviving a restart
 
-`skeyti.Store` is where the client keeps its session. By default that is nowhere. Provide a file, and
-give your own package the `.Fs` capability:
+`skeyti.Store` is where the client keeps its session. By default that is nowhere. Provide a file:
 
 ```blood
 provide { skeyti.FileStore("/var/lib/greenhouse/session") } { report(at)? }
@@ -95,7 +103,7 @@ skeyti.ClientOptions { session: options, websocket: .Some(skeyti.WebSocket.new("
 ```
 
 `Client.new` still takes the IP address and port to connect to. The host is for the request. `WebSocket.new`
-needs `std.sys.Random`, and so your package the `.Random` capability; nothing else does.
+needs `std.sys.Random`; nothing else does.
 
 ## MQTT 5
 
