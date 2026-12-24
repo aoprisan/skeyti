@@ -29,7 +29,9 @@ The name: Icelandic for "message" or "telegram".
 - **The queue is bounded by count, not by bytes**: 1000 messages unless you choose otherwise.
 - **You have to call `next` regularly.** There is no background thread, so nothing is sent, received or
   kept alive between calls.
-- No MQTT 5, no WebSocket, no name lookup: `Client.new` takes an IP address and a port.
+- **WebSocket is `ws://` only.** There is no `wss://`, for the same reason as no TLS. The masks in a
+  WebSocket hide nothing.
+- No MQTT 5, no name lookup: `Client.new` takes an IP address and a port.
 - Tested on Linux, against the simulated network and Mosquitto 2.0.18. No other server was tried.
 
 ## Use
@@ -77,6 +79,15 @@ provide { skeyti.FileStore("/var/lib/greenhouse/session") } { report(at)? }
 
 `examples/restart.blood` is a program that can be killed at any moment.
 
+## Over a WebSocket
+
+```blood
+skeyti.ClientOptions { session: options, websocket: .Some(skeyti.WebSocket.new("broker.example:8080", "/mqtt")?) }
+```
+
+`Client.new` still takes the IP address and port to connect to. The host is for the request. `WebSocket.new`
+needs `std.sys.Random`, and so your package the `.Random` capability; nothing else does.
+
 ## Command line
 
 ```sh
@@ -86,7 +97,7 @@ blood build examples.sub_cli.main -o sub
 ./pub 127.0.0.1:1883 greenhouse/7/temperature 21.5 1
 ```
 
-A user name and password come from `MQTT_USER` and `MQTT_PASSWORD`.
+Instead of `127.0.0.1:1883` both take `ws://127.0.0.1:8080/mqtt`. A user name and password come from `MQTT_USER` and `MQTT_PASSWORD`.
 
 ## Inside
 
@@ -94,6 +105,7 @@ A user name and password come from `MQTT_USER` and `MQTT_PASSWORD`.
 |---|---|---|
 | `lib.blood`, `packet.blood`, `codec.blood`, `decoder.blood` | bytes to packets and back | nothing |
 | `session.blood`, `saved.blood` | identifiers, QoS, keep-alive, resending; the session as bytes | nothing; takes the time as an argument |
+| `websocket.blood` | MQTT bytes into a WebSocket and out of it | `Random`, once, in `WebSocket.new` |
 | `store.blood` | where the session is kept | `NoStore` nothing, `FileStore` `Fs` |
 | `client.blood` | the socket, timers, reconnecting | `Net`, `Poll`, `Clock`, `Store` |
 

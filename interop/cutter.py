@@ -1,6 +1,9 @@
 """A TCP relay on 127.0.0.1 that cuts connections at random, in the middle of whatever is under way.
 
-usage: cutter.py LISTEN_PORT TARGET_PORT SEED
+usage: cutter.py LISTEN_PORT TARGET_PORT SEED [DELAY]
+
+DELAY is how many seconds the server takes before MQTT can begin. One connection in ten is cut within it,
+and the others live that much longer.
 """
 import random
 import socket
@@ -9,7 +12,8 @@ import sys
 import threading
 import time
 
-listen, target, seed = map(int, sys.argv[1:])
+listen, target, seed = map(int, sys.argv[1:4])
+delay = float(sys.argv[4]) if len(sys.argv) > 4 else 0
 rng = random.Random(seed)
 
 
@@ -50,4 +54,6 @@ while True:
     conn, _ = door.accept()
     # A quarter of the connections die within 2 ms, which is about when CONNACK comes.
     life = rng.uniform(0, 0.002) if rng.random() < 0.25 else rng.uniform(0.005, 0.12)
+    if delay:
+        life = rng.uniform(0, delay) if rng.random() < 0.1 else delay + life
     threading.Thread(target=serve, args=(conn, life), daemon=True).start()

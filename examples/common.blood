@@ -11,19 +11,38 @@ pub fn address(text: str) -> Option<std.sys.SocketAddr> {
     try { .Some(std.sys.SocketAddr.parse(text)?) } catch { std.Malformed { .. } => .None }
 }
 
+/// Where the server is, and the path when it is to be reached over a WebSocket.
+pub struct Target { pub at: std.sys.SocketAddr, host: str, path: Option<str> }
+
+/// `127.0.0.1:1883` for TCP, or `ws://127.0.0.1:8080/mqtt`.
+pub fn target(text: str) -> Option<Target> {
+    let web = text.starts_with("ws://")
+    let rest: str = if web { text[5..text.len()].clone() } else { text.clone() }
+    let slash = if web { rest.find("/") ?? rest.len() } else { rest.len() }
+    let host: str = rest[0..slash].clone()
+    let .Some(at) = address(host) else { return .None }
+    let path: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    .Some(Target { at, host, path: if web { .Some(path) } else { .None } })
+}
+
+/// What goes into `ClientOptions.websocket` for `t`.
+pub fn Target.websocket(t: Target) -> Option<skeyti.WebSocket> needs { std.sys.Random } fails { skeyti.WebSocketError, std.os.Errno } {
+    if t.path is .Some(path) { .Some(skeyti.WebSocket.new(t.host, path)?) } else { .None }
+}
+
 pub fn qos(text: str) -> Option<skeyti.Qos> {
     if text == "0" { .Some(0) } else if text == "1" { .Some(1) } else if text == "2" { .Some(2) } else { .None }
 }
 
 /// A client with the usual options. The user name and password come from `MQTT_USER` and
 /// `MQTT_PASSWORD`, because arguments show up in process lists.
-pub fn connect(at: std.sys.SocketAddr, client_id: str, clean: bool) -> skeyti.Client
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Env, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
+pub fn connect(to: Target, client_id: str, clean: bool) -> skeyti.Client
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
 {
     let password: Option<Vec<u8>> = if std.sys.Env.var("MQTT_PASSWORD") is .Some(p) { .Some(std.bytes.of_str(p)) } else { .None }
     let connect = skeyti.Connect {
         client_id: client_id.clone(), clean_session: clean, keep_alive: 30, username: std.sys.Env.var("MQTT_USER"), password,
     }
-    skeyti.Client.new(at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect } })?
+    skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect }, websocket: to.websocket()? })?
 }

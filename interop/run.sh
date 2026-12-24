@@ -5,6 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 port=${PORT:-18883}
 cut=$((port + 1))
+web=$((port + 2))
 work=$(mktemp -d)
 pids=""
 stop() { for p in $pids; do kill "$p" 2>/dev/null || :; done; rm -rf "$work"; }
@@ -22,6 +23,8 @@ for tool in pub sub loopback restart; do blood build "examples.${tool}_cli.main"
 
 cat > "$work/broker.conf" <<CONF
 listener $port 127.0.0.1
+listener $web 127.0.0.1
+protocol websockets
 allow_anonymous true
 max_queued_messages 0
 persistence false
@@ -49,15 +52,31 @@ for q in 0 1 2; do
 done
 echo "interop: pub and sub against Mosquitto's clients at QoS 0, 1 and 2"
 
+# The same over WebSockets.
+for q in 0 1 2; do
+    "$work/sub" "ws://127.0.0.1:$web/mqtt" "w/+" $q 1 > "$work/out" 2> "$work/err" &
+    waiting=$!
+    until_in "$work/err" subscribed
+    "$work/pub" "ws://127.0.0.1:$web/mqtt" w/a "web $q" $q || fail "pub over a WebSocket at QoS $q"
+    wait $waiting || fail "sub over a WebSocket at QoS $q"
+    same "$work/out" "w/a web $q" "sub over a WebSocket at QoS $q"
+done
+"$work/loopback" "ws://127.0.0.1:$web/mqtt" 2000 || fail "loopback over a WebSocket"
+echo "interop: pub, sub and loopback over WebSockets"
+
 "$work/loopback" $at 2000 || fail "loopback"
 for seed in 1 2 3; do
-    python3 interop/cutter.py "$cut" "$port" $seed &
-    cutter=$!
-    pids="$pids $cutter"
-    sleep 0.3
-    "$work/loopback" 127.0.0.1:$cut 1500 || fail "loopback with cuts, seed $seed"
-    kill $cutter
-    wait $cutter 2>/dev/null || :
+    # Mosquitto 2.0.18 takes 100 ms to answer any WebSocket upgrade.
+    for to in "$port 0 127.0.0.1:$cut" "$web 0.1 ws://127.0.0.1:$cut/mqtt"; do
+        set -- $to
+        python3 interop/cutter.py "$cut" "$1" $seed "$2" &
+        cutter=$!
+        pids="$pids $cutter"
+        sleep 0.3
+        "$work/loopback" "$3" 1500 || fail "loopback to $3 with cuts, seed $seed"
+        kill $cutter
+        wait $cutter 2>/dev/null || :
+    done
 done
 for seed in 1 2 3; do
     mkdir "$work/restart-$seed"

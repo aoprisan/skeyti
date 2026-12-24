@@ -81,13 +81,15 @@ pub enum Down {
     /// The session could not be saved, so the client stopped talking before it said anything it might
     /// not remember. It tries again by itself.
     Storage { kind: std.sys.IoKind },
+    /// The WebSocket under the connection could not be opened, or ended.
+    WebSocket { error: WebSocketError },
 }
 
 impl Hash for Down {
     fn hash(x: Self) -> u64 {
         match x {
             .Asked => 0, .ServerClosed => 1, .Network(_) => 2, .NoReply => 3,
-            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6, .Storage(_) => 7,
+            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6, .Storage(_) => 7, .WebSocket(_) => 8,
         }
     }
 }
@@ -103,6 +105,7 @@ impl Show for Down {
             .Malformed(error) => s.push("Malformed { $error }"),
             .Protocol(error) => s.push("Protocol { $error }"),
             .Storage(kind) => s.push("Storage { ${kind.message()} }"),
+            .WebSocket(error) => s.push("WebSocket { $error }"),
         }
     }
 }
