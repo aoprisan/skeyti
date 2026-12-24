@@ -10,8 +10,13 @@ The name: Icelandic for "message" or "telegram".
 
 - **No TLS.** Everything travels in the clear, user names and passwords included. Blood's own TLS and
   cryptography are unaudited, so adding them would not make this safe either.
-- **The session is only in memory.** If the process ends, unfinished messages are gone. If it comes back
-  with the same client identifier and `clean_session: false`, QoS 2 is no longer exactly once.
+- **The session is only in memory unless you provide a `FileStore`** ([below](#surviving-a-restart)).
+  Without one, unfinished messages are gone when the process ends, and if it comes back with the same
+  client identifier and `clean_session: false`, QoS 2 is no longer exactly once.
+- **The session file is not encrypted.** It holds topics and payloads, readable by its owner. It never
+  holds the user name or the password.
+- **Every save rewrites and syncs the whole session**, the queue included. That is slow with many large
+  queued messages, and hard on flash memory.
 - **`Acknowledged` means the server has it**, not that a subscriber does.
 - **An outcome can be `Unknown`**: sent, and the connection's session ended before the answer. Nothing can
   tell whether the message was published. Sending it again may publish it twice.
@@ -19,6 +24,7 @@ The name: Icelandic for "message" or "telegram".
   CONNACK arrives, a message from the server can be mistaken for an old one and dropped. MQTT 3.1.1 gives
   a client no way to tell ([ADR 0004](docs/adr/0004-session-present-in-doubt.md)).
 - **Received messages are acknowledged when they are read from the network**, before your code has them.
+  With a `FileStore` they are saved first, so a crash does not lose them.
 - **Subscriptions are not repeated for you.** Subscribe again after `Connected { session_present: false }`.
 - **The queue is bounded by count, not by bytes**: 1000 messages unless you choose otherwise.
 - **You have to call `next` regularly.** There is no background thread, so nothing is sent, received or
@@ -29,7 +35,7 @@ The name: Icelandic for "message" or "telegram".
 ## Use
 
 ```blood
-fn report(at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { skeyti.EncodeError, std.sys.IoError, skeyti.PublishError } {
+fn report(at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError, skeyti.PublishError } {
     let connect = skeyti.Connect { client_id: "greenhouse-7", clean_session: false }
     let c = skeyti.Client.new(at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect } })?
     errdefer { let _ = c.close() }
@@ -50,6 +56,27 @@ fn report(at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 `Client` is linear: a program that forgets to `close` it does not compile. `close` returns the outcome of
 everything still open.
 
+## Surviving a restart
+
+`skeyti.Store` is where the client keeps its session. By default that is nowhere. Provide a file, and
+give your own package the `.Fs` capability:
+
+```blood
+provide { skeyti.FileStore("/var/lib/greenhouse/session") } { report(at)? }
+```
+
+- Nothing is sent before the state it depends on is on disk.
+- A publish is on disk after the next call to `next`; `is_saved` tells. Its `Ticket.number` is the same
+  after a restart.
+- Calling `next` says that you are done with the last event. If the process dies before that, the event
+  comes again, a message with `dup: true`. This holds for QoS 2 as well, one message at a time.
+- `close` gives nothing up: what is unfinished waits for the next run.
+- If saving fails, the client hangs up with `Disconnected(.Storage)` and tries again.
+- Use one file for each client identifier and server, from one process at a time. Deleting it, or putting
+  back an old copy, is like losing the session.
+
+`examples/restart.blood` is a program that can be killed at any moment.
+
 ## Command line
 
 ```sh
@@ -66,11 +93,12 @@ A user name and password come from `MQTT_USER` and `MQTT_PASSWORD`.
 | File | What it does | Needs |
 |---|---|---|
 | `lib.blood`, `packet.blood`, `codec.blood`, `decoder.blood` | bytes to packets and back | nothing |
-| `session.blood` | identifiers, QoS, keep-alive, resending | nothing; takes the time as an argument |
-| `client.blood` | the socket, timers, reconnecting | `Net`, `Poll`, `Clock` |
+| `session.blood`, `saved.blood` | identifiers, QoS, keep-alive, resending; the session as bytes | nothing; takes the time as an argument |
+| `store.blood` | where the session is kept | `NoStore` nothing, `FileStore` `Fs` |
+| `client.blood` | the socket, timers, reconnecting | `Net`, `Poll`, `Clock`, `Store` |
 
 `model_tests.blood` checks the QoS promises over every interleaving of a small bounded world, with the real
-session code against a reference broker. The decisions are in `docs/adr`.
+session code against a reference broker, crashes of the client included. The decisions are in `docs/adr`.
 
 ```sh
 just setup     # install Blood 0.0.22

@@ -24,7 +24,7 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 ## Design rules
 
 - Target MQTT 3.1.1 first. MQTT 5 is a separate later decision.
-- Three layers: codec (no `needs`), session (no `needs`, takes the time as an argument), connection (`Net`, `Poll`, `Clock`).
+- Three layers: codec (no `needs`), session (no `needs`, takes the time as an argument), connection (`Net`, `Poll`, `Clock`, and `Store`, which only needs `Fs` when the program provides `FileStore`).
 - Network bytes are hostile. Malformed input gives a typed error and closes the connection. It never traps, and a length field never causes an allocation before it passes a limit the caller set.
 - Use refinement types for wire limits: remaining length, packet identifiers (never 0), QoS 0 to 2.
 - QoS rules are exact. QoS 1 may deliver twice. QoS 2 delivers once within a session. A publish whose acknowledgement never came has an unknown outcome, and the API says so.
@@ -56,3 +56,7 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
   takes `T`.
 - A private method (`priv fn T.f`) is only visible in its own file; a private free function is visible in
   the whole package.
+- A linear variable named in an `errdefer` cannot be given a new value after it was consumed
+  (`use_after_move`), so a function that closes a client and makes another one goes without `errdefer`.
+- A capability is checked where a layer is provided, not where it is defined: this package defines `FileStore`
+  without holding `.Fs`, and only its tests hold it (`test_caps`).

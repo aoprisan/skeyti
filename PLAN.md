@@ -10,5 +10,7 @@ Milestones 1 to 6 are done. Of 7, the README and the examples are done; the tag 
 6. **Interop.** Done: `just interop`, against Mosquitto on 127.0.0.1 only. Ask before contacting any public broker.
 7. **Release.** Open: review, then tag `v0.1.0`.
 
-Later, each its own decision: session state on disk, TLS, MQTT 5, WebSocket transport, Sparkplug B.
+8. **Session on disk.** Done, waits for a review: `saved.blood`, `store.blood`, ADR 0006.
+
+Later, each its own decision: TLS, MQTT 5, WebSocket transport, Sparkplug B.
 Out of scope: a broker.

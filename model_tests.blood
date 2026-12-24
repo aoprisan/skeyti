@@ -8,6 +8,7 @@
 ///
 /// Promises checked in every state:
 ///   at-least-once  an acknowledged QoS 1 publish was delivered
+///                  (with crashes: the application deals with an event before the process ends)
 ///   exactly-once   an acknowledged QoS 2 publish was delivered, and none is ever delivered twice
 ///   known          `Unknown` is only reported when the broker lost the session, or when a connection
 ///                  was cut before CONNACK and the client cannot tell
@@ -29,6 +30,8 @@ enum Break {
     ClientRenames,
     /// The client process restarts and loses its state, and the broker keeps its own (ADR 0003).
     ClientRestarts,
+    /// The client sends first and saves once everything it sent has arrived.
+    ClientSavesLate,
 }
 
 /// Publishes from the client and from the broker, by QoS, and how much may go wrong.
@@ -39,6 +42,8 @@ struct World {
     cuts: u8 = 2,
     doubles: u8 = 1,
     losses: u8 = 1,
+    /// Crashes of the client process, which comes back with what it saved (ADR 0006).
+    crashes: u8 = 0,
     broken: Break = .None,
 }
 
@@ -61,6 +66,8 @@ struct Broker {
 @derive(Eq, Hash)
 struct State {
     client: skeyti.Session,
+    /// What the client saved last. Only kept in worlds with crashes.
+    disk: Vec<u8>,
     linked: bool,
     to_broker: Vec<skeyti.Packet>,
     to_client: Vec<skeyti.Packet>,
@@ -73,13 +80,28 @@ struct State {
     cuts: u8,
     doubles: u8,
     losses: u8,
+    crashes: u8,
     lost_session: bool,
     unanswered: bool,
     refused: bool,
 }
 
 @derive(Copy, Eq, Show)
-enum Act { Publish, BrokerPublish, Dial, Cut, LoseSession, ToBroker, ToClient, DoubleUp, DoubleDown }
+enum Act { Publish, BrokerPublish, Dial, Cut, LoseSession, Crash, ToBroker, ToClient, DoubleUp, DoubleDown }
+
+/// Saves when the session asks for it.
+fn record(w: World, mut s: State) {
+    if !s.client.needs_save() { return }
+    if w.crashes > 0 { s.disk = s.client.save() }
+    s.client.mark_saved()
+}
+
+/// The client process after a crash.
+fn reborn(w: World, disk: Vec<u8>) -> Option<skeyti.Session> {
+    if disk.is_empty() { return new_client(w) }
+    let connect = skeyti.Connect { client_id: "c", clean_session: w.clean, keep_alive: 0 }
+    try { .Some(skeyti.Session.restore(skeyti.Options { connect: move connect, window: 2 }, disk)?) } catch { _ => .None }
+}
 
 fn new_client(w: World) -> Option<skeyti.Session> {
     let connect = skeyti.Connect { client_id: "c", clean_session: w.clean, keep_alive: 0 }
@@ -88,6 +110,7 @@ fn new_client(w: World) -> Option<skeyti.Session> {
 
 /// Moves what the client wants written onto the wire, and what it reports into the books.
 fn pump(w: World, mut s: State) {
+    if w.broken != .ClientSavesLate { record(w, mut s) }
     loop {
         match move s.client.take_packet(0) {
             .None => break,
@@ -123,6 +146,12 @@ fn pump(w: World, mut s: State) {
         }
         continue()
     }
+}
+
+/// `pump`, and the application asking for more, which says it dealt with every event.
+fn settle(w: World, mut s: State) {
+    pump(w, mut s)
+    if w.broken != .ClientSavesLate { record(w, mut s) }
 }
 
 fn broker_packet(o: BrokerOut, dup: bool) -> skeyti.Packet {
@@ -194,13 +223,13 @@ impl verify.Model<State, Act> for World {
         let ups = w.up.len()
         let downs = w.down.len()
         out.push(State {
-            client, linked: false, to_broker: [], to_client: [],
+            client, disk: [], linked: false, to_broker: [], to_client: [],
             broker: Broker {
                 has_session: false, next_id: 500, seen: [], out: [],
                 delivered: Vec.filled(ups, 0u8), completed: Vec.filled(downs, false),
             },
             tickets: [], outcomes: Vec.filled(ups, Option.None), received: Vec.filled(downs, 0u8),
-            sent_down: 0, cuts: w.cuts, doubles: w.doubles, losses: w.losses, lost_session: false, unanswered: false, refused: false,
+            sent_down: 0, cuts: w.cuts, doubles: w.doubles, losses: w.losses, crashes: w.crashes, lost_session: false, unanswered: false, refused: false,
         })
     }
 
@@ -208,6 +237,7 @@ impl verify.Model<State, Act> for World {
         if s.refused { return }
         if s.tickets.len() < w.up.len() { out.push(.Publish) }
         if s.broker.has_session && s.sent_down.to_u64() < w.down.len() { out.push(.BrokerPublish) }
+        if s.crashes > 0 { out.push(.Crash) }
         if !s.linked {
             out.push(.Dial)
             if s.broker.has_session && s.losses > 0 { out.push(.LoseSession) }
@@ -224,6 +254,7 @@ impl verify.Model<State, Act> for World {
 
     fn step(w: Self, s: State, a: Act) -> Option<State> {
         let n = s.clone()
+        if w.broken == .ClientSavesLate && s.to_broker.is_empty() { record(w, mut n) }
         match a {
             .Publish => {
                 let k = n.tickets.len()
@@ -257,6 +288,13 @@ impl verify.Model<State, Act> for World {
                     n.client.disconnected(.ServerClosed)
                 }
             },
+            .Crash => {
+                if n.linked && !n.client.is_online() { n.unanswered = true }
+                cut(mut n)
+                n.crashes = n.crashes - 1
+                let .Some(next) = reborn(w, s.disk) else { return .None }
+                n.client = move next
+            },
             .LoseSession => {
                 n.losses = n.losses - 1
                 n.lost_session = true
@@ -286,7 +324,7 @@ impl verify.Model<State, Act> for World {
                 n.doubles = n.doubles - 1
             },
         }
-        pump(w, mut n)
+        settle(w, mut n)
         .Some(n)
     }
 
@@ -385,6 +423,27 @@ test "model: every broken variant is caught" {
 }
 
 test "model: QoS 2 does not survive a restart of the client process" {
-    // Not a defect to fix here but the limit in ADR 0003: the state is only in memory.
+    // Not a defect to fix here but the limit in ADR 0003 for a client that does not save (ADR 0006).
     caught(World { up: [], down: [2], broken: .ClientRestarts }, "exactly-once")
+}
+
+test "model: publishes from the client survive crashes when the session is saved" {
+    explored(World { up: [1, 2], down: [], cuts: 1, crashes: 2 }, "crash, up").assert_proved()
+}
+
+test "model: messages from the broker survive crashes when the session is saved" {
+    explored(World { up: [], down: [1, 2], cuts: 1, crashes: 2, losses: 0 }, "crash, down").assert_proved()
+}
+
+test "model: a crash and a lost session, QoS 2 in both directions" {
+    explored(World { up: [2], down: [2], cuts: 0, crashes: 1 }, "crash, both").assert_proved()
+}
+
+test "model: a crash with a clean session" {
+    explored(World { up: [1, 2], down: [2], clean: true, cuts: 0, crashes: 1, doubles: 0 }, "crash, clean").assert_proved()
+}
+
+test "model: saving after sending is caught, in both directions" {
+    caught(World { up: [2], down: [], cuts: 0, crashes: 1, broken: .ClientSavesLate }, "exactly-once")
+    caught(World { up: [], down: [2], cuts: 0, crashes: 1, broken: .ClientSavesLate }, "exactly-once")
 }

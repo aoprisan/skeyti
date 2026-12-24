@@ -61,12 +61,16 @@ pub linear struct Client {
     priv rng: u64,
 }
 
-/// A client for the server at `address`. It connects on the first `next`.
-pub fn Client.new(address: std.sys.SocketAddr, move options: ClientOptions) -> Client needs { std.sys.Poll, std.sys.Clock } fails { EncodeError, std.sys.IoError } {
+/// A client for the server at `address`. It connects on the first `next`. When the `Store` holds a
+/// session, it goes on with that one: outcomes and messages of the last run come first.
+pub fn Client.new(address: std.sys.SocketAddr, move options: ClientOptions) -> Client needs { std.sys.Poll, std.sys.Clock, Store } fails { EncodeError, RestoreError, std.sys.IoError } {
     let ClientOptions { session: with, max_packet, dial_timeout, backoff } = move options
     let now = std.sys.Clock.now()
     let rng = Hash.hash(with.connect.client_id) ^ now
-    let session = Session.new(move with)?
+    let session = match move Store.load()? {
+        .Some(saved) => Session.restore(move with, saved)?,
+        .None => Session.new(move with)?,
+    }
     let poller = std.sys.Poll.open()?
     Client {
         session, decoder: Decoder.new(max_packet), address, max_packet, dial_timeout, backoff, poller, ready: [],
@@ -84,6 +88,11 @@ pub fn Client.is_stopped(c: Client) -> bool { c.link is .Stopped }
 /// QoS 1 and 2 publishes whose outcome `next` has not given yet.
 pub fn Client.unfinished(c: Client) -> u64 { c.session.unfinished() }
 
+/// Whether the `Store` has everything, so that a crash now would lose no publish. A publish is
+/// saved during the `next` after it. Without a store that keeps anything this stays false once
+/// there was something to keep.
+pub fn Client.is_saved(c: Client) -> bool { !c.session.needs_save() }
+
 /// See `Session.publish`. The bytes go out during `next`.
 pub fn Client.publish(mut c: Client, m: Message) -> Ticket fails { PublishError } { c.session.publish(m)? }
 
@@ -94,14 +103,18 @@ pub fn Client.subscribe(mut c: Client, filters: Vec<Subscription>) -> Ticket fai
 pub fn Client.unsubscribe(mut c: Client, filters: Vec<str>) -> Ticket fails { RequestError } { c.session.unsubscribe(filters)? }
 
 /// Runs the connection until something happened or `timeout` nanoseconds passed. Call it again and
-/// again: reading, writing, keep-alive and reconnecting only happen in here.
-pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// again: reading, writing, saving, keep-alive and reconnecting only happen in here. With a store,
+/// calling it again also says that the last event was dealt with: one that was not comes again after
+/// a restart.
+pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
     let end = add(std.sys.Clock.now(), timeout)
     loop {
         // An event that is already waiting comes first. Nothing more is read before the application
         // has taken them all, which bounds how many there can be.
         let now = std.sys.Clock.now()
         let busy = c.session.has_event()
+        // Offline, a failure can wait: it is reported before the next dial.
+        if !(c.link is .Open) { c.record() ?? () }
         let failed: Option<Down> = try {
             if busy { c.keep_up(now)? } else { c.turn(now, end)? }
             .None
@@ -116,7 +129,12 @@ pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys
 /// Says goodbye, closes the connection and reports what became of every open publish and request.
 /// A publish still in flight ends as `Unknown`: to avoid that, call `next` until `unfinished` is 0.
 /// Takes at most about a second.
-pub fn Client.close(move c: Client) -> Vec<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+///
+/// With a store that keeps the session nothing is given up: open publishes, and outcomes and
+/// messages not yet read, stay saved for the next run and are not in the answer. If that last save
+/// failed, the answer ends with `Disconnected { Storage }`, and publishes since the last good one
+/// are lost.
+pub fn Client.close(move c: Client) -> Vec<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
     let end = add(std.sys.Clock.now(), LINGER)
     c.session.disconnect()
     if c.link is .Open {
@@ -125,21 +143,32 @@ pub fn Client.close(move c: Client) -> Vec<Event> needs { std.sys.Net, std.sys.P
     }
     let linked = c.link is .Open || c.link is .Dialing(_)
     if linked { c.drop_link(.Asked) }
-    c.session.finish()
+    let keeps = Store.keeps()
+    let failed: Option<Down> = if keeps { try { c.record()?; .None } catch { why => .Some(why) } } else { c.session.finish(); .None }
     std.sys.Poll.close(mut c.poller) ?? ()
     let events: Vec<Event> = []
     let Client { session, fd, .. } = move c
     if move fd is .Some(left) { std.sys.Net.close_quiet(move left) }
     loop {
-        let .Some(e) = session.take_event() else { return events }
-        events.push(move e)
+        let .Some(e) = session.take_event() else { break }
+        if !keeps || !is_kept(e) { events.push(move e) }
         continue()
     }
+    if failed is .Some(why) { events.push(.Disconnected(why)) }
+    events
+}
+
+/// Saves the session if it changed. It has to succeed before anything is sent: the server may act on
+/// a packet at once, and a client that comes back without knowing it said so breaks QoS 2.
+priv fn Client.record(mut c: Client) needs { Store } fails { Down } {
+    if !c.session.needs_save() || !Store.keeps() { return }
+    try { Store.save(c.session.save())? } catch { e => fail Down.Storage { kind: e.kind } }
+    c.session.mark_saved()
 }
 
 /// Writes everything, DISCONNECT last, then reads until the server hangs up. Closing with unread
 /// input would reset the connection, and the server could miss the DISCONNECT and publish the will.
-priv fn Client.farewell(mut c: Client, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Down } {
+priv fn Client.farewell(mut c: Client, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } fails { Down } {
     loop {
         let now = std.sys.Clock.now()
         c.write_out(now)?
@@ -164,10 +193,10 @@ priv fn Client.farewell(mut c: Client, end: u64) needs { std.sys.Net, std.sys.Po
 priv fn add(a: u64, b: u64) -> u64 { if a > 18446744073709551615 - b { 18446744073709551615 } else { a + b } }
 
 /// One wait, ending at `end` or when a timer is due, and the work it brought.
-priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Down } {
+priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } fails { Down } {
     match c.link {
         .Stopped => { let _ = c.wait_for(false, false, left(now, end))? },
-        .Waiting(until) => if now >= until { c.dial(now)? } else { let _ = c.wait_for(false, false, left(now, std.num.min(until, end)))? },
+        .Waiting(until) => if now >= until { c.record()?; c.dial(now)? } else { let _ = c.wait_for(false, false, left(now, std.num.min(until, end)))? },
         .Dialing(since) => {
             let limit = add(since, c.dial_timeout)
             if now >= limit { fail Down.NoReply }
@@ -192,7 +221,7 @@ priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.
 }
 
 /// The work that can be done without reading: writing, and a ping when one is due.
-priv fn Client.keep_up(mut c: Client, now: u64) needs { std.sys.Net } fails { Down } {
+priv fn Client.keep_up(mut c: Client, now: u64) needs { std.sys.Net, Store } fails { Down } {
     if c.session.is_online() && !c.session.awaits_ping() { c.session.tick(now)? }
     c.write_out(now)?
 }
@@ -228,7 +257,7 @@ priv fn Client.wait_for(mut c: Client, read: bool, write: bool, timeout: u64) ->
     } catch { e => fail network(e) }
 }
 
-priv fn Client.dial(mut c: Client, now: u64) needs { std.sys.Net } fails { Down } {
+priv fn Client.dial(mut c: Client, now: u64) needs { std.sys.Net, Store } fails { Down } {
     let started = try { std.sys.Net.connect_start(c.address)? } catch { e => fail network(e) }
     match move started {
         .Connected(fd) => {
@@ -246,15 +275,16 @@ priv fn Client.hold(mut c: Client, move fd: std.os.Fd) needs { std.sys.Net } {
     if move std.mem.replace(mut c.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
 }
 
-priv fn Client.opened(mut c: Client, now: u64) needs { std.sys.Net } fails { Down } {
+priv fn Client.opened(mut c: Client, now: u64) needs { std.sys.Net, Store } fails { Down } {
     c.link = .Open
     c.session.connected(now)
     c.write_out(now)?
 }
 
 /// Encodes what the session wants sent and writes as much as the socket takes.
-priv fn Client.write_out(mut c: Client, now: u64) needs { std.sys.Net } fails { Down } {
+priv fn Client.write_out(mut c: Client, now: u64) needs { std.sys.Net, Store } fails { Down } {
     if !(c.link is .Open) { return }
+    c.record()?
     loop {
         while c.pending() < OUT_HIGH {
             let .Some(p) = c.session.take_packet(now) else { break }
@@ -315,7 +345,7 @@ priv fn Client.random(mut c: Client) -> u64 {
 }
 
 /// Closes the connection, tells the session, and plans the next attempt.
-priv fn Client.drop_link(mut c: Client, why: Down) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Client.drop_link(mut c: Client, why: Down) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
     let now = std.sys.Clock.now()
     if move std.mem.replace(mut c.fd, .None) is .Some(fd) {
         std.sys.Poll.deregister(mut c.poller, fd.borrow().raw_fd()) ?? ()

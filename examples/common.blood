@@ -18,8 +18,8 @@ pub fn qos(text: str) -> Option<skeyti.Qos> {
 /// A client with the usual options. The user name and password come from `MQTT_USER` and
 /// `MQTT_PASSWORD`, because arguments show up in process lists.
 pub fn connect(at: std.sys.SocketAddr, client_id: str, clean: bool) -> skeyti.Client
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Env }
-    fails { skeyti.EncodeError, std.sys.IoError }
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Env, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
 {
     let password: Option<Vec<u8>> = if std.sys.Env.var("MQTT_PASSWORD") is .Some(p) { .Some(std.bytes.of_str(p)) } else { .None }
     let connect = skeyti.Connect {

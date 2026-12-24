@@ -5,8 +5,8 @@
 namespace examples.sub_cli
 
 fn subscribe(at: std.sys.SocketAddr, filter: str, qos: skeyti.Qos, count: u64) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio }
-    fails { skeyti.EncodeError, std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
 {
     let c = examples.connect(at, "", true)?
     let seen: u64 = 0
@@ -39,7 +39,7 @@ fn subscribe(at: std.sys.SocketAddr, filter: str, qos: skeyti.Qos, count: u64) -
     status
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, skeyti.Store } {
     let a = std.os.args()
     if a.len() >= 2 && a.len() <= 4 {
         let level = if a.len() > 2 { a[2].clone() } else { "0" }
@@ -49,7 +49,8 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.En
                 subscribe(at, a[1], qos, n)?
             } catch {
                 std.sys.IoError { kind, .. } => { examples.complain("sub: ${kind.message()}"); 1 },
-                e => { examples.complain("sub: $e"); 1 },
+                skeyti.RestoreError.Damaged | skeyti.RestoreError.OtherClient | skeyti.RestoreError.OtherVersion { .. } => { examples.complain("sub: the saved session cannot be used"); 1 },
+                _ => { examples.complain("sub: these options cannot be sent"); 1 },
             }
         }
     }
