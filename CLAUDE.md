@@ -70,8 +70,9 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
   declared as (`Edge` is a plain `struct` for that reason).
 - A linear variable named in an `errdefer` cannot be given a new value after it was consumed
   (`use_after_move`), so a function that closes a client and makes another one goes without `errdefer`.
-- A capability is checked where a layer is provided, not where it is defined: `FileStore` alone does not make this
-  package need `.Fs`. The dependency `tls` does, for `TrustStore.system`, and so for every program that uses skeyti
+- In this workspace a capability is checked where a layer is provided. In a package fetched from Git it is checked where the
+  layer is defined, so `FileStore` needs `.Fs` in our `caps`, and `blood check` here does not show it when that is missing.
+  The dependency `tls` needs it as well, for `TrustStore.system`, and so every program that uses skeyti has to grant it
   (`Grant { via: ["skeyti", "tls"], caps: [.Fs] }`).
 - A package that is used from outside has to be granted the capability of every `needs` in it, called or not: without `.Random`
   an outside program is refused for `Scram.new`. The examples grant what an outside program has to.

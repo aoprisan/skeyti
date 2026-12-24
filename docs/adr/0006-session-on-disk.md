@@ -12,8 +12,8 @@ says when. `Client` saves before it takes packets, once for everything that chan
 fails it hangs up with `Down.Storage` and tries again later.
 
 **A `Store` service, not a path in the options.** The default, `NoStore`, keeps nothing. `FileStore`
-needs `std.sys.Fs`, and only a program that provides it has to hold that capability. The client itself
-cannot touch files.
+needs `std.sys.Fs`, and the client itself cannot touch files. Blood 0.0.22 still wants every program that depends on
+skeyti to grant `.Fs`, because it checks a fetched package where the layer is defined.
 
 **The whole state every time, not a journal.** `std.sys.Fs.write` replaces a file atomically and syncs
 it, so a save is there or not, and nothing has to be replayed or compacted. The price is that every save
