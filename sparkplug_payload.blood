@@ -1,15 +1,15 @@
-/// Sparkplug B payloads: the part of the Protocol Buffers message `Payload` an edge node needs. Pure.
+/// Sparkplug B payloads: the Protocol Buffers message `Payload`, written and read. Pure.
 /// The field numbers and types are those of `sparkplug_b.proto` in the Eclipse Sparkplug 3.0
 /// specification, and `tck-id-...` names the requirements of that specification.
 namespace skeyti.sparkplug
 
-/// The types a metric can have, by their numbers in `DataType` (6.4.16). DataSet, Template and
-/// property sets are left out.
+/// The types a value can have, by their numbers in `DataType` (6.4.16). A metric can have any but the
+/// last two, which are for properties.
 @derive(Copy, Eq, Hash, Show)
 pub enum DataType {
     Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float, Double, Boolean, String, DateTime, Text, Uuid, Bytes, File,
     Int8Array, Int16Array, Int32Array, Int64Array, UInt8Array, UInt16Array, UInt32Array, UInt64Array, FloatArray, DoubleArray,
-    BooleanArray, StringArray, DateTimeArray,
+    BooleanArray, StringArray, DateTimeArray, DataSet, Template, PropertySet, PropertySetList,
 }
 
 pub fn DataType.code(t: DataType) -> u32 {
@@ -18,22 +18,23 @@ pub fn DataType.code(t: DataType) -> u32 {
         .Float => 9, .Double => 10, .Boolean => 11, .String => 12, .DateTime => 13, .Text => 14, .Uuid => 15, .Bytes => 17, .File => 18,
         .Int8Array => 22, .Int16Array => 23, .Int32Array => 24, .Int64Array => 25, .UInt8Array => 26, .UInt16Array => 27,
         .UInt32Array => 28, .UInt64Array => 29, .FloatArray => 30, .DoubleArray => 31, .BooleanArray => 32, .StringArray => 33,
-        .DateTimeArray => 34,
+        .DateTimeArray => 34, .DataSet => 16, .Template => 19, .PropertySet => 20, .PropertySetList => 21,
     }
 }
 
-/// The type with number `n`, unless it is unknown or left out here.
+/// The type with number `n`, unless it is unknown.
 priv fn type_of(n: u32) -> Option<DataType> {
-    let all: [DataType; 30] = [
+    let all: [DataType; 34] = [
         .Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64, .Float, .Double, .Boolean, .String, .DateTime, .Text, .Uuid,
         .Bytes, .File, .Int8Array, .Int16Array, .Int32Array, .Int64Array, .UInt8Array, .UInt16Array, .UInt32Array, .UInt64Array,
         .FloatArray, .DoubleArray, .BooleanArray, .StringArray, .DateTimeArray,
+        .DataSet, .Template, .PropertySet, .PropertySetList,
     ]
     for t in all { if t.code() == n { return .Some(t) } }
     .None
 }
 
-/// The value of a metric, and with it its type.
+/// The value of a metric or property, and with it its type.
 @derive(Eq)
 pub enum Value {
     /// No value now, but one of this type at other times.
@@ -51,6 +52,9 @@ pub enum Value {
     /// None of them may hold a NUL.
     StringArray { v: Vec<str> },
     DateTimeArray { v: Vec<u64> },
+    DataSet { v: DataSet }, Template { v: Template },
+    /// Only as the value of a property.
+    PropertySet { v: Vec<Property> }, PropertySetList { v: Vec<Vec<Property>> },
 }
 
 pub fn Value.kind(v: Value) -> DataType {
@@ -65,18 +69,13 @@ pub fn Value.kind(v: Value) -> DataType {
         .UInt8Array(_) => .UInt8Array, .UInt16Array(_) => .UInt16Array, .UInt32Array(_) => .UInt32Array, .UInt64Array(_) => .UInt64Array,
         .FloatArray(_) => .FloatArray, .DoubleArray(_) => .DoubleArray, .BooleanArray(_) => .BooleanArray,
         .StringArray(_) => .StringArray, .DateTimeArray(_) => .DateTimeArray,
+        .DataSet(_) => .DataSet, .Template(_) => .Template, .PropertySet(_) => .PropertySet, .PropertySetList(_) => .PropertySetList,
     }
 }
 
 // Values are payload, so only the type is ever printed.
 impl Show for Value {
     fn show(x: Self, mut s: str) { s.push(if x is .Null(_) { "null ${x.kind()}" } else { "a ${x.kind()}" }) }
-}
-
-/// Whether `v` can be written. Only a string with a NUL inside an array cannot.
-priv fn is_writable(v: Value) -> bool {
-    if v is .StringArray(all) { for s in all { if s.contains("\0") { return false } } }
-    true
 }
 
 // ---- writing ----
@@ -116,6 +115,7 @@ priv struct Entry {
     historical: bool,
     transient: bool,
     value: Value,
+    properties: Vec<Property> = [],
 }
 
 priv fn put_metric(mut out: Vec<u8>, e: Entry) {
@@ -126,28 +126,102 @@ priv fn put_metric(mut out: Vec<u8>, e: Entry) {
     if e.typed { put_number(mut b, 4, e.value.kind().code().to_u64()) }
     if e.historical { put_number(mut b, 5, 1) }
     if e.transient { put_number(mut b, 6, 1) }
-    put_value(mut b, e.value)
+    if e.value is .Null(_) { put_number(mut b, 7, 1) }
+    if !e.properties.is_empty() { put_block(mut b, 9, property_set(e.properties)) }
+    match e.value {
+        .Null(_) => (),
+        .DataSet(d) => put_block(mut b, 17, data_set(d)),
+        .Template(t) => put_block(mut b, 18, template(t, e.timestamp)),
+        v => put_value(mut b, 10, v),
+    }
     put_block(mut out, 2, b)
+}
+
+/// The names, then the values in the same order.
+priv fn property_set(all: Vec<Property>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in all { put_block(mut out, 1, std.bytes.of_str(p.name)) }
+    for p in all {
+        let b: Vec<u8> = []
+        // tck-id-payloads-metric-propertyvalue-type-req.
+        put_number(mut b, 1, p.value.kind().code().to_u64())
+        match p.value {
+            .Null(_) => put_number(mut b, 2, 1),
+            .PropertySet(set) => put_block(mut b, 9, property_set(set)),
+            .PropertySetList(sets) => {
+                let list: Vec<u8> = []
+                for set in sets { put_block(mut list, 1, property_set(set)) }
+                put_block(mut b, 10, list)
+            },
+            v => put_value(mut b, 3, v),
+        }
+        put_block(mut out, 2, b)
+    }
+    out
+}
+
+priv fn data_set(d: DataSet) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_number(mut out, 1, d.columns.len())
+    for c in d.columns { put_block(mut out, 2, std.bytes.of_str(c.name)) }
+    for c in d.columns { put_number(mut out, 3, c.kind.code().to_u64()) }
+    for row in d.rows {
+        let r: Vec<u8> = []
+        for cell in row {
+            let b: Vec<u8> = []
+            // A null cell is one without a value: there is no flag for it.
+            if !(cell is .Null(_)) { put_value(mut b, 1, cell) }
+            put_block(mut r, 1, b)
+        }
+        put_block(mut out, 4, r)
+    }
+    out
+}
+
+/// Members carry their types also in data and commands: a receiver that missed the birth could not
+/// know them. Those without a time of their own have that of the metric.
+priv fn template(t: Template, timestamp: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if t.version is .Some(version) { put_block(mut out, 1, std.bytes.of_str(version)) }
+    for m in t.members {
+        put_metric(mut out, Entry {
+            name: .Some(m.name.clone()), alias: .None, timestamp: m.timestamp ?? timestamp, typed: true, historical: false, transient: false,
+            value: m.value.clone(), properties: m.properties.clone(),
+        })
+    }
+    for p in t.parameters {
+        let b: Vec<u8> = []
+        put_block(mut b, 1, std.bytes.of_str(p.name))
+        put_number(mut b, 2, p.value.kind().code().to_u64())
+        if !(p.value is .Null(_)) { put_value(mut b, 3, p.value) }
+        put_block(mut out, 3, b)
+    }
+    if t.of is .Some(name) { put_block(mut out, 4, std.bytes.of_str(name)) }
+    // tck-id-payloads-template-is-definition.
+    put_number(mut out, 5, if t.of.is_none() { 1 } else { 0 })
+    out
 }
 
 /// Negative numbers go as two's complement in the width of their type: the specification only says
 /// "uint32", and receivers that check the range accept no other form.
-priv fn put_value(mut out: Vec<u8>, value: Value) {
+///
+/// The basic types have the same six fields in a row wherever a value can stand; `base` is the first.
+/// Only metrics have one for bytes after them.
+priv fn put_value(mut out: Vec<u8>, base: u64, value: Value) {
     let small: Option<u64> = match value {
         .Int8(v) => .Some(v.to_u8().to_u64()), .Int16(v) => .Some(v.to_u16().to_u64()), .Int32(v) => .Some(v.to_u32().to_u64()),
         .UInt8(v) => .Some(v.to_u64()), .UInt16(v) => .Some(v.to_u64()), .UInt32(v) => .Some(v.to_u64()),
         _ => .None,
     }
-    if small is .Some(n) { put_number(mut out, 10, n); return }
+    if small is .Some(n) { put_number(mut out, base, n); return }
     let a: Vec<u8> = []
     match value {
-        .Null(_) => { put_number(mut out, 7, 1); return },
-        .Int64(v) => { put_number(mut out, 11, v.to_u64()); return },
-        .UInt64(v) | .DateTime(v) => { put_number(mut out, 11, v); return },
-        .Float(v) => { put_varint(mut out, 12 * 8 + FIXED32); out.push_u32_le(v.to_bits()); return },
-        .Double(v) => { put_varint(mut out, 13 * 8 + FIXED64); out.push_u64_le(v.to_bits()); return },
-        .Boolean(v) => { put_number(mut out, 14, if v { 1 } else { 0 }); return },
-        .String(v) | .Text(v) | .Uuid(v) => { put_block(mut out, 15, std.bytes.of_str(v)); return },
+        .Int64(v) => { put_number(mut out, base + 1, v.to_u64()); return },
+        .UInt64(v) | .DateTime(v) => { put_number(mut out, base + 1, v); return },
+        .Float(v) => { put_varint(mut out, (base + 2) * 8 + FIXED32); out.push_u32_le(v.to_bits()); return },
+        .Double(v) => { put_varint(mut out, (base + 3) * 8 + FIXED64); out.push_u64_le(v.to_bits()); return },
+        .Boolean(v) => { put_number(mut out, base + 4, if v { 1 } else { 0 }); return },
+        .String(v) | .Text(v) | .Uuid(v) => { put_block(mut out, base + 5, std.bytes.of_str(v)); return },
         .Bytes(v) | .File(v) | .UInt8Array(v) => { put_block(mut out, 16, v); return },
         // Arrays are little-endian without gaps (6.4.16).
         .Int8Array(all) => for v in all { a.push(v.to_u8()) },
@@ -189,14 +263,17 @@ priv fn payload(now: u64, seq: Option<u8>, move entries: Vec<Entry>) -> Vec<u8> 
 
 /// Why bytes are no payload.
 @derive(Copy, Eq, Show)
-pub enum PayloadError { Malformed, TooManyMetrics }
+pub enum PayloadError { Malformed, TooManyMetrics, TooManyValues, TooDeep }
 
 /// A value as it came, before anyone knows its type.
 @derive(Eq)
 priv enum Raw {
     Missing,
     Int { n: u32 }, Long { n: u64 }, Float { v: f32 }, Double { v: f64 }, Boolean { v: bool }, Text { v: str }, Block { v: Vec<u8> },
-    /// A DataSet, a Template or an extension.
+    Set { all: Vec<RawProperty> }, Sets { all: Vec<Vec<RawProperty>> },
+    /// A data set says all its types itself.
+    DataSet { v: DataSet }, Template { v: RawTemplate },
+    /// An extension, or one of those before that does not add up.
     Other,
 }
 
@@ -208,7 +285,28 @@ priv struct RawMetric {
     kind: Option<u32> = .None,
     historical: bool = false,
     is_null: bool = false,
-    raw: Raw = .Missing,
+    raw: Raw,
+    properties: Vec<RawProperty> = [],
+    /// It had more names of properties than values, or fewer, so none can be told.
+    uneven: bool = false,
+}
+
+/// A property of a metric, or a parameter of a template.
+@derive(Eq)
+priv struct RawProperty {
+    name: Option<str> = .None,
+    kind: Option<u32> = .None,
+    is_null: bool = false,
+    raw: Raw,
+}
+
+@derive(Eq)
+priv struct RawTemplate {
+    version: Option<str> = .None,
+    of: Option<str> = .None,
+    is_definition: Option<bool> = .None,
+    members: Vec<RawMetric> = [],
+    parameters: Vec<RawProperty> = [],
 }
 
 @derive(Eq)
@@ -256,11 +354,183 @@ priv fn take_field(mut r: std.bytes.Reader) -> (u64, Field) fails { PayloadError
 
 priv fn text_of(b: [u8]) -> str fails { PayloadError } { try { std.text.from_utf8_slice(b)? } catch { _ => fail PayloadError.Malformed } }
 
+/// What is left of the limits while a payload is read. An empty item takes two bytes on the wire and many
+/// here, so the size of the packet alone is no limit.
+priv struct Budget { values: u64 }
+
+priv fn Budget.spend(mut left: Budget) fails { PayloadError } {
+    if left.values == 0 { fail PayloadError.TooManyValues }
+    left.values = left.values - 1
+}
+
+/// One of the six fields of a basic value, `at` counted from the first.
+priv fn basic(at: u64, f: Field) -> Raw fails { PayloadError } {
+    match (at, f) {
+        (0, .Number(n)) => .Int(n.to_u32()),
+        (1, .Number(n)) => .Long(n),
+        (2, .Four(n)) => .Float(std.f32.from_bits(n)),
+        (3, .Eight(n)) => .Double(std.f64.from_bits(n)),
+        (4, .Number(n)) => .Boolean(n != 0),
+        (5, .Block(x)) => .Text(text_of(x)?),
+        _ => fail PayloadError.Malformed,
+    }
+}
+
+/// A set of properties, or `None` when names and values are not as many
+/// (tck-id-payloads-propertyset-keys-array-size).
+priv fn read_set(b: [u8], depth: u64, mut left: Budget) -> Option<Vec<RawProperty>> fails { PayloadError } {
+    if depth > MAX_DEPTH { fail PayloadError.TooDeep }
+    let r = std.bytes.Reader.new(b)
+    let names: Vec<str> = []
+    let all: Vec<RawProperty> = []
+    while r.remaining() > 0 {
+        let f = take_field(mut r)?
+        match (f.0, f.1) {
+            (1, .Block(x)) => { left.spend()?; names.push(text_of(x)?) },
+            (2, .Block(x)) => { left.spend()?; all.push(read_property(x, depth, mut left)?) },
+            (n, _) => if n <= 2 { fail PayloadError.Malformed },
+        }
+    }
+    if names.len() != all.len() { return .None }
+    for i in 0..all.len() { all[i].name = .Some(names[i].clone()) }
+    .Some(all)
+}
+
+priv fn read_property(b: [u8], depth: u64, mut left: Budget) -> RawProperty fails { PayloadError } {
+    let r = std.bytes.Reader.new(b)
+    let p = RawProperty { raw: .Missing }
+    while r.remaining() > 0 {
+        let f = take_field(mut r)?
+        match (f.0, f.1) {
+            (1, .Number(n)) => { p.kind = .Some(n.to_u32()) },
+            (2, .Number(n)) => { p.is_null = n != 0 },
+            (9, .Block(x)) => { p.raw = if read_set(x, depth + 1, mut left)? is .Some(set) { .Set(set.clone()) } else { .Other } },
+            (10, .Block(x)) => { p.raw = read_sets(x, depth + 1, mut left)? },
+            (11, .Block(_)) => { p.raw = .Other },
+            (n, v) => if n <= 2 || (n >= 9 && n <= 11) { fail PayloadError.Malformed } else if n <= 8 { p.raw = basic(n - 3, v)? },
+        }
+    }
+    p
+}
+
+priv fn read_sets(b: [u8], depth: u64, mut left: Budget) -> Raw fails { PayloadError } {
+    let r = std.bytes.Reader.new(b)
+    let all: Vec<Vec<RawProperty>> = []
+    let even = true
+    while r.remaining() > 0 {
+        let f = take_field(mut r)?
+        match (f.0, f.1) {
+            (1, .Block(x)) => { left.spend()?; if read_set(x, depth, mut left)? is .Some(set) { all.push(set.clone()) } else { even = false } },
+            (n, _) => if n == 1 { fail PayloadError.Malformed },
+        }
+    }
+    if even { .Sets(all) } else { .Other }
+}
+
+priv fn read_template(b: [u8], depth: u64, mut left: Budget) -> RawTemplate fails { PayloadError } {
+    if depth > MAX_DEPTH { fail PayloadError.TooDeep }
+    let r = std.bytes.Reader.new(b)
+    let t = RawTemplate {}
+    while r.remaining() > 0 {
+        let f = take_field(mut r)?
+        match (f.0, f.1) {
+            (1, .Block(x)) => { t.version = .Some(text_of(x)?) },
+            (2, .Block(x)) => { left.spend()?; t.members.push(read_metric(x, depth, mut left)?) },
+            (3, .Block(x)) => { left.spend()?; t.parameters.push(read_parameter(x)?) },
+            (4, .Block(x)) => { t.of = .Some(text_of(x)?) },
+            (5, .Number(n)) => { t.is_definition = .Some(n != 0) },
+            (n, _) => if n <= 5 { fail PayloadError.Malformed },
+        }
+    }
+    t
+}
+
+priv fn read_parameter(b: [u8]) -> RawProperty fails { PayloadError } {
+    let r = std.bytes.Reader.new(b)
+    let p = RawProperty { raw: .Missing }
+    while r.remaining() > 0 {
+        let f = take_field(mut r)?
+        match (f.0, f.1) {
+            (1, .Block(x)) => { p.name = .Some(text_of(x)?) },
+            (2, .Number(n)) => { p.kind = .Some(n.to_u32()) },
+            (9, .Block(_)) => { p.raw = .Other },
+            (n, v) => if n <= 2 || n == 9 { fail PayloadError.Malformed } else if n <= 8 { p.raw = basic(n - 3, v)? },
+        }
+    }
+    p
+}
+
+/// A data set, or `Other` when columns, types and rows do not fit together
+/// (tck-id-payloads-dataset-column-num-headers, -types-num, -types-value).
+priv fn read_data_set(b: [u8], mut left: Budget) -> Raw fails { PayloadError } {
+    let r = std.bytes.Reader.new(b)
+    let count: Option<u64> = .None
+    let names: Vec<str> = []
+    let codes: Vec<u32> = []
+    let rows: Vec<Vec<Raw>> = []
+    while r.remaining() > 0 {
+        let f = take_field(mut r)?
+        match (f.0, f.1) {
+            (1, .Number(n)) => { count = .Some(n) },
+            (2, .Block(x)) => { left.spend()?; names.push(text_of(x)?) },
+            (3, .Number(n)) => { left.spend()?; codes.push(n.to_u32()) },
+            // The packed form, which every reader has to take as well.
+            (3, .Block(x)) => {
+                let all = std.bytes.Reader.new(x)
+                while all.remaining() > 0 { left.spend()?; codes.push(take_varint(mut all)?.to_u32()) }
+            },
+            (4, .Block(x)) => { left.spend()?; rows.push(read_row(x, mut left)?) },
+            (n, _) => if n <= 4 { fail PayloadError.Malformed },
+        }
+    }
+    if names.len() != codes.len() || (count ?? names.len()) != names.len() { return .Other }
+    let d = DataSet { columns: [], rows: [] }
+    for i in 0..names.len() {
+        let .Some(kind) = type_of(codes[i]) else { return .Other }
+        if !fits(kind, .Cell) { return .Other }
+        d.columns.push(Column { name: names[i].clone(), kind })
+    }
+    for row in rows {
+        if row.len() != d.columns.len() { return .Other }
+        let cells: Vec<Value> = []
+        for i in 0..row.len() {
+            let kind = d.columns[i].kind
+            let cell: Option<Value> = if row[i] is .Missing { .Some(.Null(kind)) } else { typed(row[i], kind) }
+            let .Some(v) = move cell else { return .Other }
+            cells.push(v)
+        }
+        d.rows.push(cells)
+    }
+    .DataSet(d)
+}
+
+priv fn read_row(b: [u8], mut left: Budget) -> Vec<Raw> fails { PayloadError } {
+    let r = std.bytes.Reader.new(b)
+    let cells: Vec<Raw> = []
+    while r.remaining() > 0 {
+        let f = take_field(mut r)?
+        match (f.0, f.1) {
+            (1, .Block(x)) => {
+                left.spend()?
+                let e = std.bytes.Reader.new(x)
+                let cell: Raw = .Missing
+                while e.remaining() > 0 {
+                    let g = take_field(mut e)?
+                    if g.0 <= 6 { cell = basic(g.0 - 1, g.1)? } else if g.0 == 7 { cell = .Other }
+                }
+                cells.push(cell)
+            },
+            (n, _) => if n == 1 { fail PayloadError.Malformed },
+        }
+    }
+    cells
+}
+
 /// Later fields replace earlier ones, and a field nobody knows is passed over, as Protocol Buffers
 /// ask. A known field in the wrong form is malformed.
-priv fn read_metric(b: [u8]) -> RawMetric fails { PayloadError } {
+priv fn read_metric(b: [u8], depth: u64, mut left: Budget) -> RawMetric fails { PayloadError } {
     let r = std.bytes.Reader.new(b)
-    let m = RawMetric {}
+    let m = RawMetric { raw: .Missing }
     while r.remaining() > 0 {
         let f = take_field(mut r)?
         match (f.0, f.1) {
@@ -270,23 +540,25 @@ priv fn read_metric(b: [u8]) -> RawMetric fails { PayloadError } {
             (4, .Number(n)) => { m.kind = .Some(n.to_u32()) },
             (5, .Number(n)) => { m.historical = n != 0 },
             (7, .Number(n)) => { m.is_null = n != 0 },
-            (10, .Number(n)) => { m.raw = .Int(n.to_u32()) },
-            (11, .Number(n)) => { m.raw = .Long(n) },
-            (12, .Four(n)) => { m.raw = .Float(std.f32.from_bits(n)) },
-            (13, .Eight(n)) => { m.raw = .Double(std.f64.from_bits(n)) },
-            (14, .Number(n)) => { m.raw = .Boolean(n != 0) },
-            (15, .Block(x)) => { m.raw = .Text(text_of(x)?) },
+            (9, .Block(x)) => {
+                m.properties = []
+                m.uneven = true
+                if read_set(x, depth + 1, mut left)? is .Some(set) { m.properties = set.clone(); m.uneven = false }
+            },
             (16, .Block(x)) => { m.raw = .Block(x.to_vec()) },
-            (17, .Block(_)) | (18, .Block(_)) | (19, .Block(_)) => { m.raw = .Other },
-            (n, _) => if n <= 5 || n == 7 || (n >= 10 && n <= 19) { fail PayloadError.Malformed },
+            (17, .Block(x)) => { m.raw = read_data_set(x, mut left)? },
+            (18, .Block(x)) => { m.raw = .Template(read_template(x, depth + 1, mut left)?) },
+            (19, .Block(_)) => { m.raw = .Other },
+            (n, v) => if n <= 5 || n == 7 || n == 9 || (n >= 16 && n <= 19) { fail PayloadError.Malformed } else if n >= 10 && n <= 15 { m.raw = basic(n - 10, v)? },
         }
     }
     m
 }
 
-/// Reads a payload of at most `max` metrics. An empty metric takes two bytes on the wire and many
-/// here, so the size of the packet alone is no limit.
-priv fn read_payload(b: [u8], max: u64) -> Incoming fails { PayloadError } {
+/// Reads a payload of at most `max` metrics and `values` of everything there can be many of: metrics,
+/// members, parameters, names and values of properties, columns, rows and cells.
+priv fn read_payload(b: [u8], max: u64, values: u64) -> Incoming fails { PayloadError } {
+    let left = Budget { values }
     let r = std.bytes.Reader.new(b)
     let p = Incoming {}
     while r.remaining() > 0 {
@@ -295,7 +567,8 @@ priv fn read_payload(b: [u8], max: u64) -> Incoming fails { PayloadError } {
             (1, .Number(n)) => { p.timestamp = .Some(n) },
             (2, .Block(x)) => {
                 if p.metrics.len() >= max { fail PayloadError.TooManyMetrics }
-                p.metrics.push(read_metric(x)?)
+                left.spend()?
+                p.metrics.push(read_metric(x, 0, mut left)?)
             },
             (3, .Number(n)) => { p.seq = .Some(n) },
             (n, _) => if n <= 3 { fail PayloadError.Malformed },
@@ -314,7 +587,7 @@ priv fn narrow(n: u32, bits: u32) -> Option<i32> {
     if whole < 0 && whole >= -(half.to_i32()) { .Some(whole) } else { .None }
 }
 
-/// `raw` as a value of type `kind`, or `None` when it is something else.
+/// `raw` as a value of type `kind`, or `None` when it is something else. See `valued` for the compound ones.
 priv fn typed(raw: Raw, kind: DataType) -> Option<Value> {
     match (kind, raw) {
         (.Int8, .Int(n)) => if narrow(n, 8) is .Some(v) { .Some(.Int8(v.to_i8())) } else { .None },

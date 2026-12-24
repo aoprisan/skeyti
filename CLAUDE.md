@@ -32,7 +32,7 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - QoS rules are exact. QoS 1 may deliver twice. QoS 2 delivers once within a session. A publish whose acknowledgement never came has an unknown outcome, and the API says so.
 - In-flight messages and the offline queue are bounded.
 - Sparkplug (`sparkplug*.blood`, namespace `skeyti.sparkplug`) sits on the client: `Edge` and `Plant` are pure, `EdgeNode`
-  and `HostApp` the shells (ADR 0009, 0010). The tests name requirements by `tck-id-...`.
+  and `HostApp` the shells (ADR 0009, 0010, 0012). The tests name requirements by `tck-id-...`.
 - Never log payloads or passwords.
 - Work from the OASIS specification and cite section numbers in tests. Do not copy code from another client.
 
@@ -69,3 +69,6 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
   without holding `.Fs`, and only its tests hold it (`test_caps`).
 - The value inside an `Option` cannot be changed in place: `is .Some(w)` binds a copy or a view, and neither
   `if mut o is` nor `.Some(mut w)` parses. `Client.websocket` is a `Vec` of at most one for that reason.
+- A field whose type is a recursive enum cannot have a default, not even a unit variant (`field_default`):
+  `enum R { Missing, Many { v: Vec<S> } }` with `struct S { r: R = .Missing }`. Without the default it is fine, so
+  `RawMetric { raw: .Missing }` names it.

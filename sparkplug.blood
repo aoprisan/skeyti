@@ -13,6 +13,8 @@ pub struct Metric {
     pub timestamp: Option<u64> = .None,
     /// Not worth keeping in a historian.
     pub transient: bool = false,
+    /// Such as the unit. They stay until a reading changes them.
+    pub properties: Vec<Property> = [],
 }
 
 /// A new value: one to report, or one that a host wants written.
@@ -21,7 +23,13 @@ pub struct Reading {
     pub name: str,
     pub value: Value,
     pub timestamp: Option<u64> = .None,
+    /// Those that come with this value. The others of the metric stay, except the quality: a reading
+    /// without one is good.
+    pub properties: Vec<Property> = [],
 }
+
+/// Whether the value can be trusted, by the property `Quality`. `None` for a code that is not Sparkplug's.
+pub fn Reading.quality(r: Reading) -> Option<Quality> { quality_in(r.properties) }
 
 impl Show for Reading {
     fn show(x: Self, mut s: str) { s.push("Reading { ${x.name}, ${x.value} }") }
@@ -36,6 +44,8 @@ pub struct EdgeOptions {
     pub aliases: bool = false,
     /// The most metrics to accept in one command.
     pub max_metrics: u64 = 10000,
+    /// The same for everything within them: members of templates, properties, rows and cells of data sets.
+    pub max_values: u64 = 100000,
     /// The node sets the will, the clean session and `will_on_leaving` in here itself.
     pub client: skeyti.ClientOptions,
 }
@@ -49,8 +59,12 @@ pub enum EdgeError {
     ReservedName { name: str },
     UnknownMetric { name: str },
     WrongType { name: str, declared: DataType },
-    /// A string with a NUL inside an array.
+    /// A value or property that Sparkplug has no form for: a string with a NUL inside an array, a row with
+    /// other cells than its columns, a type where it cannot stand, a name twice, or too much of it.
     BadValue { name: str },
+    /// A definition that is not a metric of the node, or that is reported again; or an instance that does not
+    /// have the members and parameters of its definition, which has to be a metric of the node.
+    BadTemplate { name: str },
     UnknownDevice { id: str },
     DuplicateDevice { id: str },
     /// Old values can only be sent while the births are out.
@@ -95,6 +109,9 @@ struct Known {
     transient: bool,
     /// Changed since a birth or data message last said it.
     fresh: bool,
+    properties: Vec<Property>,
+    /// Those to say with the next data message.
+    news: Vec<Property>,
 }
 
 @derive(Eq)
@@ -129,6 +146,7 @@ struct Edge {
     host: Option<str>,
     aliases: bool,
     max_metrics: u64,
+    max_values: u64,
     next_alias: u64,
     metrics: Vec<Known>,
     devices: Vec<Device>,
@@ -162,25 +180,31 @@ fn Edge.new(options: EdgeOptions, metrics: Vec<Metric>, now: u64) -> Edge fails 
     if options.primary_host is .Some(host) { check_id(host)? }
     let e = Edge {
         group: options.group.clone(), node: options.node.clone(), host: options.primary_host.clone(), aliases: options.aliases,
-        max_metrics: options.max_metrics, next_alias: 1, metrics: [], devices: [], listening: false, due: true, alive: false, birthing: false,
+        max_metrics: options.max_metrics, max_values: options.max_values, next_alias: 1, metrics: [], devices: [], listening: false, due: true, alive: false, birthing: false,
         leaving: [], seq: 0, bd_seq: 0, host_online: false, host_seen: .None, host_since: .None, hang_up: false,
     }
-    e.metrics = e.declared(metrics, now)?
+    let definitions: Map<str, Template> = Map.new()
+    for m in metrics { if m.value is .Template(t) && t.of.is_none() { definitions.insert(m.name.clone(), t.clone()) } }
+    e.metrics = e.declared(metrics, definitions, true, now)?
     e
 }
 
-fn Edge.declared(mut e: Edge, metrics: Vec<Metric>, now: u64) -> Vec<Known> fails { EdgeError } {
+/// `definitions` are the templates of the node, which alone may have any
+/// (tck-id-payloads-template-definition-nbirth-only, -nbirth).
+fn Edge.declared(mut e: Edge, metrics: Vec<Metric>, definitions: Map<str, Template>, node: bool, now: u64) -> Vec<Known> fails { EdgeError } {
     let known: Vec<Known> = []
     let names: Map<str, bool> = Map.new()
     for m in metrics {
         if m.name == REBIRTH || m.name == BD_SEQ { fail EdgeError.ReservedName { name: m.name.clone() } }
         if names.contains(m.name) { fail EdgeError.DuplicateMetric { name: m.name.clone() } }
-        if !is_writable(m.value) { fail EdgeError.BadValue { name: m.name.clone() } }
+        if !is_writable(m.value) || !are_proper(m.properties, 0) { fail EdgeError.BadValue { name: m.name.clone() } }
+        let right = if m.value is .Template(t) && t.of.is_none() { node && is_sound(t, definitions) } else { is_complete(m.value, definitions) }
+        if !right { fail EdgeError.BadTemplate { name: m.name.clone() } }
         names.insert(m.name.clone(), true)
         // Never given out twice, not even after a device was removed (tck-id-payloads-alias-uniqueness).
         let alias: Option<u64> = if e.aliases { .Some(e.next_alias) } else { .None }
         e.next_alias = e.next_alias + 1
-        known.push(Known { name: m.name.clone(), alias, value: m.value.clone(), timestamp: m.timestamp ?? now, transient: m.transient, fresh: false })
+        known.push(Known { name: m.name.clone(), alias, value: stamped(m.value, m.timestamp ?? now), timestamp: m.timestamp ?? now, transient: m.transient, fresh: false, properties: m.properties.clone(), news: [] })
     }
     known
 }
@@ -190,7 +214,9 @@ fn Edge.find_device(e: Edge, id: str) -> Option<u64> { e.devices.find_index { d 
 fn Edge.add_device(mut e: Edge, id: str, metrics: Vec<Metric>, now: u64) fails { EdgeError } {
     check_id(id)?
     if e.find_device(id).is_some() { fail EdgeError.DuplicateDevice { id: id.clone() } }
-    let known = e.declared(metrics, now)?
+    let definitions: Map<str, Template> = Map.new()
+    for k in e.metrics { if k.value is .Template(t) && t.of.is_none() { definitions.insert(k.name.clone(), t.clone()) } }
+    let known = e.declared(metrics, definitions, false, now)?
     e.devices.push(Device { id: id.clone(), metrics: known, due: true, alive: false })
 }
 
@@ -213,7 +239,11 @@ priv fn places(known: Vec<Known>, readings: Vec<Reading>) -> Vec<u64> fails { Ed
     for r in readings {
         let .Some(i) = known.find_index { k => k.name == r.name } else { fail EdgeError.UnknownMetric { name: r.name.clone() } }
         if known[i].value.kind() != r.value.kind() { fail EdgeError.WrongType { name: r.name.clone(), declared: known[i].value.kind() } }
-        if !is_writable(r.value) { fail EdgeError.BadValue { name: r.name.clone() } }
+        if !is_writable(r.value) || !are_proper(r.properties, 0) { fail EdgeError.BadValue { name: r.name.clone() } }
+        let whole = joined(known[i].properties, r.properties)
+        for p in r.properties { if !whole.contains(p) { fail EdgeError.BadValue { name: r.name.clone() } } }
+        let defines = r.value is .Template(t) && t.of.is_none()
+        if defines || !suits(known[i].value, r.value) { fail EdgeError.BadTemplate { name: r.name.clone() } }
         at.push(i)
     }
     at
@@ -222,7 +252,12 @@ priv fn places(known: Vec<Known>, readings: Vec<Reading>) -> Vec<u64> fails { Ed
 priv fn update(mut known: Vec<Known>, readings: Vec<Reading>, now: u64) fails { EdgeError } {
     let at = places(known, readings)?
     for i in 0..at.len() {
-        known[at[i]].value = readings[i].value.clone()
+        known[at[i]].value = merged(known[at[i]].value, stamped(readings[i].value, readings[i].timestamp ?? now))
+        known[at[i]].properties = joined(known[at[i]].properties, readings[i].properties)
+        known[at[i]].news = joined(known[at[i]].news, readings[i].properties)
+        for p in known[at[i]].properties {
+            if p.name == QUALITY && !known[at[i]].news.contains(p) { known[at[i]].news.push(p.clone()) }
+        }
         known[at[i]].timestamp = readings[i].timestamp ?? now
         known[at[i]].fresh = true
     }
@@ -265,20 +300,20 @@ fn Edge.topic(e: Edge, verb: str, device: Option<str>) -> str {
 priv fn births(known: Vec<Known>) -> Vec<Entry> {
     let out: Vec<Entry> = []
     for k in known {
-        out.push(Entry { name: .Some(k.name.clone()), alias: k.alias, timestamp: k.timestamp, typed: true, historical: false, transient: k.transient, value: k.value.clone() })
+        out.push(Entry { name: .Some(k.name.clone()), alias: k.alias, timestamp: k.timestamp, typed: true, historical: false, transient: k.transient, value: k.value.clone(), properties: k.properties.clone() })
     }
     out
 }
 
 /// What changes after the birth: the alias or the name, and no type (tck-id-payloads-metric-datatype-not-req).
-priv fn change(k: Known, value: Value, timestamp: u64, historical: bool) -> Entry {
+priv fn change(k: Known, value: Value, properties: Vec<Property>, timestamp: u64, historical: bool) -> Entry {
     let name: Option<str> = if k.alias.is_some() { .None } else { .Some(k.name.clone()) }
-    Entry { name, alias: k.alias, timestamp, typed: false, historical, transient: k.transient, value: value.clone() }
+    Entry { name, alias: k.alias, timestamp, typed: false, historical, transient: k.transient, value: value.clone(), properties: properties.clone() }
 }
 
 priv fn changes(known: Vec<Known>) -> Vec<Entry> {
     let out: Vec<Entry> = []
-    for k in known { if k.fresh { out.push(change(k, k.value, k.timestamp, false)) } }
+    for k in known { if k.fresh { out.push(change(k, k.value, k.news, k.timestamp, false)) } }
     out
 }
 
@@ -312,7 +347,12 @@ fn Edge.message(e: Edge, step: Step, now: u64) -> skeyti.Message {
 /// 0 to 255 and round again (tck-id-payloads-sequence-num-incrementing).
 fn Edge.count(mut e: Edge) { e.seq = if e.seq == 255 { 0 } else { e.seq + 1 } }
 
-priv fn settle(mut known: Vec<Known>) { for k in mut known { k.fresh = false } }
+priv fn settle(mut known: Vec<Known>) {
+    for k in mut known {
+        k.fresh = false
+        k.news.clear()
+    }
+}
 
 /// `step` was handed over for sending.
 fn Edge.sent(mut e: Edge, step: Step) {
@@ -373,7 +413,7 @@ fn Edge.history(e: Edge, device: Option<str>, readings: Vec<Reading>, now: u64) 
     if !e.may_speak() || !e.alive || silent { fail EdgeError.NotLive }
     match e.step() { .Some(.NodeBirth) | .Some(.DeviceBirth(_)) | .Some(.DeviceDeath) => fail EdgeError.NotLive, _ => () }
     let entries: Vec<Entry> = []
-    for i in 0..at.len() { entries.push(change(known[at[i]], readings[i].value, readings[i].timestamp ?? now, true)) }
+    for i in 0..at.len() { entries.push(change(known[at[i]], readings[i].value, readings[i].properties, readings[i].timestamp ?? now, true)) }
     let verb: str = if owner.is_some() { "DDATA" } else { "NDATA" }
     skeyti.Message { topic: e.topic(verb, device.clone()), payload: payload(now, .Some(e.seq), move entries) }
 }
@@ -415,7 +455,7 @@ fn Edge.hear(mut e: Edge, m: skeyti.Message) -> Vec<EdgeEvent> {
     // Commands are never retained (tck-id-topics-ncmd-mqtt). One that is may be days old, and doing it
     // again at every connect could move a machine.
     if m.retain { return [.Ignored(m.topic.clone())] }
-    let read: Option<Incoming> = try { .Some(read_payload(m.payload, e.max_metrics)?) } catch { _ => .None }
+    let read: Option<Incoming> = try { .Some(read_payload(m.payload, e.max_metrics, e.max_values)?) } catch { _ => .None }
     let .Some(p) = move read else { return [.Ignored(m.topic.clone())] }
     let owner = e.owner(device) ?? .None
     if device.is_some() && owner.is_none() { return [.Ignored(m.topic.clone())] }
@@ -436,7 +476,8 @@ fn Edge.hear(mut e: Edge, m: skeyti.Message) -> Vec<EdgeEvent> {
     [.Command { device, writes, ignored }]
 }
 
-/// `r` as a value for one of `known`, by alias or by name.
+/// `r` as a value for one of `known`, by alias or by name. As a whole or not at all: a write without one of
+/// its properties may mean something else.
 priv fn resolve(known: Vec<Known>, r: RawMetric) -> Option<Reading> {
     let at: Option<u64> = .None
     if r.alias.is_some() { at = known.find_index { k => k.alias == r.alias } }
@@ -444,9 +485,12 @@ priv fn resolve(known: Vec<Known>, r: RawMetric) -> Option<Reading> {
     let .Some(i) = at else { return .None }
     let kind = known[i].value.kind()
     if r.kind is .Some(code) && code != kind.code() { return .None }
-    let value: Option<Value> = if r.is_null { .Some(.Null(kind)) } else { typed(r.raw, kind) }
-    let .Some(v) = move value else { return .None }
-    .Some(Reading { name: known[i].name.clone(), value: v, timestamp: r.timestamp })
+    let .Some(v) = valued(r.raw, r.is_null, kind, .Some(known[i].value.clone())) else { return .None }
+    // Nobody redefines a template from outside.
+    if v is .Template(t) && t.of.is_none() { return .None }
+    let got = properties_of(r.properties, known[i].properties)
+    if r.uneven || got.1 > 0 { return .None }
+    .Some(Reading { name: known[i].name.clone(), value: v, timestamp: r.timestamp, properties: got.0.clone() })
 }
 
 fn Edge.hear_host(mut e: Edge, m: skeyti.Message) -> Vec<EdgeEvent> {

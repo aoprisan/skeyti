@@ -1,0 +1,569 @@
+/// Data sets, templates and property sets: byte by byte against Google's library, there and back,
+/// malformed ones, the rules of the specification for sending them, and how a host takes in changes.
+namespace skeyti.sparkplug
+
+/// `table`, the definition `Motor` and the instance `m1`, as Google's Protocol Buffers library for Python wrote them from
+/// the official schema.
+const REFERENCE: [str; 7] = [
+    "0809124c0a057461626c65180520108a013e08031201611201621201631803180c180a22180a0608ffffffff0f0a033201780a0921000000000000f8",
+    "3f22110a0208000a000a092100000000000000c012450a054d6f746f72180520139201370a0131120b0a0372706d180520073801120a0a026f6e1805",
+    "200b70001a0a0a0673657269616c100c1a0b0a05706f6c657310051804280112d0010a026d311004180520134a700a075175616c6974790a04756e69",
+    "740a046e6f6e650a0572616e67650a046c6973741205080318c0011207080c420372706d1204080a1001121e08144a1a0a036c6f770a046869676812",
+    "0708092d0000c0bf12040808200a1216081552120a0e0a01741209080d20b8f5e2bd99300a009201510a0131121b0a0372706d180820074a0a0a026f",
+    "6b1204080b38015080d0acf30e120a0a026f6e1805200b70011a0d0a0673657269616c100c4201731a0b0a05706f6c65731005180622054d6f746f72",
+    "28001807",
+]
+
+fn prop(name: str, move value: Value) -> Property { Property { name: name.clone(), value } }
+
+fn table() -> DataSet {
+    DataSet {
+        columns: [Column { name: "a", kind: .Int32 }, Column { name: "b", kind: .String }, Column { name: "c", kind: .Double }],
+        rows: [[.Int32(-1), .String("x"), .Double(1.5)], [.Int32(0), .Null(.String), .Double(-2.0)]],
+    }
+}
+
+fn motor() -> Template {
+    Template {
+        version: .Some("1"), members: [Reading { name: "rpm", value: .Null(.UInt32) }, Reading { name: "on", value: .Boolean(false) }],
+        parameters: [prop("serial", .Null(.String)), prop("poles", .UInt8(4))],
+    }
+}
+
+/// An instance of `motor` with all there is.
+fn running(rpm: u32, on: bool) -> Template {
+    Template {
+        of: .Some("Motor"), version: .Some("1"),
+        members: [Reading { name: "rpm", value: .UInt32(rpm) }, Reading { name: "on", value: .Boolean(on) }],
+        parameters: [prop("serial", .String("s")), prop("poles", .UInt8(6))],
+    }
+}
+
+/// Only the members that changed.
+fn change_of(move members: Vec<Reading>) -> Value { .Template(Template { of: .Some("Motor"), members }) }
+
+fn rich() -> Vec<Property> {
+    [
+        Quality.Good.property(), prop("unit", .String("rpm")), prop("none", .Null(.Double)),
+        prop("range", .PropertySet([prop("low", .Float(-1.5)), prop("high", .UInt64(10))])),
+        prop("list", .PropertySetList([[prop("t", .DateTime(1656107875000))], []])),
+    ]
+}
+
+test "Sparkplug 6.4: compound values, the same bytes as Google's library" {
+    let hex: Vec<u8> = []
+    for line in REFERENCE { hex.push_str(line) }
+    let digit: Vec<u8> = []
+    for c in hex { digit.push(if c >= 'a' { c - 'a' + 10 } else { c - '0' }) }
+    let b: Vec<u8> = []
+    for i in 0..digit.len() / 2 { b.push(digit[2 * i] * 16 + digit[2 * i + 1]) }
+    let one = running(4000000000, true)
+    one.members[0].timestamp = .Some(8)
+    one.members[0].properties = [prop("ok", .Boolean(true))]
+    let m1 = entry("m1", .Template(one))
+    m1.alias = .Some(4)
+    m1.properties = rich()
+    assert payload(9, .Some(7), [entry("table", .DataSet(table())), entry("Motor", .Template(motor())), m1]) == b
+}
+
+// ---- there and back ----
+
+fn gen_basic(mut t: std.Tape) -> Value {
+    loop {
+        let v = gen_value(mut t)
+        if v.kind().code() <= 14 { return if t.pick(5) == 0 { .Null(v.kind()) } else { move v } }
+    }
+}
+
+fn gen_properties(mut t: std.Tape, depth: u64) -> Vec<Property> {
+    let out: Vec<Property> = []
+    if t.pick(4) == 0 { out.push((if t.bool() { Quality.Bad } else { Quality.Stale }).property()) }
+    for i in 0..t.pick(4) {
+        let value: Value = if depth > 0 && t.pick(4) == 0 { .PropertySet(gen_properties(mut t, depth - 1)) }
+            else if depth > 0 && t.pick(4) == 0 { .PropertySetList([gen_properties(mut t, depth - 1), gen_properties(mut t, 0)]) }
+            else { gen_basic(mut t) }
+        out.push(prop("p$i", value))
+    }
+    out
+}
+
+fn gen_table(mut t: std.Tape) -> DataSet {
+    let d = DataSet { columns: [], rows: [] }
+    let sample: Vec<Value> = []
+    for i in 0..t.pick(4) { let v = gen_basic(mut t); d.columns.push(Column { name: "c$i", kind: v.kind() }); sample.push(v) }
+    for _ in 0..t.pick(4) { d.rows.push(sample.clone()) }
+    d
+}
+
+/// Any value, up to `depth` templates deep. All times are given, since the wire always has one.
+fn gen_deep(mut t: std.Tape, depth: u64) -> Value {
+    match t.pick(4) {
+        0 => .DataSet(gen_table(mut t)),
+        1 | 2 => {
+            if depth == 0 { return gen_value(mut t) }
+            let x = Template { of: if t.bool() { .Some("T") } else { .None }, version: if t.bool() { .Some("v") } else { .None }, members: [] }
+            for i in 0..t.pick(4) {
+                x.members.push(Reading { name: "m$i", value: gen_deep(mut t, depth - 1), timestamp: .Some(t.pick(100)), properties: gen_properties(mut t, 2) })
+            }
+            for i in 0..t.pick(3) { x.parameters.push(prop("q$i", gen_basic(mut t))) }
+            .Template(x)
+        },
+        _ => gen_value(mut t),
+    }
+}
+
+/// What a receiver makes of a metric with `value` and `properties` that it has not seen before.
+fn arrives(b: Vec<u8>, kind: DataType) -> Option<(Value, Vec<Property>, u64)> {
+    let .Some(p) = read(b, 10) else { return .None }
+    let m = p.metrics[0].clone()
+    let got = properties_of(m.properties, [])
+    if valued(m.raw, m.is_null, kind, .None) is .Some(v) { .Some((v.clone(), got.0.clone(), got.1)) } else { .None }
+}
+
+test "Sparkplug: compound values come back as they were" {
+    verify.property(seed: 43, trials: 1500) { mut t =>
+        let e = entry("m", gen_deep(mut t, 4))
+        e.properties = gen_properties(mut t, 3)
+        let value = e.value.clone()
+        let properties = e.properties.clone()
+        is_writable(value) && are_proper(properties, 0) && arrives(payload(1, .None, [e]), value.kind()) == .Some((value, properties, 0u64))
+    }
+}
+
+test "Sparkplug: damaged compound values never trap, and what is read could be sent" {
+    verify.property(seed: 44, trials: 4000) { mut t =>
+        let e = entry("a", gen_deep(mut t, 3))
+        e.properties = gen_properties(mut t, 2)
+        let b = payload(1, .Some(1), [e])
+        for _ in 0..t.pick(4) + 1 { b[t.pick(b.len())] = t.pick(256).to_u8() }
+        let good = true
+        if read(b, 100) is .Some(p) {
+            for m in p.metrics {
+                for kind in [DataType.DataSet, .Template, .PropertySet, .PropertySetList, .String] {
+                    if valued(m.raw, m.is_null, kind, .None) is .Some(v) && fits(kind, .Metric) {
+                        // Only this package refuses a null template, a quality of the sender's own, and a set too big.
+                        if !(v is .Null(_)) && !is_writable(v) && !has_odd_quality(v) { good = false }
+                    }
+                }
+            }
+        }
+        good
+    }
+}
+
+fn has_odd_quality(v: Value) -> bool {
+    match v {
+        .Null(of) => of is .Template,
+        .Template(t) => {
+            for m in t.members {
+                if has_odd_quality(m.value) || quality_in(m.properties).is_none() { return true }
+                for p in m.properties { if has_odd_quality(p.value) { return true } }
+            }
+            false
+        },
+        .PropertySet(all) => { for p in all { if has_odd_quality(p.value) { return true } }; quality_in(all).is_none() },
+        .PropertySetList(sets) => { for all in sets { if has_odd_quality(.PropertySet(all.clone())) { return true } }; false },
+        _ => false,
+    }
+}
+
+// ---- hostile and wrong ----
+
+/// A metric whose field `field` is `inner`.
+fn wrapped(field: u64, inner: Vec<u8>) -> Vec<u8> {
+    let m: Vec<u8> = []
+    put_block(mut m, field, inner)
+    let b: Vec<u8> = []
+    put_block(mut b, 2, m)
+    b
+}
+
+fn refused(b: Vec<u8>, values: u64) -> Option<PayloadError> { try { let _ = read_payload(b, 10, values)?; .None } catch { e => .Some(e) } }
+
+/// `n` templates, or property sets, in each other.
+fn nested(n: u64, sets: bool) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..n {
+        let outer: Vec<u8> = []
+        let last = i + 1 == n
+        // The outermost is the field of a metric in a payload.
+        if sets {
+            if !last { let v: Vec<u8> = []; put_block(mut v, 9, b); put_block(mut outer, 1, ['k']); put_block(mut outer, 2, v) } else { outer = b.clone() }
+        } else if !last { let m: Vec<u8> = []; put_block(mut m, 18, b); put_block(mut outer, 2, m) } else { outer = b.clone() }
+        b = outer
+    }
+    wrapped(if sets { 9 } else { 18 }, b)
+}
+
+test "Sparkplug: nesting has a limit, the same one for both sides" {
+    for sets in [false, true] {
+        assert refused(nested(16, sets), 1000) == .None
+        assert refused(nested(17, sets), 1000) == .Some(.TooDeep)
+        // Far deeper than any stack.
+        assert refused(nested(5000, sets), 100000) == .Some(.TooDeep)
+    }
+    let v: Value = .Int32(1)
+    let set: Vec<Property> = [prop("p", .Int32(1))]
+    let mixed: Vec<Property> = set.clone()
+    for i in 1u64..20 {
+        v = .Template(Template { of: .Some("T"), members: [Reading { name: "m", value: v, timestamp: .Some(1) }] })
+        assert is_writable(v) == (i <= 16)
+        assert refused(payload(1, .None, [entry("m", v.clone())]), 1000).is_none() == (i <= 16)
+        // Sets within members count from where the member stands.
+        let e = entry("m", .Int32(1))
+        e.properties = set.clone()
+        assert are_proper(set, 0) == (i <= 16) && refused(payload(1, .None, [e]), 1000).is_none() == (i <= 16)
+        let inner: Value = .Template(Template { of: .Some("T"), members: [Reading { name: "m", value: .Int32(1), timestamp: .Some(1), properties: mixed.clone() }] })
+        assert is_writable(inner) == (i <= 15) && refused(payload(1, .None, [entry("m", inner)]), 1000).is_none() == (i <= 15)
+        set = if i % 2 == 0 { [prop("p", .PropertySet(set))] } else { [prop("p", .PropertySetList([set]))] }
+        mixed = [prop("p", .PropertySet(mixed))]
+    }
+}
+
+/// Ten empty items of field `item` in field `field` of a metric.
+fn ten(field: u64, item: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..10 { put_block(mut b, item, []) }
+    wrapped(field, b)
+}
+
+test "Sparkplug: everything there can be many of counts" {
+    // Property names and values; columns, packed types and rows; members and parameters.
+    for place in [(9u64, 1u64), (9, 2), (17, 2), (17, 4), (18, 2), (18, 3)] {
+        // The metric itself is one.
+        assert refused(ten(place.0, place.1), 11) == .None && refused(ten(place.0, place.1), 10) == .Some(.TooManyValues)
+    }
+    let types: Vec<u8> = []
+    put_block(mut types, 3, [7u8, 7, 7, 7])
+    assert refused(wrapped(17, types), 5) == .None && refused(wrapped(17, types), 4) == .Some(.TooManyValues)
+    let row: Vec<u8> = []
+    put_block(mut row, 4, [0x0Au8, 0, 0x0A, 0])
+    assert refused(wrapped(17, row), 4) == .None && refused(wrapped(17, row), 3) == .Some(.TooManyValues)
+    let list: Vec<u8> = []
+    put_block(mut list, 2, [0x52u8, 4, 0x0A, 0, 0x0A, 0])
+    assert refused(wrapped(9, list), 4) == .None && refused(wrapped(9, list), 3) == .Some(.TooManyValues)
+}
+
+/// The data set in `b`, or whether there is one.
+fn table_in(b: Vec<u8>) -> Option<DataSet> {
+    if arrives(wrapped(17, b), .DataSet) is .Some(x) && x.0 is .DataSet(d) { .Some(d.clone()) } else { .None }
+}
+
+test "Sparkplug: data sets that do not add up (tck-id-payloads-dataset-column-size, -column-num-headers, -types-num)" {
+    let good: Vec<u8> = [8, 1, 0x12, 1, 'a', 0x18, 5, 0x22, 4, 0x0A, 2, 8, 9]
+    let one = DataSet { columns: [Column { name: "a", kind: .UInt8 }], rows: [[.UInt8(9)]] }
+    assert table_in(good) == .Some(one.clone())
+    // Packed types, and no count.
+    assert table_in([0x12, 1, 'a', 0x1A, 1, 5, 0x22, 4, 0x0A, 2, 8, 9]) == .Some(one.clone())
+    let bad: [Vec<u8>; 7] = [
+        [8, 2, 0x12, 1, 'a', 0x18, 5],                               // two columns, one name
+        [8, 1, 0x12, 1, 'a'],                                        // no type
+        [8, 1, 0x12, 1, 'a', 0x18, 5, 0x22, 0],                      // a row without cells
+        [8, 1, 0x12, 1, 'a', 0x18, 16],                              // a table in a cell (-types-value)
+        [8, 1, 0x12, 1, 'a', 0x18, 99],
+        [8, 1, 0x12, 1, 'a', 0x18, 5, 0x22, 5, 0x0A, 3, 8, 0x80, 2], // 256 as UInt8
+        [8, 1, 0x12, 1, 'a', 0x18, 5, 0x22, 4, 0x0A, 2, 0x3A, 0],    // an extension
+    ]
+    for b in bad { assert table_in(b) == .None && refused(wrapped(17, b), 100) == .None }
+    // A known field in the wrong form is no payload at all.
+    for b in [[0x0Au8, 0], [0x10u8, 0], [0x20u8, 0]] { for f in [17u64, 18, 9] { if !(f != 17 && b[0] == 0x0A) && !(f == 9 && b[0] == 0x20) { assert refused(wrapped(f, b.to_vec()), 100) == .Some(.Malformed) } } }
+}
+
+test "Sparkplug: properties that cannot be told are skipped (tck-id-payloads-propertyset-keys-array-size)" {
+    // Two names, one value.
+    let b: Vec<u8> = []
+    put_block(mut b, 2, [0x0Au8, 1, 'x', 0x20, 5, 0x50, 3, 0x4A, 12, 0x0A, 1, 'a', 0x0A, 1, 'b', 0x12, 4, 8, 11, 0x38, 1])
+    let p = read(b, 5) ?? Incoming {}
+    assert p.metrics[0].uneven && p.metrics[0].properties == [] && typed(p.metrics[0].raw, .UInt8) == .Some(.UInt8(3))
+    let r = RawProperty { name: .Some("a"), kind: .Some(3), raw: .Int(5) }
+    let same = r.clone()
+    let bare = RawProperty { name: .Some("b"), raw: .Int(6) }
+    let table = RawProperty { name: .Some("c"), kind: .Some(16), raw: .Int(6) }
+    let got = properties_of([r, same, bare.clone(), table], [])
+    assert got.0 == [prop("a", .Int32(5))] && got.1 == 3
+    // A data message can leave out a type that the birth gave.
+    assert properties_of([bare], [prop("b", .UInt8(1))]).0 == [prop("b", .UInt8(6))]
+}
+
+fn template_in(b: Vec<u8>, known: Option<Value>) -> Option<Value> {
+    let .Some(p) = read(wrapped(18, b), 5) else { return .None }
+    valued(p.metrics[0].raw, false, .Template, known)
+}
+
+test "Sparkplug: a template is read whole or not at all" {
+    // Member `a` of type UInt8 with 7, of template T.
+    let head: Vec<u8> = [0x22, 1, 'T', 0x28, 0]
+    let a: Vec<u8> = [0x12, 7, 0x0A, 1, 'a', 0x20, 5, 0x50, 7]
+    let join = joined_bytes(head, a)
+    let one: Value = .Template(Template { of: .Some("T"), members: [Reading { name: "a", value: .UInt8(7) }] })
+    assert template_in(join, .None) == .Some(one.clone())
+    let untyped = joined_bytes(head, [0x12u8, 5, 0x0A, 1, 'a', 0x50, 9])
+    assert template_in(untyped, .None) == .None
+    assert template_in(untyped, .Some(one.clone())) == .Some(.Template(Template { of: .Some("T"), members: [Reading { name: "a", value: .UInt8(9) }] }))
+    // Against what is known: another member, another type, another template.
+    assert template_in(joined_bytes(head, [0x12u8, 7, 0x0A, 1, 'b', 0x20, 5, 0x50, 7]), .Some(one.clone())) == .None
+    assert template_in(joined_bytes(head, [0x12u8, 7, 0x0A, 1, 'a', 0x20, 6, 0x50, 7]), .Some(one.clone())) == .None
+    assert template_in(joined_bytes([0x22u8, 1, 'U', 0x28, 0], a), .Some(one.clone())) == .None
+    let bad: [Vec<u8>; 6] = [
+        joined_bytes([0x28u8, 0], a),                                // an instance of nothing (-instance-ref)
+        joined_bytes(join, a),                                       // the same member twice
+        joined_bytes(join, [0x12u8, 4, 0x20, 5, 0x50, 7]),           // a member without a name
+        joined_bytes(join, [0x12u8, 7, 0x0A, 1, 'b', 0x20, 20, 0x50, 7]),   // a property set as a member
+        joined_bytes(join, [0x1Au8, 3, 0x0A, 1, 'p']),               // a parameter without a type
+        joined_bytes(join, [0x12u8, 8, 0x0A, 1, 'b', 0x20, 5, 0x50, 0x80, 2]),   // 256 as UInt8
+    ]
+    for b in bad { assert template_in(b, .None) == .None && refused(wrapped(18, b), 100) == .None }
+}
+
+fn joined_bytes(a: [u8], b: [u8]) -> Vec<u8> { let out = a.to_vec(); for x in b { out.push(x) }; out }
+
+test "Sparkplug: values and properties that cannot be sent" {
+    let odd = table()
+    odd.rows[1].push(.Int32(1))
+    let wrong = table()
+    wrong.rows[0][0] = .Int64(1)
+    let array = DataSet { columns: [Column { name: "a", kind: .Int8Array }], rows: [] }
+    let twice = running(1, true)
+    twice.members.push(twice.members[0].clone())
+    let compound = running(1, true)
+    compound.parameters.push(prop("t", .DataSet(table())))
+    for v in [Value.DataSet(odd), .DataSet(wrong), .DataSet(array), .Template(twice), .Template(compound), .Null(.Template), .PropertySet([]), .Null(.PropertySetList)] {
+        assert !is_writable(v)
+    }
+    assert is_writable(.DataSet(table())) && is_writable(.Null(.DataSet))
+    // tck-id-payloads-propertyset-quality-value-type, -value.
+    for p in [prop("Quality", .Int32(193)), prop("Quality", .Int64(192)), prop("a", .DataSet(table())), prop("a", .Bytes([]))] { assert !are_proper([p.clone()], 0) }
+    assert !are_proper([prop("a", .Int32(1)), prop("a", .Int32(1))], 0)
+    let many: Vec<Property> = []
+    for i in 0..100 { many.push(prop("p$i", .Int8(1))) }
+    assert are_proper(many, 0)
+    many.push(prop("p100", .Int8(1)))
+    assert !are_proper(many, 0)
+}
+
+// ---- the edge node ----
+
+fn plant_metrics() -> Vec<Metric> {
+    [
+        Metric { name: "Motor", value: .Template(motor()) }, Metric { name: "m1", value: .Template(running(10, false)), properties: [prop("unit", .String("rpm"))] },
+        Metric { name: "table", value: .DataSet(table()) }, Metric { name: "count", value: .Int32(0) },
+    ]
+}
+
+fn edge_with(move m: Vec<Metric>) -> Option<EdgeError> { refusal_of(options(.None, false, false), m) }
+
+test "Sparkplug: definitions and their instances (tck-id-payloads-template-definition-*, -template-instance-*)" {
+    assert edge_with(plant_metrics()) == .None
+    // Only the instance, which has to refer to a definition (-definition-nbirth).
+    assert edge_with([Metric { name: "m1", value: .Template(running(1, true)) }]) == .Some(.BadTemplate("m1"))
+    let missing = running(1, true)
+    missing.members = [missing.members[0].clone()]
+    let extra = running(1, true)
+    extra.members.push(Reading { name: "more", value: .Int8(1) })
+    let other = running(1, true)
+    other.members[0].value = .Int32(1)
+    let odd = running(1, true)
+    odd.parameters.push(prop("size", .Int32(1)))
+    for t in [missing, extra, other, odd] {
+        assert edge_with([Metric { name: "Motor", value: .Template(motor()) }, Metric { name: "m", value: .Template(t.clone()) }]) == .Some(.BadTemplate("m"))
+    }
+    // A definition that holds an instance, and one that holds a definition, or itself.
+    let pump = Template { members: [Reading { name: "drive", value: .Template(running(0, false)) }] }
+    assert edge_with([Metric { name: "Pump", value: .Template(pump.clone()) }, Metric { name: "Motor", value: .Template(motor()) }]) == .None
+    assert edge_with([Metric { name: "Pump", value: .Template(pump) }]) == .Some(.BadTemplate("Pump"))
+    let inside = Template { members: [Reading { name: "drive", value: .Template(motor()) }] }
+    assert edge_with([Metric { name: "Pump", value: .Template(inside) }]) == .Some(.BadTemplate("Pump"))
+    let loops = Template { members: [Reading { name: "me", value: .Template(Template { of: .Some("Loop"), members: [] }) }] }
+    assert edge_with([Metric { name: "Loop", value: .Template(loops) }]) == .Some(.BadTemplate("Loop"))
+    assert edge_with([Metric { name: "a", value: .Int8(1), properties: [prop("Quality", .Int32(1))] }]) == .Some(.BadValue("a"))
+    // Devices have instances, not definitions (-definition-nbirth-only).
+    let e = Edge.new(options(.None, false, false), plant_metrics(), 1)?
+    assert device_error(mut e, [Metric { name: "Own", value: .Template(motor()) }]) == .Some(.BadTemplate("Own"))
+    assert device_error(mut e, [Metric { name: "m", value: .Template(running(1, true)) }]) == .None
+    // Reports.
+    let far: Template = Template { of: .Some("Pump"), members: [] }
+    for v in [Value.Template(motor()), .Template(far), change_of([Reading { name: "x", value: .Int8(1) }]), change_of([Reading { name: "on", value: .Int8(1) }])] {
+        assert report_error(mut e, .None, [Reading { name: "m1", value: v.clone() }]) == .Some(.BadTemplate("m1"))
+    }
+    assert report_error(mut e, .None, [Reading { name: "Motor", value: .Template(motor()) }]) == .Some(.BadTemplate("Motor"))
+    assert report_error(mut e, .None, [Reading { name: "m1", value: change_of([Reading { name: "on", value: .Boolean(true) }]) }]) == .None
+}
+
+fn device_error(mut e: Edge, move m: Vec<Metric>) -> Option<EdgeError> { try { e.add_device("d", m, 1)?; .None } catch { x => .Some(x) } }
+
+test "Sparkplug: too many properties over time are refused" {
+    let e = Edge.new(options(.None, false, false), plant_metrics(), 1)?
+    for i in 0..99 { assert report_error(mut e, .None, [Reading { name: "m1", value: change_of([]), properties: [prop("p$i", .Int8(1))] }]) == .None }
+    assert report_error(mut e, .None, [Reading { name: "m1", value: change_of([]), properties: [prop("q", .Int8(1))] }]) == .Some(.BadValue("m1"))
+}
+
+// ---- both together ----
+
+fn joined_up() -> (Edge, Plant) fails { EdgeError } {
+    let e = Edge.new(options(.None, true, false), plant_metrics(), 10)?
+    e.listening = true
+    let p = plant()
+    deliver(mut e, mut p, 20)
+    (move e, move p)
+}
+
+fn seen(p: Plant, name: str) -> Option<Current> { p.current(node_id(), .None, name) }
+
+test "Sparkplug host: changed members, properties and quality" {
+    let pair = joined_up()?
+    let e = pair.0.clone()
+    let p = move pair.1
+    let first = told(mut p)
+    assert first.len() == 1
+    if first[0] is .NodeBorn { metrics, skipped, .. } { assert metrics.len() == 4 && skipped == 0 } else { assert false }
+    // One member. The event has what was sent, `current` all of it.
+    e.report(.None, [Reading { name: "m1", value: change_of([Reading { name: "on", value: .Boolean(true), timestamp: .Some(21) }]), timestamp: .Some(22), properties: [Quality.Bad.property()] }], 22)?
+    deliver(mut e, mut p, 23)
+    let want = running(10, true)
+    want.members[0].timestamp = .Some(10)
+    want.members[1].timestamp = .Some(21)
+    let .Some(c) = seen(p, "m1") else { return () }
+    assert c.value == .Template(want.clone()) && c.quality() == .Some(.Bad)
+    assert c.properties == [prop("unit", .String("rpm")), Quality.Bad.property()]
+    // Without a word about it the quality is good again, and that is said, for hosts that keep the old one.
+    for _ in 0..2 {
+        e.report(.None, [Reading { name: "m1", value: change_of([]) }], 24)?
+        let .Some(m) = say(mut e, 25) else { return () }
+        let raw = read(m.payload, 10) ?? Incoming {}
+        assert properties_of(raw.metrics[0].properties, []).0 == [Quality.Good.property()]
+        p.hear(m, 25, 25)
+        assert (seen(p, "m1") ?? c.clone()).quality() == .Some(.Good)
+    }
+    // Other nodes send a changed member alone, without its type (tck-id-payloads-template-instance-members-data).
+    let _ = told(mut p)
+    let part = Reading { name: "on", value: .Boolean(false), timestamp: .Some(5), properties: [prop("n", .Int8(1))] }
+    let lone = Entry { name: .Some("m1"), alias: .None, timestamp: 26, typed: false, historical: false, transient: false, value: change_of([part.clone()]) }
+    p.hear(skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: payload(26, .Some(e.seq), [lone]) }, 26, 26)
+    assert told(mut p) == [HostEvent.Data { node: node_id(), device: .None, readings: [Reading { name: "m1", value: change_of([part.clone()]), timestamp: .Some(26) }], skipped: 0 }]
+    if (seen(p, "m1") ?? c.clone()).value is .Template(now) {
+        assert now.members[0] == want.members[0] && now.members[1] == part && now.parameters == want.parameters && now.version == want.version
+    } else { assert false }
+    // A command for one member: the node hears just that.
+    let write = Reading { name: "m1", value: change_of([Reading { name: "rpm", value: .UInt32(99), timestamp: .Some(30) }]), properties: [prop("unit", .String("1/s"))] }
+    let cmd = p.command(node_id(), .None, [write.clone()], 40)?
+    write.timestamp = .Some(40)
+    assert e.hear(cmd) == [EdgeEvent.Command { device: .None, writes: [write], ignored: 0 }]
+    assert command_error(p, .None, Reading { name: "m1", value: .Template(motor()) }) == .Some(.BadTemplate("m1"))
+    assert command_error(p, .None, Reading { name: "Motor", value: .Template(motor()) }) == .Some(.BadTemplate("Motor"))
+    assert command_error(p, .None, Reading { name: "m1", value: change_of([Reading { name: "x", value: .Int8(1) }]) }) == .Some(.BadTemplate("m1"))
+    assert command_error(p, .None, Reading { name: "count", value: .Int32(1), properties: [prop("Quality", .Int8(1))] }) == .Some(.BadValue("count"))
+    // A node that hears of a template it does not know ignores it.
+    let e2 = entry("m1", .Template(Template { of: .Some("Motor"), members: [Reading { name: "x", value: .Int8(1) }] }))
+    let e3 = entry("Motor", .Template(motor()))
+    assert e.hear(command("spBv1.0/plant/NCMD/line 1", [e2, e3])) == [EdgeEvent.Command { device: .None, writes: [], ignored: 2 }]
+}
+
+test "Sparkplug host: whatever is reported, it knows what the node knows" {
+    verify.property(seed: 45, trials: 400) { mut t => told_all(mut t) == "" }
+}
+
+/// Empty when nothing is wrong.
+fn told_all(mut t: std.Tape) -> str {
+    let made: Option<(Edge, Plant)> = try { .Some(joined_up()?) } catch { _ => .None }
+    let .Some(pair) = move made else { return "no edge" }
+    let e = pair.0.clone()
+    let p = move pair.1
+    for turn in 0u64..30 {
+        let now = 100 + turn
+        let members: Vec<Reading> = []
+        if t.bool() { members.push(Reading { name: "rpm", value: .UInt32(t.pick(1000).to_u32()), properties: gen_properties(mut t, 1) }) }
+        if t.bool() { members.push(Reading { name: "on", value: .Boolean(t.bool()), timestamp: .Some(now) }) }
+        let part = Template { of: .Some("Motor"), members }
+        if t.pick(4) == 0 { part.parameters.push(prop("poles", .UInt8(t.pick(9).to_u8()))) }
+        let r = if t.bool() { Reading { name: "m1", value: .Template(part), properties: gen_properties(mut t, 2) } }
+            else { Reading { name: "table", value: .DataSet(gen_table(mut t)), properties: gen_properties(mut t, 1) } }
+        if report_error(mut e, .None, [r]) is .Some(_) { return "refused" }
+        match t.pick(5) {
+            0 | 1 => deliver(mut e, mut p, now),
+            2 => { let _ = e.hear(command("spBv1.0/plant/NCMD/line 1", [wanted("Node Control/Rebirth", .Boolean(true))])) },
+            _ => (),
+        }
+        if e.step().is_none() {
+            for k in e.metrics {
+                let .Some(c) = seen(p, k.name) else { return "${k.name} is unknown" }
+                if !agree(k.value, c.value) { return "${k.name} differs" }
+                if !alike(k.properties, c.properties) { return "properties of ${k.name}" }
+            }
+        }
+    }
+    ""
+}
+
+/// The same, whatever its order.
+fn alike(a: Vec<Property>, b: Vec<Property>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a { if !b.contains(x) { return false } }
+    true
+}
+
+/// Equal, whatever the order of properties.
+fn agree(a: Value, b: Value) -> bool {
+    if a is .Template(x) && b is .Template(y) {
+        if x.of != y.of || x.version != y.version || x.parameters != y.parameters || x.members.len() != y.members.len() { return false }
+        for i in 0..x.members.len() {
+            if x.members[i].name != y.members[i].name || !agree(x.members[i].value, y.members[i].value) { return false }
+            if x.members[i].timestamp != y.members[i].timestamp || !alike(x.members[i].properties, y.members[i].properties) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+/// An instance of a definition `Pump`, which holds an instance of `inner`.
+fn pump_with(inner: str, move members: Vec<Reading>) -> Template {
+    Template { of: .Some("Pump"), members: [Reading { name: "drive", value: .Template(Template { of: .Some(inner.clone()), members }) }] }
+}
+
+test "Sparkplug: a template within a template" {
+    let bare = motor()
+    bare.parameters = []
+    bare.version = .None
+    let whole: Vec<Reading> = [Reading { name: "rpm", value: .UInt32(1) }, Reading { name: "on", value: .Boolean(false) }]
+    let definition = pump_with("Motor", whole.clone())
+    definition.of = .None
+    let base: Vec<Metric> = [
+        Metric { name: "Motor", value: .Template(bare.clone()) }, Metric { name: "Spare", value: .Template(bare) },
+        Metric { name: "Pump", value: .Template(definition) },
+    ]
+    // The same members, but of another definition.
+    let odd = base.clone()
+    odd.push(Metric { name: "p", value: .Template(pump_with("Spare", whole.clone())) })
+    assert edge_with(odd) == .Some(.BadTemplate("p"))
+    base.push(Metric { name: "p", value: .Template(pump_with("Motor", whole)) })
+    let e = Edge.new(options(.None, false, false), base, 10)?
+    e.listening = true
+    let p = plant()
+    deliver(mut e, mut p, 20)
+    // One member of the inner one: both sides keep the other.
+    e.report(.None, [Reading { name: "p", value: .Template(pump_with("Motor", [Reading { name: "on", value: .Boolean(true) }])) }], 30)?
+    let want: Vec<Reading> = [Reading { name: "rpm", value: .UInt32(1), timestamp: .Some(10) }, Reading { name: "on", value: .Boolean(true), timestamp: .Some(30) }]
+    for _ in 0..2 {
+        let held = e.metrics[3].value.clone()
+        if held is .Template(t) && t.members[0].value is .Template(inner) { assert inner.members == want } else { assert false }
+        deliver(mut e, mut p, 40)
+        let got = seen(p, "p")
+        assert got.is_some()
+        if got is .Some(c) { assert c.value == held }
+    }
+}
+
+test "Sparkplug: a command with a property nobody can tell is not half obeyed" {
+    let e = Edge.new(options(.None, false, false), plant_metrics(), 1)?
+    e.listening = true
+    let h = Host.new()
+    h.connected(e.will(1), 0)
+    let _ = flow(mut e, mut h, 2)
+    let head: Vec<u8> = [0x0A, 5, 'c', 'o', 'u', 'n', 't', 0x50, 3]
+    let writes: Vec<Reading> = [Reading { name: "count", value: .Int32(3) }]
+    for c in [(joined_bytes(head, []), 0u64), (joined_bytes(head, [0x4Au8, 3, 0x0A, 1, 'a']), 1), (joined_bytes(head, [0x4Au8, 7, 0x0A, 1, 'a', 0x12, 2, 8, 99]), 1)] {
+        let b: Vec<u8> = []
+        put_block(mut b, 2, c.0)
+        let heard = e.hear(skeyti.Message { topic: "spBv1.0/plant/NCMD/line 1", payload: b })
+        assert heard == [EdgeEvent.Command { device: .None, writes: if c.1 == 0 { writes.clone() } else { [] }, ignored: c.1 }]
+    }
+}

@@ -206,10 +206,8 @@ test "Sparkplug host: limits, types it cannot read, and messages to ignore" {
     let p = plant()
     p.max_nodes = 1
     p.max_devices = 1
-    // A DataSet with an alias: known, but skipped, in the birth and later.
-    let b: Vec<u8> = [0x18u8, 0, 0x12, 9, 0x0A, 1, 'd', 0x10, 7, 0x20, 16, 0x8A, 1]
-    b[3] = 10
-    b.push(0)
+    // A DataSet of one column that is nowhere, with an alias: known, but skipped, in the birth and later.
+    let b: Vec<u8> = [0x18u8, 0, 0x12, 12, 0x0A, 1, 'd', 0x10, 7, 0x20, 16, 0x8A, 1, 2, 8, 1]
     p.hear(skeyti.Message { topic: "spBv1.0/plant/NBIRTH/line 1", payload: b.clone() }, 1, 1)
     assert told(mut p) == [HostEvent.NodeBorn { node: node_id(), metrics: [], skipped: 1 }]
     p.hear(skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: [0x18u8, 1, 0x12, 2, 0x10, 7] }, 1, 1)

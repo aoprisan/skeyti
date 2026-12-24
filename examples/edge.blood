@@ -1,7 +1,9 @@
 /// edge ADDRESS GROUP NODE SECONDS [HOST]
 ///
 /// A Sparkplug edge node with a made-up water tank: the node counts, the device `tank` has a level
-/// that rises while its `pump` is on, and a host may switch the pump. Reports 20 times a second, says
+/// that rises while its `pump` is on, and a host may switch the pump. `state` has both once more, as an
+/// instance of the template `Tank`, and `last` is a table of the last rows. Without the pump the level is in
+/// doubt, and its quality says so. Reports 20 times a second, says
 /// what happens on standard error, and at the end prints the last values. With HOST it waits for that
 /// host application.
 namespace examples.edge_cli
@@ -9,9 +11,27 @@ namespace examples.edge_cli
 /// How long the last values have to go out.
 const SETTLE: u64 = 3 * skeyti.SECOND
 
+fn reading(name: str, move value: skeyti.sparkplug.Value) -> skeyti.sparkplug.Reading { skeyti.sparkplug.Reading { name: name.clone(), value } }
+
+/// The definition without `of`, an instance with it.
+fn tank(of: Option<str>, level: f64, pump: bool) -> skeyti.sparkplug.Value {
+    .Template(skeyti.sparkplug.Template { of: of.clone(), members: [reading("level", .Double(level)), reading("pump", .Boolean(pump))] })
+}
+
+fn table(rows: Vec<Vec<skeyti.sparkplug.Value>>) -> skeyti.sparkplug.Value {
+    let columns: Vec<skeyti.sparkplug.Column> = [skeyti.sparkplug.Column { name: "count", kind: .UInt32 }, skeyti.sparkplug.Column { name: "level", kind: .Double }]
+    .DataSet(skeyti.sparkplug.DataSet { columns, rows: rows.clone() })
+}
+
+/// What a command wants the pump to do, if anything.
+fn switch_in(w: skeyti.sparkplug.Reading) -> Option<bool> {
+    if w.value is .Template(t) { for m in t.members { if switch_in(m) is .Some(on) { return .Some(on) } } }
+    if w.value is .Boolean(on) && w.name == "pump" { .Some(on) } else { .None }
+}
+
 fn simulate(to: examples.Target, group: str, node: str, seconds: u64, host: Option<str>) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
-    fails { skeyti.sparkplug.EdgeError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
+    fails { skeyti.sparkplug.EdgeError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError, std.NotFound }
 {
     let password: Option<Vec<u8>> = if std.sys.Env.var("MQTT_PASSWORD") is .Some(p) { .Some(std.bytes.of_str(p)) } else { .None }
     let connect = skeyti.Connect { client_id: "$group-$node", keep_alive: 10, username: std.sys.Env.var("MQTT_USER"), password, version: to.version }
@@ -20,16 +40,20 @@ fn simulate(to: examples.Target, group: str, node: str, seconds: u64, host: Opti
         backoff: skeyti.Backoff { first: skeyti.SECOND / 5, max: 5 * skeyti.SECOND },
     }
     let options = skeyti.sparkplug.EdgeOptions { group: group.clone(), node: node.clone(), primary_host: host.clone(), aliases: true, client: move client }
-    let n = skeyti.sparkplug.EdgeNode.new(to.at, move options, [skeyti.sparkplug.Metric { name: "count", value: .UInt32(0) }])?
+    let n = skeyti.sparkplug.EdgeNode.new(to.at, move options, [
+        skeyti.sparkplug.Metric { name: "count", value: .UInt32(0) }, skeyti.sparkplug.Metric { name: "Tank", value: tank(.None, 0.0, false) },
+    ])?
     errdefer { n.close() }
     n.add_device("tank", [
-        skeyti.sparkplug.Metric { name: "level", value: .Double(0.0) },
+        skeyti.sparkplug.Metric { name: "level", value: .Double(0.0), properties: [skeyti.sparkplug.Property { name: "unit", value: .String("cm") }] },
         skeyti.sparkplug.Metric { name: "pump", value: .Boolean(true) },
+        skeyti.sparkplug.Metric { name: "state", value: tank(.Some("Tank"), 0.0, true) }, skeyti.sparkplug.Metric { name: "last", value: table([]) },
     ])?
     let device: Option<str> = .Some("tank")
     let count: u32 = 0
     let level: f64 = 0.0
     let pump = true
+    let rows: Vec<Vec<skeyti.sparkplug.Value>> = []
     let start = std.sys.Clock.now()
     let next_tick = start
     while !n.is_stopped() {
@@ -39,15 +63,20 @@ fn simulate(to: examples.Target, group: str, node: str, seconds: u64, host: Opti
             next_tick = now + skeyti.SECOND / 20
             count = count + 1
             level = if pump { level + 0.5 } else { level - 0.25 }
-            n.report(.None, [skeyti.sparkplug.Reading { name: "count", value: .UInt32(count) }])?
-            n.report(device, [skeyti.sparkplug.Reading { name: "level", value: .Double(level) }])?
+            if rows.len() == 3 { let _ = rows.remove(0)? }
+            rows.push([.UInt32(count), .Double(level)])
+            let now_level = reading("level", .Double(level))
+            if !pump { now_level.properties.push(skeyti.sparkplug.Quality.Bad.property()) }
+            n.report(.None, [reading("count", .UInt32(count))])?
+            n.report(device, [now_level, reading("state", tank(.Some("Tank"), level, pump)), reading("last", table(rows))])?
         }
         match move n.next(skeyti.SECOND / 20) {
             .Some(.Command { device: .Some(_), writes, .. }) => for w in writes {
                 // Reported back, or the host would not know that it worked.
-                if w.value is .Boolean(on) && w.name == "pump" {
+                if switch_in(w) is .Some(on) {
                     pump = on
-                    n.report(device, [skeyti.sparkplug.Reading { name: "pump", value: .Boolean(on) }])?
+                    let part = skeyti.sparkplug.Template { of: .Some("Tank"), members: [reading("pump", .Boolean(on))] }
+                    n.report(device, [reading("pump", .Boolean(on)), reading("state", .Template(part))])?
                 }
             },
             .Some(e) => examples.complain("edge: $e"),

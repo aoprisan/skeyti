@@ -33,8 +33,8 @@ at every connect. This is a choice for safety, not a rule.
 **With a primary host** births wait for it. "Offline" older than its last "online" is ignored. After a real
 one the node says goodbye and connects again, as the text asks. There is only one server address.
 
-**Left out:** host applications, DataSet, Template, property sets and metadata, multi-part files, compression,
-and more than one server. Metrics of those types in a command count as `ignored`.
+**Left out:** metadata, multi-part files, compression, and more than one server. Host applications came with
+ADR 0010, data sets, templates and property sets with ADR 0012.
 
 **Checked** by a host in the tests that knows only the rules, over random histories and over a simulated network that
 cuts connections; byte by byte against Google's Protocol Buffers library; and in `interop/sparkplug.sh` with a

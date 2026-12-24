@@ -1,0 +1,328 @@
+/// The compound values of Sparkplug B: data sets, templates and property sets (6.4.8 to 6.4.15 of the
+/// Eclipse Sparkplug 3.0 specification). What they are, when they are right, and how a change to one
+/// is taken in. Pure. How they are written and read is in `sparkplug_payload.blood`; decisions are in
+/// ADR 0012.
+namespace skeyti.sparkplug
+
+/// How deep templates and property sets may stand within each other. Anyone can send a payload, and a
+/// level costs a few bytes there and a stack frame here. The same for what is sent and what is read.
+priv const MAX_DEPTH: u64 = 16
+
+/// The most properties of one metric. Data messages can add some, and they are kept.
+priv const MAX_PROPERTIES: u64 = 100
+
+/// A value with a name: a property of a metric, or a parameter of a template. Its type is one of the
+/// basic ones, `Int8` to `Text`; a property can also be a `PropertySet` or a `PropertySetList`.
+@derive(Eq)
+pub struct Property { pub name: str, pub value: Value }
+
+impl Show for Property {
+    fn show(x: Self, mut s: str) { s.push("Property { ${x.name}, ${x.value} }") }
+}
+
+/// A column has one of the basic types.
+@derive(Eq, Show)
+pub struct Column { pub name: str, pub kind: DataType }
+
+/// A table. Every row has a value for each column, of its type or `Null` of it.
+@derive(Eq)
+pub struct DataSet { pub columns: Vec<Column>, pub rows: Vec<Vec<Value>> }
+
+/// A definition of a compound type, or an instance of one.
+@derive(Eq)
+pub struct Template {
+    /// The name of the metric that is the definition; `None` for a definition itself.
+    pub of: Option<str> = .None,
+    pub version: Option<str> = .None,
+    /// All of them in a definition and in a birth. A new value or a command may name just some: the others
+    /// stay as they are. In a definition the values are defaults, or `Null`.
+    pub members: Vec<Reading>,
+    pub parameters: Vec<Property> = [],
+}
+
+/// How far a value can be trusted (6.4.11).
+@derive(Copy, Eq, Show)
+pub enum Quality { Good, Bad, Stale }
+
+priv const QUALITY: str = "Quality"
+
+/// `q` for the `properties` of a metric or reading.
+pub fn Quality.property(q: Quality) -> Property {
+    Property { name: QUALITY, value: .Int32(match q { .Good => 192, .Bad => 0, .Stale => 500 }) }
+}
+
+/// The quality that `all` gives. Without one it is good; `None` stands for a code of the sender's own.
+priv fn quality_in(all: Vec<Property>) -> Option<Quality> {
+    for p in all {
+        if p.name == QUALITY {
+            return match p.value { .Int32(192) => .Some(.Good), .Int32(0) => .Some(.Bad), .Int32(500) => .Some(.Stale), _ => .None }
+        }
+    }
+    .Some(.Good)
+}
+
+// ---- what may be sent ----
+
+/// Where a value stands decides which types it can have (6.4.16).
+@derive(Copy, Eq)
+priv enum Place { Metric, Property, Cell }
+
+priv fn fits(kind: DataType, place: Place) -> bool {
+    let code = kind.code()
+    let set = kind is .PropertySet || kind is .PropertySetList
+    match place { .Metric => !set, .Property => set || code <= 14, .Cell => code <= 14 }
+}
+
+/// Whether `v` can be the value of a metric.
+priv fn is_writable(v: Value) -> bool { may_stand(v, .Metric, 0) }
+
+/// `depth` counts the templates and property sets around `v`.
+priv fn may_stand(v: Value, place: Place, depth: u64) -> bool {
+    if !fits(v.kind(), place) { return false }
+    match v {
+        // The NUL ends each string.
+        .StringArray(all) => { for s in all { if s.contains("\0") { return false } }; true },
+        // Of what template, nobody could tell.
+        .Null(of) => !(of is .Template),
+        .DataSet(d) => {
+            for c in d.columns { if !fits(c.kind, .Cell) { return false } }
+            for row in d.rows {
+                // tck-id-payloads-dataset-types-num.
+                if row.len() != d.columns.len() { return false }
+                for i in 0..row.len() { if row[i].kind() != d.columns[i].kind || !may_stand(row[i], .Cell, depth) { return false } }
+            }
+            true
+        },
+        .Template(t) => {
+            if depth >= MAX_DEPTH { return false }
+            let names: Map<str, bool> = Map.new()
+            for m in t.members {
+                if names.contains(m.name) || !may_stand(m.value, .Metric, depth + 1) || !are_proper(m.properties, depth + 1) { return false }
+                names.insert(m.name.clone(), true)
+            }
+            are_named(t.parameters, .Cell, depth + 1)
+        },
+        .PropertySet(all) => are_proper(all, depth),
+        .PropertySetList(all) => { for set in all { if !are_proper(set, depth) { return false } }; true },
+        _ => true,
+    }
+}
+
+priv fn are_named(all: Vec<Property>, place: Place, depth: u64) -> bool {
+    let names: Map<str, bool> = Map.new()
+    for p in all {
+        if names.contains(p.name) || !may_stand(p.value, place, depth) { return false }
+        names.insert(p.name.clone(), true)
+    }
+    true
+}
+
+/// Whether `all` can be the properties of a metric, or one set within them. The quality has a type and
+/// three codes of its own (tck-id-payloads-propertyset-quality-value-type, -value).
+priv fn are_proper(all: Vec<Property>, depth: u64) -> bool {
+    all.is_empty() || (depth < MAX_DEPTH && all.len() <= MAX_PROPERTIES && quality_in(all).is_some() && are_named(all, .Property, depth + 1))
+}
+
+/// Whether `given` can be a new value where `declared` stands. Both have the same type.
+priv fn suits(declared: Value, given: Value) -> bool {
+    if declared is .Template(d) && given is .Template(g) {
+        if d.of != g.of { return false }
+        for m in g.members {
+            let .Some(i) = d.members.find_index { x => x.name == m.name } else { return false }
+            if d.members[i].value.kind() != m.value.kind() || !suits(d.members[i].value, m.value) { return false }
+        }
+        return same_parameters(d, g)
+    }
+    true
+}
+
+/// tck-id-payloads-template-definition-parameters.
+priv fn same_parameters(d: Template, g: Template) -> bool {
+    for p in g.parameters {
+        let .Some(i) = d.parameters.find_index { x => x.name == p.name } else { return false }
+        if d.parameters[i].value.kind() != p.value.kind() { return false }
+    }
+    true
+}
+
+/// Whether every template within `v` is an instance of one of `definitions` with all of its members and
+/// nothing else (tck-id-payloads-template-instance-members, -members-birth).
+priv fn is_complete(v: Value, definitions: Map<str, Template>) -> bool {
+    let .Template(t) = v else { return true }
+    let .Some(name) = t.of else { return false }
+    let .Some(d) = definitions.lookup(name) else { return false }
+    if t.members.len() != d.members.len() || !same_parameters(d, t) { return false }
+    for m in t.members {
+        let .Some(i) = d.members.find_index { x => x.name == m.name } else { return false }
+        if d.members[i].value.kind() != m.value.kind() { return false }
+        if d.members[i].value is .Template(a) && m.value is .Template(b) && a.of != b.of { return false }
+        if !is_complete(m.value, definitions) { return false }
+    }
+    true
+}
+
+/// Whether the members of definition `d` that are templates are complete themselves.
+priv fn is_sound(d: Template, definitions: Map<str, Template>) -> bool {
+    for m in d.members { if !is_complete(m.value, definitions) { return false } }
+    true
+}
+
+// ---- taking in what is new ----
+
+/// `old` after `new` came: for a template, the members that `new` has take the place of theirs.
+priv fn merged(old: Value, new: Value) -> Value {
+    if old is .Template(a) && new is .Template(b) {
+        let t = a.clone()
+        if b.version.is_some() { t.version = b.version.clone() }
+        let places: Map<str, u64> = Map.new()
+        for i in 0..t.members.len() { places.insert(t.members[i].name.clone(), i) }
+        for m in b.members {
+            if places.lookup(m.name) is .Some(i) {
+                let value = merged(t.members[i].value, m.value)
+                let properties = joined(t.members[i].properties, m.properties)
+                t.members[i] = Reading { name: m.name.clone(), value, timestamp: m.timestamp, properties }
+            }
+        }
+        for p in b.parameters {
+            if t.parameters.find_index({ x => x.name == p.name }) is .Some(i) { t.parameters[i].value = p.value.clone() }
+        }
+        return .Template(t)
+    }
+    new.clone()
+}
+
+/// The properties of a metric that had `old` when a message with `new` came. What it does not name
+/// stays, except the quality: that belongs to the value, and none means good. Once there was one it is
+/// always said, for a receiver that takes the old one to hold.
+priv fn joined(old: Vec<Property>, new: Vec<Property>) -> Vec<Property> {
+    let all: Vec<Property> = []
+    for p in old { all.push(if p.name == QUALITY { Quality.Good.property() } else { p.clone() }) }
+    for p in new {
+        if all.find_index({ x => x.name == p.name }) is .Some(i) { all[i].value = p.value.clone() }
+        else if all.len() < MAX_PROPERTIES { all.push(p.clone()) }
+    }
+    all
+}
+
+/// `v` with a time for every member of a template that has none. Or an unchanged member would get the time of
+/// the metric it is in, whenever that is sent.
+priv fn stamped(v: Value, at: u64) -> Value {
+    let .Template(t) = v else { return v.clone() }
+    let out = t.clone()
+    for m in mut out.members {
+        let time = m.timestamp ?? at
+        m.value = stamped(m.value, time)
+        m.timestamp = .Some(time)
+    }
+    .Template(out)
+}
+
+// ---- from what was read ----
+
+/// `raw` as a value of type `kind`. `known` is the value before it, if there is one: a data message need
+/// not repeat the types of a template's members.
+priv fn valued(raw: Raw, is_null: bool, kind: DataType, known: Option<Value>) -> Option<Value> {
+    if is_null { return .Some(.Null(kind)) }
+    match (kind, raw) {
+        (.DataSet, .DataSet(d)) => .Some(.DataSet(d.clone())),
+        (.Template, .Template(t)) => {
+            let before: Option<Template> = if known is .Some(k) && k is .Template(x) { .Some(x.clone()) } else { .None }
+            if template_of(t, before) is .Some(x) { .Some(.Template(x.clone())) } else { .None }
+        },
+        (.PropertySet, .Set(all)) => if whole(all) is .Some(set) { .Some(.PropertySet(set.clone())) } else { .None },
+        (.PropertySetList, .Sets(all)) => {
+            let out: Vec<Vec<Property>> = []
+            for one in all { if whole(one) is .Some(set) { out.push(set.clone()) } else { return .None } }
+            .Some(.PropertySetList(out))
+        },
+        _ => typed(raw, kind),
+    }
+}
+
+/// `r` as a property or parameter. One without a value is null: a parameter has no other way to say so.
+priv fn property_of(r: RawProperty, place: Place, known: Option<DataType>) -> Option<Property> {
+    let .Some(name) = r.name else { return .None }
+    let kind: Option<DataType> = if r.kind is .Some(code) { type_of(code) } else { known }
+    let .Some(k) = kind else { return .None }
+    if !fits(k, place) { return .None }
+    let .Some(value) = valued(r.raw, r.is_null || r.raw is .Missing, k, .None) else { return .None }
+    .Some(Property { name: name.clone(), value })
+}
+
+/// The properties that can be read, and how many cannot. The first of two with one name counts.
+priv fn properties_of(all: Vec<RawProperty>, known: Vec<Property>) -> (Vec<Property>, u64) {
+    let out: Vec<Property> = []
+    let skipped: u64 = 0
+    let kinds: Map<str, DataType> = Map.new()
+    for p in known { kinds.insert(p.name.clone(), p.value.kind()) }
+    let names: Map<str, bool> = Map.new()
+    for r in all {
+        let before: Option<DataType> = if r.name is .Some(name) { kinds.lookup(name) } else { .None }
+        match property_of(r, .Property, before) {
+            .Some(p) => if names.contains(p.name) || out.len() >= MAX_PROPERTIES { skipped = skipped + 1 } else {
+                names.insert(p.name.clone(), true)
+                out.push(p.clone())
+            },
+            .None => { skipped = skipped + 1 },
+        }
+    }
+    (out, skipped)
+}
+
+/// `all` if every one of them can be read.
+priv fn whole(all: Vec<RawProperty>) -> Option<Vec<Property>> {
+    let got = properties_of(all, [])
+    if got.1 == 0 { .Some(got.0.clone()) } else { .None }
+}
+
+/// A template is read as a whole or not at all: with a member missing, a machine might be started on
+/// half a recipe. Where `known` stands, only its members can come (tck-id-payloads-template-instance-members),
+/// so what is kept does not grow.
+priv fn template_of(r: RawTemplate, known: Option<Template>) -> Option<Template> {
+    let of: Option<str> = if r.is_definition == .Some(true) { .None } else { r.of.clone() }
+    // tck-id-payloads-template-instance-ref.
+    if of.is_none() && r.is_definition == .Some(false) { return .None }
+    let t = Template { of, version: r.version.clone(), members: [] }
+    let places: Map<str, u64> = Map.new()
+    let kinds: Map<str, DataType> = Map.new()
+    if known is .Some(k) {
+        if k.of != t.of { return .None }
+        for i in 0..k.members.len() { places.insert(k.members[i].name.clone(), i) }
+        for p in k.parameters { kinds.insert(p.name.clone(), p.value.kind()) }
+    }
+    let names: Map<str, bool> = Map.new()
+    for m in r.members {
+        let .Some(name) = m.name else { return .None }
+        if names.contains(name) || m.uneven { return .None }
+        names.insert(name.clone(), true)
+        let before: Option<Reading> = .None
+        if known is .Some(k) {
+            let .Some(i) = places.lookup(name) else { return .None }
+            before = .Some(k.members[i].clone())
+        }
+        let kind: Option<DataType> = if m.kind is .Some(code) { type_of(code) } else { .None }
+        let value: Option<Value> = .None
+        let properties: Vec<Property> = []
+        if before is .Some(b) {
+            if m.kind.is_none() { kind = .Some(b.value.kind()) }
+            if kind != .Some(b.value.kind()) { return .None }
+            value = .Some(b.value.clone())
+            properties = b.properties.clone()
+        }
+        let .Some(k) = kind else { return .None }
+        if !fits(k, .Metric) { return .None }
+        let .Some(v) = valued(m.raw, m.is_null || m.raw is .Missing, k, value) else { return .None }
+        let got = properties_of(m.properties, properties)
+        if got.1 > 0 { return .None }
+        t.members.push(Reading { name: name.clone(), value: v, timestamp: m.timestamp, properties: got.0.clone() })
+    }
+    let given: Map<str, bool> = Map.new()
+    for p in r.parameters {
+        let before: Option<DataType> = if p.name is .Some(name) { kinds.lookup(name) } else { .None }
+        let .Some(x) = property_of(p, .Cell, before) else { return .None }
+        if given.contains(x.name) || (known.is_some() && before != .Some(x.value.kind())) { return .None }
+        given.insert(x.name.clone(), true)
+        t.parameters.push(x)
+    }
+    .Some(t)
+}

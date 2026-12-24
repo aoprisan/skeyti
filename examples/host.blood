@@ -2,8 +2,8 @@
 ///
 /// A Sparkplug host application that watches every edge node, or those of GROUP. It says what happens on
 /// standard error and once a second flips the switch `pump` of every device that has one, as
-/// `examples/edge.blood` does. At the end it prints the last value of everything as
-/// `GROUP/NODE/DEVICE NAME VALUE`, with `stale` when it can no longer be trusted.
+/// `examples/edge.blood` does, in turns by itself and as a member of the template `state`. At the end it prints the last value of everything as
+/// `GROUP/NODE/DEVICE NAME VALUE`, with `bad` when the node says so and `stale` when it can no longer be trusted.
 namespace examples.host_cli
 
 struct Seen { node: skeyti.sparkplug.NodeId, device: Option<str>, name: str }
@@ -11,6 +11,17 @@ struct Seen { node: skeyti.sparkplug.NodeId, device: Option<str>, name: str }
 fn text(v: skeyti.sparkplug.Value) -> str {
     match v {
         .Boolean(x) => "$x", .Int32(x) => "$x", .Int64(x) => "$x", .UInt32(x) => "$x", .UInt64(x) => "$x", .Double(x) => "$x", .String(x) => x.clone(),
+        .Template(t) => {
+            let s = "{"
+            for m in t.members { s.push(" ${m.name}=${text(m.value)}") }
+            s.push(" }")
+            s
+        },
+        .DataSet(d) => {
+            let s = "${d.columns.len()} columns"
+            for row in d.rows { s.push(" |"); for cell in row { s.push(" ${text(cell)}") } }
+            s
+        },
         _ => "${v}",
     }
 }
@@ -31,6 +42,7 @@ fn watch(to: examples.Target, id: str, seconds: u64, groups: Vec<str>) -> u8
     let start = std.sys.Clock.now()
     let flip = start + skeyti.SECOND
     let data: u64 = 0
+    let turn: u64 = 0
     while !h.is_stopped() && std.sys.Clock.now() - start < seconds * skeyti.SECOND {
         match move h.next(skeyti.SECOND / 20) {
             .Some(.NodeBorn { node, metrics, .. }) => {
@@ -44,10 +56,15 @@ fn watch(to: examples.Target, id: str, seconds: u64, groups: Vec<str>) -> u8
         }
         if std.sys.Clock.now() >= flip {
             flip = flip + skeyti.SECOND
+            turn = turn + 1
             for s in seen {
                 if s.name == "pump" && s.device.is_some() && h.current(s.node, s.device, s.name) is .Some(c) && c.value is .Boolean(on) {
+                    let write = skeyti.sparkplug.Reading { name: "pump", value: .Boolean(!on) }
+                    if turn % 2 == 0 && h.current(s.node, s.device, "state") is .Some(state) && state.value is .Template(t) {
+                        write = skeyti.sparkplug.Reading { name: "state", value: .Template(skeyti.sparkplug.Template { of: t.of.clone(), members: [write] }) }
+                    }
                     // Offline or not alive: the next second will do.
-                    try { h.write(s.node, s.device, [skeyti.sparkplug.Reading { name: "pump", value: .Boolean(!on) }])? } catch { e => examples.complain("host: $e") }
+                    try { h.write(s.node, s.device, [write])? } catch { e => examples.complain("host: $e") }
                 }
             }
         }
@@ -55,7 +72,8 @@ fn watch(to: examples.Target, id: str, seconds: u64, groups: Vec<str>) -> u8
     for s in seen {
         if h.current(s.node, s.device, s.name) is .Some(c) {
             let stale: str = if c.stale_since.is_some() { " stale" } else { "" }
-            examples.say("${s.node.group}/${s.node.node}/${s.device ?? ""} ${s.name} ${text(c.value)}$stale")
+            let bad: str = if c.quality() == .Some(.Bad) { " bad" } else { "" }
+            examples.say("${s.node.group}/${s.node.node}/${s.device ?? ""} ${s.name} ${text(c.value)}$bad$stale")
         }
     }
     examples.complain("host: $data data messages")
