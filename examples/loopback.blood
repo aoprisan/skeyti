@@ -1,0 +1,84 @@
+/// loopback ADDRESS COUNT
+///
+/// The interop check. Subscribes to its own topic with a persistent session, publishes COUNT numbered
+/// messages at QoS 1 and 2 in turn, and exits 0 when every one was acknowledged and came back: QoS 2
+/// exactly once, QoS 1 at least once. Every tenth payload is 20 kB. The connection may be cut at any time,
+/// as `interop/run.sh` does.
+namespace examples.loopback_cli
+
+fn payload(n: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(if n % 10 == 0 { 20000 } else { 8 }, 0u8)
+    b.put_u64_be(0, n)
+    b
+}
+
+fn check(at: std.sys.SocketAddr, count: u64) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { skeyti.EncodeError, std.sys.IoError }
+{
+    let topic = "skeyti/loopback"
+    let connect = skeyti.Connect { client_id: "skeyti-loopback", clean_session: false, keep_alive: 5 }
+    let backoff = skeyti.Backoff { first: skeyti.SECOND / 50, max: skeyti.SECOND / 5 }
+    let c = skeyti.Client.new(at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect }, backoff })?
+    let received: Vec<u64> = Vec.filled(count, 0u64)
+    let missing = count
+    let sent: u64 = 0
+    let acknowledged: u64 = 0
+    let unknown: u64 = 0
+    let drops: u64 = 0
+    let ready = false
+    let end = std.sys.Clock.now() + 60 * skeyti.SECOND
+    while std.sys.Clock.now() < end && !c.is_stopped() && (sent < count || c.unfinished() > 0 || missing > 0) {
+        // A few at a time, so that cuts fall between and inside handshakes.
+        while ready && sent < count && c.unfinished() < 30 {
+            let m = skeyti.Message { topic: topic.clone(), payload: payload(sent), qos: if sent % 2 == 0 { 1 } else { 2 } }
+            let ok = try { let _ = c.publish(m)?; true } catch { _ => false }
+            if !ok { break }
+            sent = sent + 1
+        }
+        match move c.next(skeyti.SECOND / 10) {
+            .Some(.Connected(_)) => if !ready {
+                try { let _ = c.subscribe([skeyti.Subscription { filter: topic.clone(), qos: 2 }])?; () } catch { _ => () }
+            },
+            .Some(.Subscribed { .. }) => { ready = true },
+            .Some(.Disconnected(_)) => { drops = drops + 1 },
+            .Some(.Published { outcome, .. }) => match outcome {
+                .Acknowledged => { acknowledged = acknowledged + 1 },
+                _ => { unknown = unknown + 1 },
+            },
+            .Some(.Received { message, .. }) => {
+                let r = std.bytes.Reader.new(message.payload)
+                let n = r.u64_be() ?? count
+                if n >= count || message.payload != payload(n) {
+                    examples.complain("loopback: a payload came back changed")
+                    let _ = c.close()
+                    return 1
+                }
+                if received[n] == 0 { missing = missing - 1 }
+                received[n] = received[n] + 1
+            },
+            _ => (),
+        }
+    }
+    let twice: u64 = 0
+    for n in 0..count { if n % 2 == 1 && received[n] > 1 { twice = twice + 1 } }
+    let _ = c.close()
+    examples.say("loopback: $count sent, $acknowledged acknowledged, $unknown unknown, $missing missing, $twice at QoS 2 received twice, $drops connections lost")
+    // A cut between CONNECT and CONNACK makes a QoS 2 outcome Unknown (ADR 0004). It may not be missing.
+    if acknowledged + unknown == count && missing == 0 && twice == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let a = std.os.args()
+    if a.len() == 2 {
+        let count: u64 = try { std.num.parse_u64(a[1])? } catch { _ => 0 }
+        if examples.address(a[0]) is .Some(at) && count > 0 {
+            return try { check(at, count)? } catch {
+                std.sys.IoError { kind, .. } => { examples.complain("loopback: ${kind.message()}"); 1 },
+                e => { examples.complain("loopback: $e"); 1 },
+            }
+        }
+    }
+    examples.complain("usage: loopback ADDRESS COUNT")
+    2
+}

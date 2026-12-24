@@ -1,0 +1,50 @@
+/// pub ADDRESS TOPIC MESSAGE [QOS]
+///
+/// Publishes one message, waits for its outcome (up to 30 seconds) and exits 0 when the server
+/// acknowledged it. At QoS 0 there is nothing to wait for: 0 only means that it was sent.
+namespace examples.pub_cli
+
+fn publish(at: std.sys.SocketAddr, m: skeyti.Message) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { skeyti.EncodeError, std.sys.IoError }
+{
+    let c = examples.connect(at, "", true)?
+    let end = std.sys.Clock.now() + 30 * skeyti.SECOND
+    let asked = false
+    let status: u8 = 1
+    while std.sys.Clock.now() < end && !c.is_stopped() {
+        match move c.next(skeyti.SECOND) {
+            .Some(.Connected(_)) => if !asked {
+                asked = true
+                let why: Option<skeyti.PublishError> = try { let _ = c.publish(m)?; .None } catch { e => .Some(e) }
+                if why is .Some(e) { examples.complain("pub: $e"); break }
+                if m.qos == 0 { status = 0; break }
+            },
+            .Some(.Published { outcome, .. }) => {
+                if outcome is .Acknowledged { status = 0 } else { examples.complain("pub: outcome $outcome") }
+                break
+            },
+            .Some(.Disconnected(why)) => examples.complain("pub: disconnected: $why"),
+            _ => (),
+        }
+    }
+    let _ = c.close()
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let a = std.os.args()
+    if a.len() == 3 || a.len() == 4 {
+        let level = if a.len() == 4 { a[3].clone() } else { "0" }
+        if examples.address(a[0]) is .Some(at) && examples.qos(level) is .Some(qos) {
+            return try {
+                publish(at, skeyti.Message { topic: a[1].clone(), payload: std.bytes.of_str(a[2]), qos })?
+            } catch {
+                std.sys.IoError { kind, .. } => { examples.complain("pub: ${kind.message()}"); 1 },
+                e => { examples.complain("pub: $e"); 1 },
+            }
+        }
+    }
+    examples.complain("usage: pub ADDRESS TOPIC MESSAGE [QOS]   (ADDRESS like 127.0.0.1:1883, QOS 0, 1 or 2)")
+    2
+}

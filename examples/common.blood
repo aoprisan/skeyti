@@ -1,0 +1,29 @@
+/// What the two command-line examples share.
+namespace examples
+
+/// Prints one line to standard output.
+pub fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+pub fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// `text` as a socket address such as `127.0.0.1:1883`.
+pub fn address(text: str) -> Option<std.sys.SocketAddr> {
+    try { .Some(std.sys.SocketAddr.parse(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn qos(text: str) -> Option<skeyti.Qos> {
+    if text == "0" { .Some(0) } else if text == "1" { .Some(1) } else if text == "2" { .Some(2) } else { .None }
+}
+
+/// A client with the usual options. The user name and password come from `MQTT_USER` and
+/// `MQTT_PASSWORD`, because arguments show up in process lists.
+pub fn connect(at: std.sys.SocketAddr, client_id: str, clean: bool) -> skeyti.Client
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Env }
+    fails { skeyti.EncodeError, std.sys.IoError }
+{
+    let password: Option<Vec<u8>> = if std.sys.Env.var("MQTT_PASSWORD") is .Some(p) { .Some(std.bytes.of_str(p)) } else { .None }
+    let connect = skeyti.Connect {
+        client_id: client_id.clone(), clean_session: clean, keep_alive: 30, username: std.sys.Env.var("MQTT_USER"), password,
+    }
+    skeyti.Client.new(at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect } })?
+}

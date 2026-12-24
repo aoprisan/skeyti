@@ -6,9 +6,74 @@ An MQTT 3.1.1 client for Blood.
 
 The name: Icelandic for "message" or "telegram".
 
-```sh
-just setup   # install Blood 0.0.22
-just ci      # check and test
+## Limits
+
+- **No TLS.** Everything travels in the clear, user names and passwords included. Blood's own TLS and
+  cryptography are unaudited, so adding them would not make this safe either.
+- **The session is only in memory.** If the process ends, unfinished messages are gone. If it comes back
+  with the same client identifier and `clean_session: false`, QoS 2 is no longer exactly once.
+- **`Acknowledged` means the server has it**, not that a subscriber does.
+- **An outcome can be `Unknown`**: sent, and the connection's session ended before the answer. Nothing can
+  tell whether the message was published. Sending it again may publish it twice.
+- **One QoS 2 case stays open.** When the server loses its session and the next connection is cut before
+  CONNACK arrives, a message from the server can be mistaken for an old one and dropped. MQTT 3.1.1 gives
+  a client no way to tell ([ADR 0004](docs/adr/0004-session-present-in-doubt.md)).
+- **Received messages are acknowledged when they are read from the network**, before your code has them.
+- **Subscriptions are not repeated for you.** Subscribe again after `Connected { session_present: false }`.
+- **The queue is bounded by count, not by bytes**: 1000 messages unless you choose otherwise.
+- **You have to call `next` regularly.** There is no background thread, so nothing is sent, received or
+  kept alive between calls.
+- No MQTT 5, no WebSocket, no name lookup: `Client.new` takes an IP address and a port.
+- Tested on Linux, against the simulated network and Mosquitto 2.0.18. No other server was tried.
+
+## Use
+
+```blood
+fn report(at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { skeyti.EncodeError, std.sys.IoError, skeyti.PublishError } {
+    let connect = skeyti.Connect { client_id: "greenhouse-7", clean_session: false }
+    let c = skeyti.Client.new(at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect } })?
+    errdefer { let _ = c.close() }
+    // Queued until there is a connection.
+    let _ = c.publish(skeyti.Message { topic: "greenhouse/7/temperature", payload: std.bytes.of_str("21.5"), qos: 1 })?
+    while c.unfinished() > 0 && !c.is_stopped() {
+        match move c.next(skeyti.SECOND) {
+            .Some(.Published { outcome: .Acknowledged, .. }) => (), // the server has it
+            .Some(.Published { outcome: .Unknown, .. }) => (),      // nobody can tell
+            .Some(.Disconnected(_)) => (),                          // reconnects by itself
+            _ => (),
+        }
+    }
+    let _ = c.close()
+}
 ```
 
-See `PLAN.md` for what works today and what comes next.
+`Client` is linear: a program that forgets to `close` it does not compile. `close` returns the outcome of
+everything still open.
+
+## Command line
+
+```sh
+blood build examples.pub_cli.main -o pub
+blood build examples.sub_cli.main -o sub
+./sub 127.0.0.1:1883 'greenhouse/#' 1 &
+./pub 127.0.0.1:1883 greenhouse/7/temperature 21.5 1
+```
+
+A user name and password come from `MQTT_USER` and `MQTT_PASSWORD`.
+
+## Inside
+
+| File | What it does | Needs |
+|---|---|---|
+| `lib.blood`, `packet.blood`, `codec.blood`, `decoder.blood` | bytes to packets and back | nothing |
+| `session.blood` | identifiers, QoS, keep-alive, resending | nothing; takes the time as an argument |
+| `client.blood` | the socket, timers, reconnecting | `Net`, `Poll`, `Clock` |
+
+`model_tests.blood` checks the QoS promises over every interleaving of a small bounded world, with the real
+session code against a reference broker. The decisions are in `docs/adr`.
+
+```sh
+just setup     # install Blood 0.0.22
+just ci        # check and test
+just interop   # against a local Mosquitto on 127.0.0.1; needs mosquitto, its clients and python3
+```

@@ -4,7 +4,7 @@ An MQTT 3.1.1 client for Blood.
 
 ## Toolchain
 
-- Blood is pinned to 0.0.22 in `package.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
+- Blood is pinned to 0.0.22 in `workspace.blood` (the examples are a second package). It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`).
 - No FFI and no `unsafe`.
@@ -43,3 +43,16 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - Match an owned result with `match move f() { ... }`, or its payload is only a view.
 - `loop { ... continue() }`, not `while true`, when every exit is a `return`.
 - `$$` is a literal dollar sign in a string.
+
+## Compiler findings (0.0.22)
+
+- `@derive` is refused on a refined `type`, and `Show` is not taken over from the base type:
+  `@derive(Show) pub type Small = u8 where self <= 2`. Write the `impl` by hand, as `packet.blood` does.
+- A refined value does not go where the base type is inferred from a generic: with `x: Small` and
+  `v: Vec<u8>`, `v.push(x)` is a `type_mismatch`. Bind it first: `let n: u8 = x`.
+- `std.VecDeque` has no `Eq` or `Hash`, so a struct that holds one cannot derive them. `Fifo` in
+  `session.blood` adds both.
+- `==` on two `Option<view T>` is refused even with `T: Eq`. Unwrap both and compare in a function that
+  takes `T`.
+- A private method (`priv fn T.f`) is only visible in its own file; a private free function is visible in
+  the whole package.

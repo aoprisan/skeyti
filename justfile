@@ -14,3 +14,10 @@ test *args:
     blood test {{args}}
 
 ci: check test
+
+lint:
+    blood lint
+
+# Against a local Mosquitto on 127.0.0.1
+interop:
+    interop/run.sh

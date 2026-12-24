@@ -30,6 +30,7 @@ struct Server {
     delivered: Map<u64, u64>,
     dials: u64,
     goodbyes: u64,
+    pings: u64,
 }
 
 fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
@@ -37,7 +38,7 @@ fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     Server {
         listener: std.os.into_raw(move listener), conn: .None, manner: .Normal, decoder: skeyti.Decoder.new(100000), out: std.bytes.Bytes.new(),
-        has_session: false, seen: [], delivered: Map.new(), dials: 0, goodbyes: 0,
+        has_session: false, seen: [], delivered: Map.new(), dials: 0, goodbyes: 0, pings: 0,
     }
 }
 
@@ -55,7 +56,7 @@ fn Server.stop(move v: Server) needs { std.sys.Net } {
 
 fn Server.say(mut v: Server, p: skeyti.Packet) { v.out.push_bytes(wire(p)) }
 
-fn Server.take(mut v: Server, p: skeyti.Packet) needs { std.sys.Net } {
+fn Server.take(mut v: Server, p: skeyti.Packet) {
     match p {
         .Connect(c) => match v.manner {
             .Refuse(why) => v.say(.ConnAck(.Refused(why))),
@@ -94,7 +95,7 @@ fn Server.take(mut v: Server, p: skeyti.Packet) needs { std.sys.Net } {
             v.say(.SubAck { id, grants })
         },
         .Unsubscribe { id, .. } => v.say(.UnsubAck(id)),
-        .PingReq => if v.manner != .Silent { v.say(.PingResp) },
+        .PingReq => { v.pings = v.pings + 1; if v.manner != .Silent { v.say(.PingResp) } },
         .Disconnect => { v.goodbyes = v.goodbyes + 1 },
         _ => (),
     }
@@ -411,6 +412,48 @@ test "a flood in small packets is delivered whole and in order" {
             }
         }
         assert next == 20000
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "an application that was away does not lose a healthy connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let v = Server.start()?
+        let c = client(true)?
+        errdefer { let _ = c.close() }
+        // CONNACK, and later PINGRESP, wait in the socket until long after their time.
+        for _ in 0..3 { let _ = c.next(0) }
+        v.serve()
+        std.sim.Env.advance_ns(15 * skeyti.SECOND)
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        assert run(mut c, mut v, 16 * skeyti.SECOND) == .None
+        std.sim.Env.advance_ns(15 * skeyti.SECOND)
+        let _ = c.next(0)
+        v.serve()
+        std.sim.Env.advance_ns(12 * skeyti.SECOND)
+        assert run(mut c, mut v, 60 * skeyti.SECOND) == .None
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "pings go out while the application works through a backlog of events" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let v = Server.start()?
+        let c = client(true)?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        for _ in 0..50 { v.say(publish_of("n", .AtMostOnce)) }
+        for _ in 0..50 {
+            v.serve()
+            assert c.next(skeyti.SECOND) is .Some(.Received { .. })
+            // One second of work for each message.
+            std.sim.Env.advance_ns(skeyti.SECOND)
+        }
+        v.serve()
+        assert run(mut c, mut v, 40 * skeyti.SECOND) == .None
+        assert v.pings >= 3
         let _ = c.close()
         v.stop()
     }

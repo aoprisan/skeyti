@@ -510,7 +510,8 @@ pub fn Session.deadline(s: Session) -> Option<u64> {
         .Offline => .None,
         .Connecting { since, .. } => .Some(since + s.options.reply_timeout),
         .Online => if s.ping_since is .Some(t) {
-            .Some(t + s.options.reply_timeout)
+            // Anything that arrives shows that the server is there, not only PINGRESP.
+            .Some(std.num.max(t, s.last_received) + s.options.reply_timeout)
         } else if s.options.connect.keep_alive == 0 {
             .None
         } else {
@@ -519,7 +520,10 @@ pub fn Session.deadline(s: Session) -> Option<u64> {
     }
 }
 
-/// Runs the timers. Fails `Down.NoReply` when the server did not answer in time: close the connection
+/// Whether an unanswered PINGREQ is out.
+pub fn Session.awaits_ping(s: Session) -> bool { s.ping_since.is_some() }
+
+/// Runs the timers. Take in what already arrived first, or a late caller blames the server. Fails `Down.NoReply` when the server did not answer in time: close the connection
 /// and pass that to `disconnected`. A ping goes out when either direction was silent for a while, so
 /// a dead connection is noticed even by a client that only publishes at QoS 0 (3.1.2.10).
 pub fn Session.tick(mut s: Session, now: u64) fails { Down } {

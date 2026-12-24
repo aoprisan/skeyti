@@ -1,0 +1,58 @@
+/// sub ADDRESS FILTER [QOS] [COUNT]
+///
+/// Prints `TOPIC PAYLOAD` for every message that matches, and exits after COUNT of them (0, the
+/// default, means never). Reconnects by itself and subscribes again when the server forgot it.
+namespace examples.sub_cli
+
+fn subscribe(at: std.sys.SocketAddr, filter: str, qos: skeyti.Qos, count: u64) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { skeyti.EncodeError, std.sys.IoError }
+{
+    let c = examples.connect(at, "", true)?
+    let seen: u64 = 0
+    let status: u8 = 0
+    loop {
+        if c.is_stopped() { status = 1; break }
+        match move c.next(60 * skeyti.SECOND) {
+            .Some(.Connected(session_present)) => if !session_present {
+                let why: Option<skeyti.RequestError> = try {
+                    let _ = c.subscribe([skeyti.Subscription { filter: filter.clone(), qos }])?
+                    .None
+                } catch { e => .Some(e) }
+                if why is .Some(e) { examples.complain("sub: $e"); status = 1; break }
+            },
+            .Some(.Subscribed { grants, .. }) => {
+                if grants[0] is .Failed { examples.complain("sub: the server refused the filter"); status = 1; break }
+                examples.complain("sub: subscribed")
+            },
+            .Some(.Received { message, .. }) => {
+                examples.say("${message.topic} ${std.text.from_utf8_lossy(message.payload)}")
+                seen = seen + 1
+                if seen == count { break }
+            },
+            .Some(.Disconnected(why)) => examples.complain("sub: disconnected: $why"),
+            _ => (),
+        }
+        continue()
+    }
+    let _ = c.close()
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let a = std.os.args()
+    if a.len() >= 2 && a.len() <= 4 {
+        let level = if a.len() > 2 { a[2].clone() } else { "0" }
+        let count: Option<u64> = if a.len() > 3 { try { .Some(std.num.parse_u64(a[3])?) } catch { _ => .None } } else { .Some(0) }
+        if examples.address(a[0]) is .Some(at) && examples.qos(level) is .Some(qos) && count is .Some(n) {
+            return try {
+                subscribe(at, a[1], qos, n)?
+            } catch {
+                std.sys.IoError { kind, .. } => { examples.complain("sub: ${kind.message()}"); 1 },
+                e => { examples.complain("sub: $e"); 1 },
+            }
+        }
+    }
+    examples.complain("usage: sub ADDRESS FILTER [QOS] [COUNT]   (ADDRESS like 127.0.0.1:1883, QOS 0, 1 or 2)")
+    2
+}

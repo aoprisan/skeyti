@@ -103,7 +103,7 @@ pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys
         let now = std.sys.Clock.now()
         let busy = c.session.has_event()
         let failed: Option<Down> = try {
-            if busy { c.write_out(now)? } else { c.turn(now, end)? }
+            if busy { c.keep_up(now)? } else { c.turn(now, end)? }
             .None
         } catch { why => .Some(why) }
         if failed is .Some(why) { c.drop_link(why) }
@@ -177,15 +177,24 @@ priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.
             }
         },
         .Open => {
-            c.session.tick(now)?
             c.write_out(now)?
             let due = std.num.min(c.session.deadline() ?? end, end)
             // Full: let the server read first.
             let reading = c.pending() < OUT_HIGH
             if c.wait_for(reading, c.pending() > 0, left(now, due))? && reading { c.read_in()? }
-            c.write_out(std.sys.Clock.now())?
+            // Only now, after reading: if the application was away for long, the answer may have been
+            // waiting in the socket.
+            let after = std.sys.Clock.now()
+            c.session.tick(after)?
+            c.write_out(after)?
         },
     }
+}
+
+/// The work that can be done without reading: writing, and a ping when one is due.
+priv fn Client.keep_up(mut c: Client, now: u64) needs { std.sys.Net } fails { Down } {
+    if c.session.is_online() && !c.session.awaits_ping() { c.session.tick(now)? }
+    c.write_out(now)?
 }
 
 priv fn left(now: u64, end: u64) -> u64 { if end > now { end - now } else { 0 } }

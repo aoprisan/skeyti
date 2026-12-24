@@ -1,7 +1,6 @@
 Package {
     name: "skeyti"
     version: "0.1.0"
-    toolchain: "0.0.22"
     caps: [.Net, .Clock]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
