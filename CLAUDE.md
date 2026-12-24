@@ -1,0 +1,45 @@
+# skeyti
+
+An MQTT 3.1.1 client for Blood.
+
+## Toolchain
+
+- Blood is pinned to 0.0.22 in `package.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
+- Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
+- Run `blood check` and `blood test` after every edit (`just ci`).
+- No FFI and no `unsafe`.
+
+## Ways of working
+
+- One milestone from `PLAN.md` at a time. Show the public API first, then implement, then stop for review.
+- Tests come with the code: known cases, a property over random input, and a `verify` model where the plan asks for one.
+- Record each design decision in `docs/adr/NNNN-title.md`, one page at most.
+- When the compiler refuses something the design needs, reduce it to a few lines and note it under "Compiler findings" below. Do not work around it silently.
+- Commit messages say what changed and why. Never claim a test ran if it did not.
+
+## What this is
+
+An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell around them.
+
+## Design rules
+
+- Target MQTT 3.1.1 first. MQTT 5 is a separate later decision.
+- Three layers: codec (no `needs`), session (no `needs`, takes the time as an argument), connection (`Net`, `Poll`, `Clock`).
+- Network bytes are hostile. Malformed input gives a typed error and closes the connection. It never traps, and a length field never causes an allocation before it passes a limit the caller set.
+- Use refinement types for wire limits: remaining length, packet identifiers (never 0), QoS 0 to 2.
+- QoS rules are exact. QoS 1 may deliver twice. QoS 2 delivers once within a session. A publish whose acknowledgement never came has an unknown outcome, and the API says so.
+- In-flight messages and the offline queue are bounded.
+- Never log payloads or passwords.
+- Work from the OASIS specification and cite section numbers in tests. Do not copy code from another client.
+
+## Compiler and platform notes (0.0.22)
+
+- `std.sim.NetEnv` simulates the network, with faults, for the connection tests.
+- Blood's own TLS and cryptography are unaudited. The README must say so before it mentions TLS.
+
+## Syntax that is easy to get wrong
+
+- A closure with typed parameters needs its return type: `{ (mut s: S, move m: M) -> Step => ... }`.
+- Match an owned result with `match move f() { ... }`, or its payload is only a view.
+- `loop { ... continue() }`, not `while true`, when every exit is a `return`.
+- `$$` is a literal dollar sign in a string.
