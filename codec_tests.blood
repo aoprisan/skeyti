@@ -1,0 +1,229 @@
+/// Byte vectors are written out by hand from the OASIS MQTT 3.1.1 text; the section is in each name.
+namespace skeyti.tests
+
+const BIG: u64 = 1000000
+
+fn same(p: skeyti.Packet, bytes: Vec<u8>) -> bool {
+    let back = try { skeyti.decode(bytes, BIG)? == .Got { packet: p.clone(), used: bytes.len() } } catch { _ => false }
+    wire(p) == bytes && back
+}
+
+fn bad(bytes: Vec<u8>) -> Option<skeyti.DecodeError> {
+    try { let _ = skeyti.decode(bytes, BIG)?; .None } catch { e => .Some(e) }
+}
+
+fn refuse(p: skeyti.Packet) -> Option<skeyti.EncodeError> {
+    let out: Vec<u8> = [7]
+    let why: Option<skeyti.EncodeError> = try { skeyti.encode(mut out, p)?; .None } catch { e => .Some(e) }
+    assert out == [7u8]
+    why
+}
+
+test "3.1 CONNECT with every field" {
+    // The flags byte 0xCE and its fields follow the example in 3.1.2 and 3.1.3.
+    let p = skeyti.Connect {
+        client_id: "id",
+        clean_session: true,
+        keep_alive: 10,
+        will: .Some(skeyti.Will { topic: "w", payload: [1, 2], qos: 1 }),
+        username: .Some("u"),
+        password: .Some([9]),
+    }
+    let bytes: Vec<u8> = [0x10, 27, 0, 4, 77, 81, 84, 84, 4, 0xCE, 0, 10, 0, 2, 105, 100, 0, 1, 119, 0, 2, 1, 2, 0, 1, 117, 0, 1, 9]
+    assert same(.Connect(p), bytes)
+}
+
+test "3.1 CONNECT with nothing optional" {
+    let p = skeyti.Connect { client_id: "", keep_alive: 0 }
+    assert same(.Connect(p), [0x10, 12, 0, 4, 77, 81, 84, 84, 4, 2, 0, 0, 0, 0])
+}
+
+test "3.2 CONNACK" {
+    assert same(.ConnAck(.Accepted(false)), [0x20, 2, 0, 0])
+    assert same(.ConnAck(.Accepted(true)), [0x20, 2, 1, 0])
+    assert same(.ConnAck(.Refused(.ProtocolVersion)), [0x20, 2, 0, 1])
+    assert same(.ConnAck(.Refused(.NotAuthorized)), [0x20, 2, 0, 5])
+}
+
+test "3.3 PUBLISH" {
+    assert same(.Publish(skeyti.Publish { topic: "a/b", payload: [] }), [0x30, 5, 0, 3, 97, 47, 98])
+    // 3.3.2.3 uses topic a/b and packet identifier 10.
+    let one = skeyti.Publish { topic: "a/b", payload: [1], delivery: .AtLeastOnce { id: 10, dup: false }, retain: true }
+    assert same(.Publish(one), [0x33, 8, 0, 3, 97, 47, 98, 0, 10, 1])
+    let two = skeyti.Publish { topic: "a/b", payload: [1], delivery: .ExactlyOnce { id: 0x1234, dup: true } }
+    assert same(.Publish(two), [0x3C, 8, 0, 3, 97, 47, 98, 0x12, 0x34, 1])
+}
+
+test "3.4 to 3.7 and 3.11 packets that hold one identifier" {
+    assert same(.PubAck(0x0102), [0x40, 2, 1, 2])
+    assert same(.PubRec(0x0102), [0x50, 2, 1, 2])
+    assert same(.PubRel(0x0102), [0x62, 2, 1, 2])
+    assert same(.PubComp(0x0102), [0x70, 2, 1, 2])
+    assert same(.UnsubAck(0x0102), [0xB0, 2, 1, 2])
+}
+
+test "3.8 to 3.10 SUBSCRIBE, SUBACK and UNSUBSCRIBE" {
+    // The payload examples of 3.8.3, 3.9.3 and 3.10.3.
+    let subs: Vec<skeyti.Subscription> = [skeyti.Subscription { filter: "a/b", qos: 1 }, skeyti.Subscription { filter: "c/d", qos: 2 }]
+    assert same(.Subscribe { id: 10, filters: move subs }, [0x82, 14, 0, 10, 0, 3, 97, 47, 98, 1, 0, 3, 99, 47, 100, 2])
+    assert same(.SubAck { id: 10, grants: [.Granted(0), .Granted(2), .Failed] }, [0x90, 5, 0, 10, 0, 2, 0x80])
+    assert same(.Unsubscribe { id: 10, filters: ["a/b", "c/d"] }, [0xA2, 12, 0, 10, 0, 3, 97, 47, 98, 0, 3, 99, 47, 100])
+}
+
+test "3.12 to 3.14 packets with no body" {
+    assert same(.PingReq, [0xC0, 0])
+    assert same(.PingResp, [0xD0, 0])
+    assert same(.Disconnect, [0xE0, 0])
+}
+
+test "2.2 a bad fixed header is refused" {
+    assert bad([0x00, 0]) == .Some(.BadType { kind: 0 })
+    assert bad([0xF0, 0]) == .Some(.BadType { kind: 15 })
+    assert bad([0x60, 2, 0, 1]) == .Some(.BadFlags { first: 0x60 })
+    assert bad([0x80, 2, 0, 1]) == .Some(.BadFlags { first: 0x80 })
+    assert bad([0xA0, 2, 0, 1]) == .Some(.BadFlags { first: 0xA0 })
+    assert bad([0xC1, 0]) == .Some(.BadFlags { first: 0xC1 })
+    assert bad([0xC0, 255, 255, 255, 255]) == .Some(.BadLength)
+}
+
+test "2.3.1 a zero packet identifier is refused" {
+    assert bad([0x40, 2, 0, 0]) == .Some(.ZeroPacketId)
+    assert bad([0x32, 5, 0, 1, 97, 0, 0]) == .Some(.ZeroPacketId)
+}
+
+test "fields that overrun or underrun their packet are refused" {
+    assert bad([0x40, 1, 0]) == .Some(.Truncated)
+    assert bad([0x40, 3, 0, 1, 0]) == .Some(.TrailingBytes)
+    assert bad([0xD0, 1, 0]) == .Some(.TrailingBytes)
+    assert bad([0x30, 3, 255, 255, 97]) == .Some(.Truncated)
+}
+
+test "3.1 a bad CONNECT is refused" {
+    assert bad([0x10, 12, 0, 4, 77, 81, 84, 83, 4, 2, 0, 0, 0, 0]) == .Some(.BadProtocolName)
+    assert bad([0x10, 12, 0, 4, 77, 81, 84, 84, 5, 2, 0, 0, 0, 0]) == .Some(.BadProtocolLevel { level: 5 })
+    for flags in [3u8, 10, 34, 30, 66] {
+        assert bad([0x10, 12, 0, 4, 77, 81, 84, 84, 4, flags, 0, 0, 0, 0]) == .Some(.BadConnectFlags { flags })
+    }
+    assert bad([0x10, 12, 0, 4, 77, 81, 84, 84, 4, 0, 0, 0, 0, 0]) == .Some(.EmptyClientId)
+}
+
+test "3.2.2 a bad CONNACK is refused" {
+    assert bad([0x20, 2, 2, 0]) == .Some(.BadConnAck)
+    assert bad([0x20, 2, 0, 6]) == .Some(.BadConnAck)
+    assert bad([0x20, 2, 1, 1]) == .Some(.BadConnAck)
+}
+
+test "3.3 a bad PUBLISH is refused" {
+    assert bad([0x36, 5, 0, 1, 97, 0, 1]) == .Some(.BadQos)
+    assert bad([0x38, 3, 0, 1, 97]) == .Some(.DupOnQos0)
+    assert bad([0x30, 3, 0, 1, '#']) == .Some(.BadTopic)
+    assert bad([0x30, 2, 0, 0]) == .Some(.BadTopic)
+    assert bad([0x30, 3, 0, 1, 0]) == .Some(.BadString)
+    // A UTF-16 surrogate, U+D800 (1.5.3).
+    assert bad([0x30, 5, 0, 3, 0xED, 0xA0, 0x80]) == .Some(.BadString)
+}
+
+test "3.8 to 3.10 bad lists are refused" {
+    assert bad([0x82, 2, 0, 1]) == .Some(.EmptyList)
+    assert bad([0xA2, 2, 0, 1]) == .Some(.EmptyList)
+    assert bad([0x90, 2, 0, 1]) == .Some(.EmptyList)
+    assert bad([0x82, 6, 0, 1, 0, 1, 97, 3]) == .Some(.BadQos)
+    assert bad([0x82, 7, 0, 1, 0, 2, 97, '#', 0]) == .Some(.BadFilter)
+    assert bad([0x90, 3, 0, 1, 3]) == .Some(.BadGrant { code: 3 })
+}
+
+test "4.7 topic names and filters" {
+    for ok in ["a", "/", "a//b", "a b/ü"] { assert skeyti.valid_topic(ok) && skeyti.valid_filter(ok) }
+    for no in ["", "a\0"] { assert !skeyti.valid_topic(no) && !skeyti.valid_filter(no) }
+    for f in ["#", "+", "a/#", "/#", "+/+", "a/+/b", "+/a/#"] { assert skeyti.valid_filter(f) && !skeyti.valid_topic(f) }
+    for f in ["a#", "a/#/b", "#/", "a+", "+a", "a/+b/c", "##", "++", "a/b+/c"] { assert !skeyti.valid_filter(f) }
+}
+
+test "what cannot be encoded is a typed error and writes nothing" {
+    let long = ""
+    for _ in 0..65536 { long.push("x") }
+    assert refuse(.Publish(skeyti.Publish { topic: "a/+", payload: [] })) == .Some(.InvalidTopic)
+    assert refuse(.Publish(skeyti.Publish { topic: long.clone(), payload: [] })) == .Some(.FieldTooLong { size: 65536 })
+    assert refuse(.Connect(skeyti.Connect { client_id: "", clean_session: false })) == .Some(.NoClientId)
+    assert refuse(.Connect(skeyti.Connect { client_id: "a", password: .Some([1]) })) == .Some(.PasswordAlone)
+    assert refuse(.Connect(skeyti.Connect { client_id: "a\0" })) == .Some(.NulInString)
+    assert refuse(.Subscribe { id: 1, filters: [] }) == .Some(.NothingListed)
+    assert refuse(.Unsubscribe { id: 1, filters: ["a#"] }) == .Some(.InvalidFilter)
+    let huge = Vec.filled(268435453, 0u8)
+    assert refuse(.Publish(skeyti.Publish { topic: "a", payload: move huge })) == .Some(.PacketTooLarge { size: 268435456 })
+}
+
+test "an oversized packet is refused from its length field alone" {
+    // 268435455 bytes announced, none of them sent.
+    let why: Option<skeyti.DecodeError> = try { let _ = skeyti.decode([0x30u8, 255, 255, 255, 127], 1024)?; .None } catch { e => .Some(e) }
+    assert why == .Some(.TooLarge { size: 268435460, limit: 1024 })
+    // The limit counts the header: 4 bytes fit in 4 and not in 3.
+    assert skeyti.decode([0x40u8, 2, 0, 1], 4)? == .Got { packet: .PubAck(1), used: 4 }
+    let over: Option<skeyti.DecodeError> = try { let _ = skeyti.decode([0x40u8, 2], 3)?; .None } catch { e => .Some(e) }
+    assert over == .Some(.TooLarge { size: 4, limit: 3 })
+}
+
+test "no payload, user name or password is ever shown" {
+    let will = skeyti.Will { topic: "w", payload: std.bytes.of_str("secret") }
+    let c = skeyti.Connect { client_id: "me", username: .Some("secret"), password: .Some(std.bytes.of_str("secret")), will: .Some(move will) }
+    let shown = "${skeyti.Packet.Connect(move c)} ${skeyti.Packet.Publish(skeyti.Publish { topic: "t", payload: std.bytes.of_str("secret") })}"
+    assert !shown.contains("secret")
+    // 115 is the first byte of "secret": a payload printed as numbers would show it.
+    assert !shown.contains("115")
+    assert shown.contains("6 bytes")
+}
+
+test "every packet round-trips, and every proper prefix needs more" {
+    verify.property(seed: 11, trials: 1500) { mut t =>
+        let p = gen_packet(mut t)
+        let b = wire(p)
+        let ok = same(p, b)
+        // Every cut for small packets; for long payloads the first 64 and the last.
+        for i in 0..b.len() {
+            if i < 64 || i + 1 == b.len() {
+                let more = try { skeyti.decode(b[..i], BIG)? == .NeedMore } catch { _ => false }
+                if !more { ok = false }
+            }
+        }
+        ok
+    }
+}
+
+/// Whatever `b` holds, decoding answers. If it answers with a packet, that packet is valid: it
+/// encodes to exactly the bytes it was read from, unless the length field was padded.
+fn sound(b: Vec<u8>) -> bool {
+    try {
+        match move skeyti.decode(b, 4096)? {
+            .NeedMore => true,
+            .Got { packet, used } => {
+                let again = wire(packet)
+                used <= b.len() && (again.len() < used || again == b.slice(0, used))
+            },
+        }
+    } catch { _ => true }
+}
+
+test "random bytes never trap" {
+    verify.property(seed: 12, trials: 4000) { mut t => sound(t.bytes(64)) }
+}
+
+test "random bodies behind a valid header never trap" {
+    verify.property(seed: 13, trials: 6000) { mut t =>
+        let body = t.bytes(40)
+        let firsts = [0x10u8, 0x20, 0x30, 0x32, 0x3D, 0x40, 0x50, 0x62, 0x70, 0x82, 0x90, 0xA2, 0xB0, 0xC0, 0xD0, 0xE0]
+        let b: Vec<u8> = [firsts[t.pick(16)], body.len().to_u8()]
+        b.push_bytes(body)
+        sound(b)
+    }
+}
+
+test "damaged packets never trap" {
+    verify.property(seed: 14, trials: 4000) { mut t =>
+        let b = wire(gen_packet(mut t))
+        for _ in 0..t.pick(3) + 1 {
+            let at = t.pick(b.len())
+            b[at] = t.pick(256).to_u8()
+        }
+        sound(b)
+    }
+}

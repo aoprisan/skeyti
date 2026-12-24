@@ -1,0 +1,161 @@
+/// The 14 control packets of MQTT 3.1.1 as values. A state the specification forbids is left
+/// unrepresentable where a type can do it, and is a typed error in `encode` and `decode` elsewhere.
+/// Section numbers refer to the OASIS MQTT 3.1.1 standard.
+namespace skeyti
+
+/// A packet identifier. Never 0 (2.3.1).
+pub type PacketId = u16 where self != 0
+
+/// A quality of service level: 0, 1 or 2 (4.3).
+pub type Qos = u8 where self <= 2
+
+impl Show for PacketId {
+    fn show(x: Self, mut s: str) {
+        let n: u16 = x
+        s.push("$n")
+    }
+}
+
+impl Show for Qos {
+    fn show(x: Self, mut s: str) {
+        let n: u8 = x
+        s.push("$n")
+    }
+}
+
+/// How a PUBLISH travels. QoS 0 has no identifier and no duplicate flag (3.3.1.1, 3.3.2.2), so it
+/// has nowhere to put one.
+@derive(Copy, Eq, Hash, Show)
+pub enum Delivery {
+    AtMostOnce,
+    AtLeastOnce { id: PacketId, dup: bool },
+    ExactlyOnce { id: PacketId, dup: bool },
+}
+
+pub fn Delivery.qos(d: Delivery) -> Qos {
+    match d {
+        .AtMostOnce => 0,
+        .AtLeastOnce { .. } => 1,
+        .ExactlyOnce { .. } => 2,
+    }
+}
+
+/// The message a server publishes for a client that vanished (3.1.2.5).
+@derive(Eq, Hash)
+pub struct Will {
+    pub topic: str,
+    pub payload: Vec<u8>,
+    pub qos: Qos = 0,
+    pub retain: bool = false,
+}
+
+@derive(Eq, Hash)
+pub struct Connect {
+    pub client_id: str,
+    pub clean_session: bool = true,
+    /// Seconds. 0 turns keep-alive off (3.1.2.10).
+    pub keep_alive: u16 = 60,
+    pub will: Option<Will> = .None,
+    pub username: Option<str> = .None,
+    pub password: Option<Vec<u8>> = .None,
+}
+
+/// Why a server refused a connection: return codes 1 to 5 (3.2.2.3).
+@derive(Copy, Eq, Hash, Show)
+pub enum Refusal {
+    ProtocolVersion,
+    ClientId,
+    ServerUnavailable,
+    BadCredentials,
+    NotAuthorized,
+}
+
+/// A refusal never carries session-present (3.2.2.2).
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnAck {
+    Accepted { session_present: bool },
+    Refused { why: Refusal },
+}
+
+@derive(Eq, Hash)
+pub struct Publish {
+    pub topic: str,
+    pub payload: Vec<u8>,
+    pub delivery: Delivery = .AtMostOnce,
+    pub retain: bool = false,
+}
+
+/// One topic filter and the highest QoS wanted for it (3.8.3).
+@derive(Eq, Hash, Show)
+pub struct Subscription {
+    pub filter: str,
+    pub qos: Qos,
+}
+
+/// The server's answer for one filter (3.9.3).
+@derive(Copy, Eq, Hash, Show)
+pub enum Grant {
+    Granted { qos: Qos },
+    Failed,
+}
+
+@derive(Eq, Hash)
+pub enum Packet {
+    Connect { packet: Connect },
+    ConnAck { ack: ConnAck },
+    Publish { packet: Publish },
+    PubAck { id: PacketId },
+    PubRec { id: PacketId },
+    PubRel { id: PacketId },
+    PubComp { id: PacketId },
+    Subscribe { id: PacketId, filters: Vec<Subscription> },
+    SubAck { id: PacketId, grants: Vec<Grant> },
+    Unsubscribe { id: PacketId, filters: Vec<str> },
+    UnsubAck { id: PacketId },
+    PingReq,
+    PingResp,
+    Disconnect,
+}
+
+// Payloads, user names and passwords must never reach a log, so the types that hold them print
+// lengths and flags instead of contents.
+
+impl Show for Will {
+    fn show(x: Self, mut s: str) {
+        s.push("Will { topic: ${x.topic}, payload: ${x.payload.len()} bytes, qos: ${x.qos}, retain: ${x.retain} }")
+    }
+}
+
+impl Show for Connect {
+    fn show(x: Self, mut s: str) {
+        s.push("Connect { client_id: ${x.client_id}, clean_session: ${x.clean_session}, keep_alive: ${x.keep_alive}, will: ${x.will}")
+        s.push(", username: ${x.username.is_some()}, password: ${x.password.is_some()} }")
+    }
+}
+
+impl Show for Publish {
+    fn show(x: Self, mut s: str) {
+        s.push("Publish { topic: ${x.topic}, payload: ${x.payload.len()} bytes, delivery: ${x.delivery}, retain: ${x.retain} }")
+    }
+}
+
+impl Show for Packet {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Connect(p) => s.push("$p"),
+            .ConnAck(a) => s.push("ConnAck { $a }"),
+            .Publish(p) => s.push("$p"),
+            .PubAck(id) => s.push("PubAck { $id }"),
+            .PubRec(id) => s.push("PubRec { $id }"),
+            .PubRel(id) => s.push("PubRel { $id }"),
+            .PubComp(id) => s.push("PubComp { $id }"),
+            .Subscribe { id, filters } => s.push("Subscribe { $id, $filters }"),
+            .SubAck { id, grants } => s.push("SubAck { $id, $grants }"),
+            .Unsubscribe { id, filters } => s.push("Unsubscribe { $id, $filters }"),
+            .UnsubAck(id) => s.push("UnsubAck { $id }"),
+            .PingReq => s.push("PingReq"),
+            .PingResp => s.push("PingResp"),
+            .Disconnect => s.push("Disconnect"),
+        }
+    }
+}
