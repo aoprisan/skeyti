@@ -1,0 +1,23 @@
+export PATH := env_var('HOME') + "/.blood/bin:" + env_var('PATH')
+
+default: ci
+
+# Install the pinned compiler
+setup:
+    curl -fsSLo /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+    sh /tmp/blood-install.sh --version 0.0.22
+
+check:
+    blood check
+
+test *args:
+    blood test {{args}}
+
+ci: check test
+
+lint:
+    blood lint
+
+# Against a local Mosquitto on 127.0.0.1
+interop:
+    interop/run.sh

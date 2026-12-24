@@ -1,0 +1,14 @@
+# Plan
+
+Milestones 1 to 6 are done. Of 7, the README and the examples are done; the tag waits for a review.
+
+1. **Codec.** Done: `packet.blood`, `codec.blood`, ADR 0001.
+2. **Incremental decoder.** Done: `decoder.blood`, ADR 0002.
+3. **Session.** Done: `session.blood`, ADR 0003.
+4. **Model.** Done: `model_tests.blood` drives the real session. It found the problem in ADR 0004.
+5. **Connection.** Done: `client.blood`, ADR 0005, on the simulated network.
+6. **Interop.** Done: `just interop`, against Mosquitto on 127.0.0.1 only. Ask before contacting any public broker.
+7. **Release.** Open: review, then tag `v0.1.0`.
+
+Later, each its own decision: session state on disk, TLS, MQTT 5, WebSocket transport, Sparkplug B.
+Out of scope: a broker.

@@ -1,0 +1,571 @@
+/// One MQTT session as a pure state machine: identifiers, the QoS handshakes, keep-alive, and what
+/// happens to unfinished messages when a connection is lost. It does no I/O and has no clock: the
+/// caller passes the time in, in nanoseconds on any clock that never goes back.
+///
+/// The caller moves packets both ways: whatever `take_packet` gives goes to the server, whatever
+/// the server sends goes to `receive`, and `take_event` says what the application should know.
+namespace skeyti
+
+/// How many QoS 1 and 2 publishes may wait for their acknowledgement at once.
+pub type Window = u16 where self >= 1 && self <= 1024
+
+/// SUBSCRIBE and UNSUBSCRIBE requests that may wait for their answer at once.
+pub const MAX_REQUESTS: u64 = 64
+
+/// Packets that may wait to be written before a QoS 0 publish is refused.
+pub const MAX_OUTBOX: u64 = 1024
+
+pub const SECOND: u64 = 1000000000
+
+@derive(Eq, Hash)
+pub struct Options {
+    /// Sent on every connection. `clean_session: false` keeps unfinished messages across reconnects.
+    pub connect: Connect,
+    pub window: Window = 20,
+    /// QoS 1 and 2 publishes held while offline or while the window is full.
+    pub max_queue: u64 = 1000,
+    /// How long the server may take to answer CONNECT and PINGREQ, in nanoseconds.
+    pub reply_timeout: u64 = 10000000000,
+}
+
+@derive(Eq, Hash)
+pub struct Message {
+    pub topic: str,
+    pub payload: Vec<u8>,
+    pub qos: Qos = 0,
+    pub retain: bool = false,
+}
+
+impl Show for Message {
+    fn show(x: Self, mut s: str) {
+        s.push("Message { topic: ${x.topic}, payload: ${x.payload.len()} bytes, qos: ${x.qos}, retain: ${x.retain} }")
+    }
+}
+
+/// Names one `publish`, `subscribe` or `unsubscribe` call in the events that answer it.
+@derive(Copy, Eq, Hash, Show)
+pub struct Ticket { priv n: u64 }
+
+/// How a QoS 1 or 2 publish ended.
+@derive(Copy, Eq, Hash, Show)
+pub enum Outcome {
+    /// The server took responsibility for it. That says nothing about subscribers.
+    Acknowledged,
+    /// It was sent, and the session ended, or may have, before the acknowledgement came. The server may have
+    /// published it or not, and nothing can tell. Publishing it again may deliver it twice.
+    Unknown,
+    /// It never left the queue.
+    NotSent,
+}
+
+/// Why a connection ended.
+@derive(Copy, Eq)
+pub enum Down {
+    /// The application asked.
+    Asked,
+    /// The server closed the connection.
+    ServerClosed,
+    /// The network failed, or the connection could not be made.
+    Network { kind: std.sys.IoKind },
+    /// No answer to the dial, to CONNECT or to PINGREQ in time.
+    NoReply,
+    Refused { why: Refusal },
+    /// The server sent bytes that are not MQTT 3.1.1.
+    Malformed { error: DecodeError },
+    /// The server sent a packet it may not send at that point.
+    Protocol { error: ProtocolError },
+}
+
+impl Hash for Down {
+    fn hash(x: Self) -> u64 {
+        match x {
+            .Asked => 0, .ServerClosed => 1, .Network(_) => 2, .NoReply => 3,
+            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6,
+        }
+    }
+}
+
+impl Show for Down {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Asked => s.push("Asked"),
+            .ServerClosed => s.push("ServerClosed"),
+            .Network(kind) => s.push("Network { ${kind.message()} }"),
+            .NoReply => s.push("NoReply"),
+            .Refused(why) => s.push("Refused { $why }"),
+            .Malformed(error) => s.push("Malformed { $error }"),
+            .Protocol(error) => s.push("Protocol { $error }"),
+        }
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub enum Event {
+    /// The server accepted the connection. Without `session_present` it holds no subscriptions for
+    /// this client: subscribe again.
+    Connected { session_present: bool },
+    /// The connection is gone, or an attempt to make one failed.
+    Disconnected { why: Down },
+    /// A message from the server. `dup` on QoS 1 means it may have been delivered before; QoS 2 is
+    /// delivered once within a session.
+    Received { message: Message, dup: bool },
+    /// The end of a QoS 1 or 2 publish. A QoS 0 publish has no event: nobody learns what became of it.
+    Published { ticket: Ticket, outcome: Outcome },
+    /// One grant per filter, in the order asked. A grant can be `Failed`.
+    Subscribed { ticket: Ticket, grants: Vec<Grant> },
+    Unsubscribed { ticket: Ticket },
+    /// The connection ended before a subscribe or unsubscribe was answered. It may have taken effect.
+    RequestLost { ticket: Ticket },
+}
+
+@derive(Copy, Eq, Show)
+pub enum PublishError {
+    /// QoS 0 is never queued, so it needs a connection.
+    Offline,
+    /// The offline queue, or for QoS 0 the outbox, is full.
+    QueueFull,
+    Invalid { error: EncodeError },
+}
+
+@derive(Copy, Eq, Show)
+pub enum RequestError {
+    /// Subscriptions are not queued: ask again after `Event.Connected`.
+    Offline,
+    TooManyRequests,
+    Invalid { error: EncodeError },
+}
+
+/// Something the server may not do. The connection has to be closed (4.8).
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    /// A packet only a client sends, or one out of place around CONNACK.
+    Unexpected,
+    /// Session-present after a clean-session CONNECT (3.2.2.2).
+    UnexpectedSession,
+    /// An acknowledgement that does not fit the QoS or the stage of the publish it names.
+    WrongAck { id: PacketId },
+    /// A SUBACK with fewer or more codes than filters asked for (3.8.4).
+    WrongGrantCount { id: PacketId },
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Phase {
+    Offline,
+    /// `asked` once CONNECT was handed out.
+    Connecting { since: u64, asked: bool },
+    Online,
+}
+
+/// Where a publish stands: PUBLISH sent, or for QoS 2, PUBREC received and PUBREL sent.
+@derive(Copy, Eq, Hash)
+priv enum Stage { Sent, Released }
+
+@derive(Eq, Hash)
+priv struct Outgoing {
+    ticket: Ticket,
+    id: PacketId,
+    stage: Stage,
+    /// Emptied once released: from there on only the identifier matters (4.3.3).
+    message: Message,
+}
+
+@derive(Eq, Hash)
+priv struct Queued { ticket: Ticket, message: Message }
+
+@derive(Copy, Eq, Hash)
+priv enum Asked { Subscribe { filters: u64 }, Unsubscribe }
+
+@derive(Copy, Eq, Hash)
+priv struct Request { ticket: Ticket, id: PacketId, asked: Asked }
+
+/// A QoS 2 identifier delivered and not released yet. `stale` means it may belong to a session the
+/// server no longer has.
+@derive(Copy, Eq, Hash)
+priv struct Held { id: PacketId, stale: bool }
+
+@derive(Eq, Hash)
+pub struct Session {
+    priv options: Options,
+    priv phase: Phase,
+    priv next_ticket: u64,
+    priv next_id: u16,
+    /// QoS 1 and 2 publishes whose `Event.Published` was not taken yet.
+    priv open: u64,
+    /// Sent and unacknowledged, in the order first sent. At most `options.window`.
+    priv outgoing: Vec<Outgoing>,
+    /// Not sent yet, in order. At most `options.max_queue`.
+    priv queue: Fifo<Queued>,
+    /// QoS 2 identifiers delivered and not released by the server yet (4.3.3). At most 65535.
+    priv incoming: Vec<Held>,
+    priv requests: Vec<Request>,
+    priv outbox: Fifo<Packet>,
+    priv events: Fifo<Event>,
+    priv last_sent: u64,
+    priv last_received: u64,
+    priv ping_since: Option<u64>,
+    /// A CONNECT went out and no CONNACK came back. The server may have started a new session for it,
+    /// and the next `session_present` would then speak of that one, not of ours.
+    priv in_doubt: bool,
+}
+
+/// Fails when `options.connect` cannot be sent.
+pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
+    let connect = Packet.Connect(options.connect.clone())
+    check_packet(connect)?
+    Session {
+        options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
+        outgoing: [], queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
+        last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false,
+    }
+}
+
+pub fn Session.is_online(s: Session) -> bool { s.phase is .Online }
+
+/// QoS 1 and 2 publishes whose outcome `take_event` has not given yet.
+pub fn Session.unfinished(s: Session) -> u64 { s.open }
+
+/// Packets waiting in `take_packet`.
+pub fn Session.backlog(s: Session) -> u64 { s.outbox.len() }
+
+/// The next packet to write. `now` counts as the moment it is sent.
+pub fn Session.take_packet(mut s: Session, now: u64) -> Option<Packet> {
+    if s.outbox.is_empty() { return .None }
+    if s.phase is .Connecting { since, asked: false } { s.phase = .Connecting { since, asked: true } }
+    s.last_sent = now
+    s.outbox.pop()
+}
+
+/// Whether `take_event` has something to give.
+pub fn Session.has_event(s: Session) -> bool { !s.events.is_empty() }
+
+pub fn Session.take_event(mut s: Session) -> Option<Event> {
+    let e = s.events.pop()
+    if e is .Some(.Published { .. }) { s.open = s.open - 1 }
+    e
+}
+
+priv fn Session.new_ticket(mut s: Session) -> Ticket {
+    let t = Ticket { n: s.next_ticket }
+    s.next_ticket = s.next_ticket + 1
+    t
+}
+
+/// An identifier no unfinished exchange uses (2.3.1). There is always one: the window and
+/// `MAX_REQUESTS` together stay far below 65535.
+priv fn Session.new_id(mut s: Session) -> PacketId {
+    loop {
+        let n = s.next_id
+        s.next_id = if n == 65535 { 1 } else { n + 1 }
+        if PacketId.check(n) is .Some(id) {
+            let used = s.outgoing.find_index { o => o.id == id }.is_some() || s.requests.find_index { r => r.id == id }.is_some()
+            if !used { return id }
+        }
+        continue()
+    }
+}
+
+priv fn publish_packet(o: Outgoing, dup: bool) -> Packet {
+    let id = o.id
+    let delivery: Delivery = if o.message.qos == 1 { .AtLeastOnce { id, dup } } else { .ExactlyOnce { id, dup } }
+    .Publish(Publish { topic: o.message.topic.clone(), payload: o.message.payload.clone(), delivery, retain: o.message.retain })
+}
+
+/// Moves queued publishes into the window, oldest first.
+priv fn Session.fill_window(mut s: Session) {
+    while s.phase is .Online && !s.queue.is_empty() && s.outgoing.len() < s.options.window.to_u64() {
+        let .Some(q) = s.queue.pop() else { return }
+        let Queued { ticket, message } = move q
+        let o = Outgoing { ticket, id: s.new_id(), stage: .Sent, message }
+        s.outbox.push(publish_packet(o, false))
+        s.outgoing.push(move o)
+    }
+}
+
+/// Publishes `m`. QoS 1 and 2 are queued when there is no connection or no room in the window, and
+/// end with exactly one `Event.Published` for the ticket. QoS 0 is sent at once or refused.
+pub fn Session.publish(mut s: Session, m: Message) -> Ticket fails { PublishError } {
+    let size = try { topic_size(m.topic)? + 2 + m.payload.len() } catch { error => fail PublishError.Invalid { error } }
+    if size > MAX_REMAINING { fail PublishError.Invalid { error: .PacketTooLarge { size } } }
+    if m.qos == 0 {
+        if !s.is_online() { fail PublishError.Offline }
+        if s.outbox.len() >= MAX_OUTBOX { fail PublishError.QueueFull }
+        s.outbox.push(.Publish(Publish { topic: m.topic.clone(), payload: m.payload.clone(), retain: m.retain }))
+        return s.new_ticket()
+    }
+    let direct = s.is_online() && s.queue.is_empty() && s.outgoing.len() < s.options.window.to_u64()
+    if !direct && s.queue.len() >= s.options.max_queue { fail PublishError.QueueFull }
+    let ticket = s.new_ticket()
+    s.open = s.open + 1
+    s.queue.push(Queued { ticket, message: m.clone() })
+    s.fill_window()
+    ticket
+}
+
+priv fn Session.check_request(s: Session, p: Packet) fails { RequestError } {
+    if !s.is_online() { fail RequestError.Offline }
+    if s.requests.len() >= MAX_REQUESTS { fail RequestError.TooManyRequests }
+    try { check_packet(p)? } catch { error => fail RequestError.Invalid { error } }
+}
+
+/// Asks for `filters`. Ends with `Event.Subscribed`, or `Event.RequestLost`.
+pub fn Session.subscribe(mut s: Session, filters: Vec<Subscription>) -> Ticket fails { RequestError } {
+    let probe = Packet.Subscribe { id: 1, filters: filters.clone() }
+    s.check_request(probe)?
+    let id = s.new_id()
+    let ticket = s.new_ticket()
+    s.requests.push(Request { ticket, id, asked: .Subscribe(filters.len()) })
+    s.outbox.push(.Subscribe { id, filters: filters.clone() })
+    ticket
+}
+
+/// Drops `filters`. Ends with `Event.Unsubscribed`, or `Event.RequestLost`.
+pub fn Session.unsubscribe(mut s: Session, filters: Vec<str>) -> Ticket fails { RequestError } {
+    let probe = Packet.Unsubscribe { id: 1, filters: filters.clone() }
+    s.check_request(probe)?
+    let id = s.new_id()
+    let ticket = s.new_ticket()
+    s.requests.push(Request { ticket, id, asked: .Unsubscribe })
+    s.outbox.push(.Unsubscribe { id, filters: filters.clone() })
+    ticket
+}
+
+/// A new transport connection is open: CONNECT goes first (3.1), and nothing else until CONNACK.
+pub fn Session.connected(mut s: Session, now: u64) {
+    s.outbox.clear()
+    s.outbox.push(.Connect(s.options.connect.clone()))
+    s.phase = .Connecting { since: now, asked: false }
+    s.last_sent = now
+    s.last_received = now
+    s.ping_since = .None
+}
+
+/// Reports every publish in `outgoing` that `gone` picks as `Unknown`, and forgets it.
+priv fn Session.lose(mut s: Session, gone: (Outgoing) -> bool) {
+    let kept: Vec<Outgoing> = []
+    for o in move std.mem.take(mut s.outgoing) {
+        if gone(o) {
+            s.events.push(.Published { ticket: o.ticket, outcome: .Unknown })
+        } else {
+            kept.push(move o)
+        }
+    }
+    s.outgoing = move kept
+}
+
+/// The transport connection ended, or could not be made. With `clean_session` the session ends with
+/// it (3.1.2.4), so unfinished publishes are reported as `Unknown`. Queued ones stay queued.
+pub fn Session.disconnected(mut s: Session, why: Down) {
+    // A refusal is an answer too: it starts no session.
+    if s.phase is .Connecting { asked: true, .. } && !(why is .Refused(_)) { s.in_doubt = true }
+    s.phase = .Offline
+    s.outbox.clear()
+    s.ping_since = .None
+    s.events.push(.Disconnected(why))
+    for r in move std.mem.take(mut s.requests) { s.events.push(.RequestLost(r.ticket)) }
+    if s.options.connect.clean_session {
+        s.incoming.clear()
+        s.lose { _ => true }
+    }
+}
+
+/// Sends DISCONNECT, which also makes the server drop the will (3.14).
+pub fn Session.disconnect(mut s: Session) {
+    if s.is_online() { s.outbox.push(.Disconnect) }
+}
+
+/// Gives up: every publish still open gets its outcome, `Unknown` when it was sent.
+pub fn Session.finish(mut s: Session) {
+    s.lose { _ => true }
+    loop {
+        let .Some(q) = s.queue.pop() else { return }
+        s.events.push(.Published { ticket: q.ticket, outcome: .NotSent })
+        continue()
+    }
+}
+
+priv fn Session.accepted(mut s: Session, session_present: bool) fails { ProtocolError } {
+    if session_present && s.options.connect.clean_session { fail ProtocolError.UnexpectedSession }
+    s.phase = .Online
+    s.events.push(.Connected(session_present))
+    if !session_present {
+        // The server forgot which QoS 2 identifiers it had seen. Sending those publishes again could
+        // deliver them twice, so they end here. QoS 1 may arrive twice and is sent again.
+        s.incoming.clear()
+        s.lose { o => o.message.qos == 2 }
+    } else if s.in_doubt {
+        // The session may be a new one that never saw our identifiers: same rule. In case it is the
+        // old one after all, PUBREL frees them there.
+        for o in s.outgoing { if o.message.qos == 2 { s.outbox.push(.PubRel(o.id)) } }
+        s.lose { o => o.message.qos == 2 }
+        for h in mut s.incoming { h.stale = true }
+    }
+    s.in_doubt = false
+    // Unfinished publishes go out again with their identifiers, in their first order (4.4, 4.6).
+    for i in 0..s.outgoing.len() {
+        let again: Packet = match s.outgoing[i].stage {
+            .Sent => publish_packet(s.outgoing[i], true),
+            .Released => .PubRel(s.outgoing[i].id),
+        }
+        s.outbox.push(move again)
+    }
+    s.fill_window()
+}
+
+priv fn Session.find(s: Session, id: PacketId) -> Option<u64> { s.outgoing.find_index { o => o.id == id } }
+
+priv fn Session.acknowledged(mut s: Session, at: u64) {
+    let ticket = s.outgoing[at].ticket
+    let id = s.outgoing[at].id
+    s.outgoing.retain { o => o.id != id }
+    s.events.push(.Published { ticket, outcome: .Acknowledged })
+    s.fill_window()
+}
+
+priv fn Session.answered(mut s: Session, id: PacketId, grants: Option<Vec<Grant>>) fails { ProtocolError } {
+    let .Some(at) = s.requests.find_index { r => r.id == id } else { return }
+    let r = s.requests[at]
+    match (r.asked, grants) {
+        (.Subscribe(filters), .Some(g)) => {
+            if g.len() != filters { fail ProtocolError.WrongGrantCount { id } }
+            s.events.push(.Subscribed { ticket: r.ticket, grants: g.clone() })
+        },
+        (.Unsubscribe, .None) => s.events.push(.Unsubscribed(r.ticket)),
+        _ => fail ProtocolError.WrongAck { id },
+    }
+    s.requests.retain { q => q.id != id }
+}
+
+priv fn Session.delivered(mut s: Session, move p: Publish) {
+    let Publish { topic, payload, delivery, retain } = move p
+    let dup = match delivery {
+        .AtMostOnce => false,
+        .AtLeastOnce { id, dup } => { s.outbox.push(.PubAck(id)); dup },
+        .ExactlyOnce { id, dup } => {
+            s.outbox.push(.PubRec(id))
+            // Seen and not released: the same message again, whatever its duplicate flag says. Only a
+            // stale identifier without the flag, which every resend must carry (3.3.1.1), is new.
+            let again = s.incoming.find_index { h => h.id == id && (dup || !h.stale) }
+            if again.is_some() { return }
+            s.incoming.retain { h => h.id != id }
+            s.incoming.push(Held { id, stale: false })
+            dup
+        },
+    }
+    s.events.push(.Received { message: Message { topic, payload, qos: delivery.qos(), retain }, dup })
+}
+
+/// Takes one packet from the server. After a failure, close the connection and pass the failure to
+/// `disconnected`. An acknowledgement for an identifier that is not in use is ignored.
+pub fn Session.receive(mut s: Session, move p: Packet, now: u64) fails { Down } {
+    s.last_received = now
+    if s.phase is .Connecting { .. } && p is .ConnAck(.Refused(why)) { fail Down.Refused { why } }
+    try { s.handle(move p)? } catch { error => fail Down.Protocol { error } }
+}
+
+priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
+    if s.phase is .Connecting { .. } {
+        // The first packet from the server is CONNACK (3.2).
+        if p is .ConnAck(.Accepted(session_present)) { return s.accepted(session_present)? }
+        fail ProtocolError.Unexpected
+    }
+    if !s.is_online() { fail ProtocolError.Unexpected }
+    match move p {
+        .Publish(m) => s.delivered(move m),
+        .PubAck(id) => {
+            let .Some(at) = s.find(id) else { return }
+            if s.outgoing[at].message.qos != 1 { fail ProtocolError.WrongAck { id } }
+            s.acknowledged(at)
+        },
+        .PubRec(id) => {
+            if s.find(id) is .Some(at) {
+                if s.outgoing[at].message.qos != 2 { fail ProtocolError.WrongAck { id } }
+                s.outgoing[at].stage = .Released
+                s.outgoing[at].message.payload = []
+            }
+            // Answered even when unknown, or the server would hold the identifier for good.
+            s.outbox.push(.PubRel(id))
+        },
+        .PubComp(id) => {
+            let .Some(at) = s.find(id) else { return }
+            if !(s.outgoing[at].stage is .Released) { fail ProtocolError.WrongAck { id } }
+            s.acknowledged(at)
+        },
+        .PubRel(id) => {
+            s.incoming.retain { h => h.id != id }
+            s.outbox.push(.PubComp(id))
+        },
+        .SubAck { id, grants } => s.answered(id, .Some(move grants))?,
+        .UnsubAck(id) => s.answered(id, .None)?,
+        .PingResp => { s.ping_since = .None },
+        .Connect(_) | .ConnAck(_) | .Subscribe { .. } | .Unsubscribe { .. } | .PingReq | .Disconnect => fail ProtocolError.Unexpected,
+    }
+}
+
+/// Three quarters of the keep-alive, so that the ping is on the wire before the server's time is up.
+priv fn Session.ping_after(s: Session) -> u64 { s.options.connect.keep_alive.to_u64() * SECOND / 4 * 3 }
+
+/// When `tick` has something to do next, if ever.
+pub fn Session.deadline(s: Session) -> Option<u64> {
+    match s.phase {
+        .Offline => .None,
+        .Connecting { since, .. } => .Some(since + s.options.reply_timeout),
+        .Online => if s.ping_since is .Some(t) {
+            // Anything that arrives shows that the server is there, not only PINGRESP.
+            .Some(std.num.max(t, s.last_received) + s.options.reply_timeout)
+        } else if s.options.connect.keep_alive == 0 {
+            .None
+        } else {
+            .Some(std.num.min(s.last_sent, s.last_received) + s.ping_after())
+        },
+    }
+}
+
+/// Whether an unanswered PINGREQ is out.
+pub fn Session.awaits_ping(s: Session) -> bool { s.ping_since.is_some() }
+
+/// Runs the timers. Take in what already arrived first, or a late caller blames the server. Fails `Down.NoReply` when the server did not answer in time: close the connection
+/// and pass that to `disconnected`. A ping goes out when either direction was silent for a while, so
+/// a dead connection is noticed even by a client that only publishes at QoS 0 (3.1.2.10).
+pub fn Session.tick(mut s: Session, now: u64) fails { Down } {
+    let .Some(at) = s.deadline() else { return }
+    if now < at { return }
+    if s.phase is .Connecting { .. } || s.ping_since.is_some() { fail Down.NoReply }
+    s.outbox.push(.PingReq)
+    s.ping_since = .Some(now)
+}
+
+/// A first-in, first-out queue that can be compared and hashed, which `std.VecDeque` cannot be in
+/// Blood 0.0.22. The model checker needs both to recognise a session state it has seen.
+priv struct Fifo<T> { items: std.VecDeque<T> }
+
+priv fn Fifo.new<T>() -> Fifo<T> { Fifo { items: std.VecDeque.new() } }
+priv fn Fifo.len<T>(f: Fifo<T>) -> u64 { f.items.len() }
+priv fn Fifo.is_empty<T>(f: Fifo<T>) -> bool { f.items.is_empty() }
+priv fn Fifo.push<T>(mut f: Fifo<T>, move x: T) { f.items.push_back(move x) }
+priv fn Fifo.pop<T>(mut f: Fifo<T>) -> Option<T> { f.items.pop_front() }
+priv fn Fifo.clear<T>(mut f: Fifo<T>) { f.items.clear() }
+
+impl<T: Eq> Eq for Fifo<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.items.len() != b.items.len() { return false }
+        for i in 0..a.items.len() {
+            let .Some(x) = a.items.get(i) else { return false }
+            let .Some(y) = b.items.get(i) else { return false }
+            if !same_item<T>(x, y) { return false }
+        }
+        true
+    }
+}
+
+impl<T: Hash> Hash for Fifo<T> {
+    fn hash(f: Self) -> u64 {
+        let h: u64 = f.items.len()
+        for i in 0..f.items.len() {
+            if f.items.get(i) is .Some(x) { h = Hash.hash((h, hash_item<T>(x))) }
+        }
+        h
+    }
+}
+
+priv fn same_item<T: Eq>(a: T, b: T) -> bool { a == b }
+priv fn hash_item<T: Hash>(x: T) -> u64 { Hash.hash(x) }

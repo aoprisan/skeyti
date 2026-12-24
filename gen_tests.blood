@@ -1,0 +1,101 @@
+/// Random packets for the property tests, shared by every test file. Everything drawn here is valid.
+namespace skeyti.tests
+
+fn gen_level(mut t: std.Tape) -> str {
+    let words = ["", "a", "sport", "Þór", "$$SYS", "x y"]
+    words[t.pick(words.len())].clone()
+}
+
+fn gen_topic(mut t: std.Tape) -> str {
+    let s = "t"
+    for _ in 0..t.pick(4) {
+        s.push("/")
+        s.push(gen_level(mut t))
+    }
+    s
+}
+
+fn gen_filter(mut t: std.Tape) -> str {
+    let s = if t.bool() { "+" } else { "t" }
+    for _ in 0..t.pick(4) {
+        s.push("/")
+        if t.pick(3) == 0 { s.push("+") } else { s.push(gen_level(mut t)) }
+    }
+    if t.pick(3) == 0 { s.push("/#") }
+    s
+}
+
+fn gen_id(mut t: std.Tape) -> skeyti.PacketId { skeyti.PacketId((t.pick(65535) + 1).to_u16()) }
+
+fn gen_qos(mut t: std.Tape) -> skeyti.Qos { skeyti.Qos(t.pick(3).to_u8()) }
+
+fn gen_publish(mut t: std.Tape) -> skeyti.Publish {
+    let delivery: skeyti.Delivery = match t.pick(3) {
+        0 => .AtMostOnce,
+        1 => .AtLeastOnce { id: gen_id(mut t), dup: t.bool() },
+        _ => .ExactlyOnce { id: gen_id(mut t), dup: t.bool() },
+    }
+    skeyti.Publish { topic: gen_topic(mut t), payload: t.bytes(300), delivery, retain: t.bool() }
+}
+
+fn gen_connect(mut t: std.Tape) -> skeyti.Connect {
+    let clean_session = t.bool()
+    let client_id: str = if clean_session && t.bool() { "" } else { "client-7" }
+    let will: Option<skeyti.Will> = if t.bool() {
+        .Some(skeyti.Will { topic: gen_topic(mut t), payload: t.bytes(20), qos: gen_qos(mut t), retain: t.bool() })
+    } else {
+        .None
+    }
+    let username: Option<str> = .None
+    let password: Option<Vec<u8>> = .None
+    if t.bool() {
+        username = .Some(gen_level(mut t))
+        if t.bool() { password = .Some(t.bytes(20)) }
+    }
+    skeyti.Connect { client_id, clean_session, keep_alive: t.pick(65536).to_u16(), will, username, password }
+}
+
+fn gen_packet(mut t: std.Tape) -> skeyti.Packet {
+    match t.pick(14) {
+        0 => .PingReq,
+        1 => .PingResp,
+        2 => .Disconnect,
+        3 => .PubAck(gen_id(mut t)),
+        4 => .PubRec(gen_id(mut t)),
+        5 => .PubRel(gen_id(mut t)),
+        6 => .PubComp(gen_id(mut t)),
+        7 => .UnsubAck(gen_id(mut t)),
+        8 => match t.pick(3) {
+            0 => .ConnAck(.Accepted(false)),
+            1 => .ConnAck(.Accepted(true)),
+            _ => {
+                let all: [skeyti.Refusal; 5] = [.ProtocolVersion, .ClientId, .ServerUnavailable, .BadCredentials, .NotAuthorized]
+                .ConnAck(.Refused(all[t.pick(5)]))
+            },
+        },
+        9 => {
+            let filters: Vec<skeyti.Subscription> = []
+            for _ in 0..t.pick(4) + 1 { filters.push(skeyti.Subscription { filter: gen_filter(mut t), qos: gen_qos(mut t) }) }
+            .Subscribe { id: gen_id(mut t), filters }
+        },
+        10 => {
+            let filters: Vec<str> = []
+            for _ in 0..t.pick(4) + 1 { filters.push(gen_filter(mut t)) }
+            .Unsubscribe { id: gen_id(mut t), filters }
+        },
+        11 => {
+            let grants: Vec<skeyti.Grant> = []
+            for _ in 0..t.pick(4) + 1 { grants.push(if t.pick(4) == 0 { .Failed } else { .Granted(gen_qos(mut t)) }) }
+            .SubAck { id: gen_id(mut t), grants }
+        },
+        12 => .Connect(gen_connect(mut t)),
+        _ => .Publish(gen_publish(mut t)),
+    }
+}
+
+/// The bytes of a packet that must encode.
+fn wire(p: skeyti.Packet) -> Vec<u8> {
+    let out: Vec<u8> = []
+    try { skeyti.encode(mut out, p)? } catch { e => assert "$e" == "no error" }
+    out
+}

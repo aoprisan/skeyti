@@ -1,0 +1,346 @@
+/// The thin shell around the codec and the session: one TCP connection, one readiness queue, no
+/// threads. Everything happens inside `next` and `close`, on the caller's thread.
+namespace skeyti
+
+/// Waits between attempts to connect, in nanoseconds: `first`, then twice as long each time up to
+/// `max`, each shortened at random by up to half so that many clients don't return at once.
+@derive(Copy, Eq, Show)
+pub struct Backoff {
+    pub first: u64 = 500000000,
+    pub max: u64 = 60000000000,
+}
+
+pub struct ClientOptions {
+    pub session: Options,
+    /// The largest packet to accept from the server, header included.
+    pub max_packet: u64 = 1048576,
+    /// How long a TCP connection may take to open, in nanoseconds.
+    pub dial_timeout: u64 = 10000000000,
+    pub backoff: Backoff = Backoff {},
+}
+
+/// Above this many unwritten bytes nothing more is encoded and nothing more is read, so a server
+/// that sends without reading cannot make the client's buffers grow.
+priv const OUT_HIGH: u64 = 65536
+
+priv const READ_SIZE: u64 = 16384
+
+/// How long `close` waits for the server to take DISCONNECT and hang up.
+priv const LINGER: u64 = 1000000000
+
+@derive(Copy, Eq)
+priv enum Link {
+    Waiting { until: u64 },
+    Dialing { since: u64 },
+    Open,
+    /// The server refused for a reason that trying again won't change.
+    Stopped,
+}
+
+/// A client that keeps itself connected. Linear: end it with `close`.
+pub linear struct Client {
+    priv session: Session,
+    priv decoder: Decoder,
+    priv address: std.sys.SocketAddr,
+    priv max_packet: u64,
+    priv dial_timeout: u64,
+    priv backoff: Backoff,
+    priv poller: std.sys.Poller,
+    priv ready: Vec<std.sys.PollEvent>,
+    priv link: Link,
+    priv fd: Option<std.os.Fd>,
+    /// What the poller watches `fd` for: readable, writable.
+    priv watching: (bool, bool),
+    priv out: std.bytes.Bytes,
+    /// Bytes of `out` already written.
+    priv out_at: u64,
+    priv scratch: std.bytes.Bytes,
+    /// The wait before the current attempt, unjittered; 0 before the first.
+    priv last_wait: u64,
+    priv online_since: Option<u64>,
+    priv rng: u64,
+}
+
+/// A client for the server at `address`. It connects on the first `next`.
+pub fn Client.new(address: std.sys.SocketAddr, move options: ClientOptions) -> Client needs { std.sys.Poll, std.sys.Clock } fails { EncodeError, std.sys.IoError } {
+    let ClientOptions { session: with, max_packet, dial_timeout, backoff } = move options
+    let now = std.sys.Clock.now()
+    let rng = Hash.hash(with.connect.client_id) ^ now
+    let session = Session.new(move with)?
+    let poller = std.sys.Poll.open()?
+    Client {
+        session, decoder: Decoder.new(max_packet), address, max_packet, dial_timeout, backoff, poller, ready: [],
+        link: .Waiting(now), fd: .None, watching: (false, false),
+        out: std.bytes.Bytes.new(), out_at: 0, scratch: std.bytes.Bytes.new(),
+        last_wait: 0, online_since: .None, rng: if rng == 0 { 1 } else { rng },
+    }
+}
+
+pub fn Client.is_online(c: Client) -> bool { c.session.is_online() }
+
+/// Whether the client gave up because the server refused it for good. `next` then only waits.
+pub fn Client.is_stopped(c: Client) -> bool { c.link is .Stopped }
+
+/// QoS 1 and 2 publishes whose outcome `next` has not given yet.
+pub fn Client.unfinished(c: Client) -> u64 { c.session.unfinished() }
+
+/// See `Session.publish`. The bytes go out during `next`.
+pub fn Client.publish(mut c: Client, m: Message) -> Ticket fails { PublishError } { c.session.publish(m)? }
+
+/// See `Session.subscribe`.
+pub fn Client.subscribe(mut c: Client, filters: Vec<Subscription>) -> Ticket fails { RequestError } { c.session.subscribe(filters)? }
+
+/// See `Session.unsubscribe`.
+pub fn Client.unsubscribe(mut c: Client, filters: Vec<str>) -> Ticket fails { RequestError } { c.session.unsubscribe(filters)? }
+
+/// Runs the connection until something happened or `timeout` nanoseconds passed. Call it again and
+/// again: reading, writing, keep-alive and reconnecting only happen in here.
+pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let end = add(std.sys.Clock.now(), timeout)
+    loop {
+        // An event that is already waiting comes first. Nothing more is read before the application
+        // has taken them all, which bounds how many there can be.
+        let now = std.sys.Clock.now()
+        let busy = c.session.has_event()
+        let failed: Option<Down> = try {
+            if busy { c.keep_up(now)? } else { c.turn(now, end)? }
+            .None
+        } catch { why => .Some(why) }
+        if failed is .Some(why) { c.drop_link(why) }
+        if c.session.has_event() { return c.session.take_event() }
+        if std.sys.Clock.now() >= end { return .None }
+        continue()
+    }
+}
+
+/// Says goodbye, closes the connection and reports what became of every open publish and request.
+/// A publish still in flight ends as `Unknown`: to avoid that, call `next` until `unfinished` is 0.
+/// Takes at most about a second.
+pub fn Client.close(move c: Client) -> Vec<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let end = add(std.sys.Clock.now(), LINGER)
+    c.session.disconnect()
+    if c.link is .Open {
+        // A failure here only means the server is gone already.
+        try { c.farewell(end)? } catch { _ => () }
+    }
+    let linked = c.link is .Open || c.link is .Dialing(_)
+    if linked { c.drop_link(.Asked) }
+    c.session.finish()
+    std.sys.Poll.close(mut c.poller) ?? ()
+    let events: Vec<Event> = []
+    let Client { session, fd, .. } = move c
+    if move fd is .Some(left) { std.sys.Net.close_quiet(move left) }
+    loop {
+        let .Some(e) = session.take_event() else { return events }
+        events.push(move e)
+        continue()
+    }
+}
+
+/// Writes everything, DISCONNECT last, then reads until the server hangs up. Closing with unread
+/// input would reset the connection, and the server could miss the DISCONNECT and publish the will.
+priv fn Client.farewell(mut c: Client, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Down } {
+    loop {
+        let now = std.sys.Clock.now()
+        c.write_out(now)?
+        let done = c.out.is_empty() && c.session.backlog() == 0
+        if done { break }
+        if now >= end { return }
+        let _ = c.wait_for(false, true, end - now)?
+        continue()
+    }
+    if c.fd is .Some(fd) { try { std.sys.Net.shutdown_write(fd)? } catch { e => fail Down.Network { kind: e.kind } } }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        if c.wait_for(true, false, end - now)? {
+            c.scratch.clear()
+            let _ = c.read_some()?
+        }
+        continue()
+    }
+}
+
+priv fn add(a: u64, b: u64) -> u64 { if a > 18446744073709551615 - b { 18446744073709551615 } else { a + b } }
+
+/// One wait, ending at `end` or when a timer is due, and the work it brought.
+priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Down } {
+    match c.link {
+        .Stopped => { let _ = c.wait_for(false, false, left(now, end))? },
+        .Waiting(until) => if now >= until { c.dial(now)? } else { let _ = c.wait_for(false, false, left(now, std.num.min(until, end)))? },
+        .Dialing(since) => {
+            let limit = add(since, c.dial_timeout)
+            if now >= limit { fail Down.NoReply }
+            if c.wait_for(false, true, left(now, std.num.min(limit, end)))? {
+                if c.fd is .Some(fd) { try { std.sys.Net.connect_finish(fd)? } catch { e => fail Down.Network { kind: e.kind } } }
+                c.opened(std.sys.Clock.now())?
+            }
+        },
+        .Open => {
+            c.write_out(now)?
+            let due = std.num.min(c.session.deadline() ?? end, end)
+            // Full: let the server read first.
+            let reading = c.pending() < OUT_HIGH
+            if c.wait_for(reading, c.pending() > 0, left(now, due))? && reading { c.read_in()? }
+            // Only now, after reading: if the application was away for long, the answer may have been
+            // waiting in the socket.
+            let after = std.sys.Clock.now()
+            c.session.tick(after)?
+            c.write_out(after)?
+        },
+    }
+}
+
+/// The work that can be done without reading: writing, and a ping when one is due.
+priv fn Client.keep_up(mut c: Client, now: u64) needs { std.sys.Net } fails { Down } {
+    if c.session.is_online() && !c.session.awaits_ping() { c.session.tick(now)? }
+    c.write_out(now)?
+}
+
+priv fn left(now: u64, end: u64) -> u64 { if end > now { end - now } else { 0 } }
+
+priv fn Client.pending(c: Client) -> u64 { c.out.len() - c.out_at }
+
+priv fn network(e: std.sys.IoError) -> Down { .Network(e.kind) }
+
+/// Whether a failed read or write only means "not now".
+priv fn is_not_yet(kind: std.sys.IoKind) -> bool { kind == .WouldBlock || kind.is_interrupted() }
+
+/// Waits until the connection can be read or written as asked, or `timeout` passed. Answers whether
+/// it is ready. Without a connection it just waits.
+priv fn Client.wait_for(mut c: Client, read: bool, write: bool, timeout: u64) -> bool needs { std.sys.Poll } fails { Down } {
+    try {
+        if c.fd is .Some(fd) {
+            let raw = fd.borrow().raw_fd()
+            let want = (read, write)
+            if c.watching != want {
+                std.sys.Poll.deregister(mut c.poller, raw)?
+                c.watching = (false, false)
+                if read || write {
+                    let interest = std.sys.Interest.of(if read { .Readable } else { .Writable })
+                    if read && write { interest = interest.with(.Writable) }
+                    std.sys.Poll.register(mut c.poller, raw, std.sys.Token { raw: 0 }, interest)?
+                    c.watching = want
+                }
+            }
+        }
+        std.sys.Poll.wait(mut c.poller, mut c.ready, .Some(timeout))? > 0
+    } catch { e => fail network(e) }
+}
+
+priv fn Client.dial(mut c: Client, now: u64) needs { std.sys.Net } fails { Down } {
+    let started = try { std.sys.Net.connect_start(c.address)? } catch { e => fail network(e) }
+    match move started {
+        .Connected(fd) => {
+            c.hold(move fd)
+            c.opened(now)?
+        },
+        .InProgress(fd) => {
+            c.hold(move fd)
+            c.link = .Dialing(now)
+        },
+    }
+}
+
+priv fn Client.hold(mut c: Client, move fd: std.os.Fd) needs { std.sys.Net } {
+    if move std.mem.replace(mut c.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+}
+
+priv fn Client.opened(mut c: Client, now: u64) needs { std.sys.Net } fails { Down } {
+    c.link = .Open
+    c.session.connected(now)
+    c.write_out(now)?
+}
+
+/// Encodes what the session wants sent and writes as much as the socket takes.
+priv fn Client.write_out(mut c: Client, now: u64) needs { std.sys.Net } fails { Down } {
+    if !(c.link is .Open) { return }
+    loop {
+        while c.pending() < OUT_HIGH {
+            let .Some(p) = c.session.take_packet(now) else { break }
+            let bytes = std.bytes.Bytes.into_vec(move std.mem.replace(mut c.out, std.bytes.Bytes.new()))
+            // The session checked every packet when it took it in, so this cannot fail.
+            let ok = try { encode(mut bytes, p)?; true } catch { _ => false }
+            c.out = std.bytes.Bytes.from_vec(move bytes)
+            if !ok { fail Down.Network { kind: .Invalid } }
+        }
+        if c.pending() == 0 { return }
+        let .Some(fd) = c.fd else { return }
+        let n: u64 = try { std.sys.Net.send_from(fd, c.out, c.out_at)? } catch {
+            e => if is_not_yet(e.kind) { 0 } else { fail network(e) },
+        }
+        if n == 0 { return }
+        c.out_at = c.out_at + n
+        if c.pending() == 0 || c.out_at >= OUT_HIGH {
+            c.out.consume(c.out_at)
+            c.out_at = 0
+        }
+        continue()
+    }
+}
+
+/// Reads once onto `scratch`. Answers whether anything came.
+priv fn Client.read_some(mut c: Client) -> bool needs { std.sys.Net } fails { Down } {
+    let .Some(fd) = c.fd else { return false }
+    let n: u64 = try { std.sys.Net.recv_upto(fd, mut c.scratch, READ_SIZE)? } catch {
+        e => if is_not_yet(e.kind) { return false } else { fail network(e) },
+    }
+    if n == 0 { fail Down.ServerClosed }
+    true
+}
+
+/// Reads once and gives every whole packet to the session.
+priv fn Client.read_in(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Down } {
+    c.scratch.clear()
+    if !c.read_some()? { return }
+    c.decoder.feed(c.scratch)
+    let now = std.sys.Clock.now()
+    loop {
+        let got = try { c.decoder.next()? } catch { error => fail Down.Malformed { error } }
+        let .Some(p) = move got else { break }
+        c.session.receive(move p, now)?
+        continue()
+    }
+    if c.session.is_online() && c.online_since.is_none() { c.online_since = .Some(now) }
+}
+
+/// The next random number of a xorshift generator. It only spreads reconnects; nothing secret hangs on it.
+priv fn Client.random(mut c: Client) -> u64 {
+    let x = c.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    c.rng = x
+    x
+}
+
+/// Closes the connection, tells the session, and plans the next attempt.
+priv fn Client.drop_link(mut c: Client, why: Down) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if move std.mem.replace(mut c.fd, .None) is .Some(fd) {
+        std.sys.Poll.deregister(mut c.poller, fd.borrow().raw_fd()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    c.watching = (false, false)
+    c.out.clear()
+    c.out_at = 0
+    c.decoder = Decoder.new(c.max_packet)
+    c.session.disconnected(why)
+    // Start over from the shortest wait only when the connection outlived the last one. A server that
+    // accepts and hangs up at once is met with longer and longer waits, too.
+    if c.online_since is .Some(t) && now - t > c.last_wait { c.last_wait = 0 }
+    c.online_since = .None
+    c.link = match why {
+        .Refused(.ServerUnavailable) => c.plan(now),
+        .Refused(_) => .Stopped,
+        _ => c.plan(now),
+    }
+}
+
+priv fn Client.plan(mut c: Client, now: u64) -> Link {
+    let top = std.num.max(c.backoff.max, 1)
+    let wait = if c.last_wait == 0 { c.backoff.first } else { add(c.last_wait, c.last_wait) }
+    wait = std.num.clamp(wait, 1, top)
+    c.last_wait = wait
+    .Waiting(add(now, wait - c.random() % (wait / 2 + 1)))
+}

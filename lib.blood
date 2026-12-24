@@ -1,0 +1,56 @@
+/// skeyti: an MQTT client. This file holds the pure parts: the remaining-length field and topic
+/// matching. Nothing here does I/O, and no input from the network may trap.
+namespace skeyti
+
+/// The largest remaining length MQTT can express in four bytes.
+pub const MAX_REMAINING: u64 = 268435455
+
+pub type Remaining = u64 where self <= 268435455
+
+/// What the start of a byte stream says about a length field.
+@derive(Copy, Eq, Show)
+pub enum Length {
+    Ready { value: u64, used: u64 },
+    /// Not enough bytes yet: keep them and try again after the next read.
+    NeedMore,
+    /// A fourth byte that still asks for more. The connection has to be closed.
+    Malformed,
+}
+
+pub fn put_length(mut out: Vec<u8>, n: Remaining) {
+    let left: u64 = n
+    loop {
+        let low = left % 128
+        left = left / 128
+        if left == 0 { out.push(low.to_u8()); break }
+        out.push((low + 128).to_u8())
+        continue()
+    }
+}
+
+pub fn read_length(b: [u8]) -> Length {
+    let value: u64 = 0
+    let scale: u64 = 1
+    for i in 0..4 {
+        if i >= b.len() { return .NeedMore }
+        let byte = b[i].to_u64()
+        value = value + (byte % 128) * scale
+        if byte < 128 { return .Ready { value, used: i + 1 } }
+        scale = scale * 128
+    }
+    .Malformed
+}
+
+/// Whether a valid `filter` selects a valid `topic`. `+` matches one level, a final `#` matches
+/// the parent and everything below it, and neither matches a first level that starts with `$`.
+pub fn matches(filter: str, topic: str) -> bool {
+    let f = filter.split("/")
+    let t = topic.split("/")
+    if topic.starts_with("$$") && (f[0] == "+" || f[0] == "#") { return false }
+    for i in 0..f.len() {
+        if f[i] == "#" { return true }
+        if i >= t.len() { return false }
+        if f[i] != "+" && f[i] != t[i] { return false }
+    }
+    f.len() == t.len()
+}

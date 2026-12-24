@@ -1,0 +1,46 @@
+namespace skeyti.tests
+
+priv fn enc(n: skeyti.Remaining) -> Vec<u8> {
+    let out: Vec<u8> = []
+    skeyti.put_length(mut out, n)
+    out
+}
+
+test "length boundaries from the MQTT specification" {
+    assert enc(0) == [0u8]
+    assert enc(127) == [127u8]
+    assert enc(128) == [128u8, 1u8]
+    assert enc(16383) == [255u8, 127u8]
+    assert enc(16384) == [128u8, 128u8, 1u8]
+    assert enc(268435455) == [255u8, 255u8, 255u8, 127u8]
+}
+
+test "a fourth continuation byte is malformed and a short field needs more" {
+    assert skeyti.read_length([255u8, 255u8, 255u8, 255u8]) == .Malformed
+    assert skeyti.read_length([128u8]) == .NeedMore
+    assert skeyti.read_length([]) == .NeedMore
+}
+
+test "every length round-trips and every shorter prefix needs more" {
+    verify.property(seed: 3, trials: 500) { mut t =>
+        let n = t.pick(skeyti.MAX_REMAINING + 1)
+        let b = match skeyti.Remaining.check(n) { .Some(r) => enc(r), .None => [] }
+        let ok = skeyti.read_length(b) == .Ready { value: n, used: b.len() }
+        for i in 0..b.len() { if skeyti.read_length(b[..i]) != .NeedMore { ok = false } }
+        ok
+    }
+}
+
+test "topic filters" {
+    assert skeyti.matches("sport/tennis/player1/#", "sport/tennis/player1")
+    assert skeyti.matches("sport/#", "sport")
+    assert skeyti.matches("#", "a/b/c")
+    assert skeyti.matches("sport/tennis/+", "sport/tennis/player1")
+    assert !skeyti.matches("sport/tennis/+", "sport/tennis/player1/ranking")
+    assert !skeyti.matches("sport/+", "sport")
+    assert skeyti.matches("+/+", "/finance")
+    assert !skeyti.matches("+", "/finance")
+    assert !skeyti.matches("#", "$$SYS/uptime")
+    assert !skeyti.matches("+/monitor", "$$SYS/monitor")
+    assert skeyti.matches("$$SYS/#", "$$SYS/uptime")
+}

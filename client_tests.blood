@@ -1,0 +1,460 @@
+/// The client on the simulated network (`std.sim.NetEnv`), against a small server that runs in the
+/// same thread between two calls to `next`. Time is virtual, so nothing here really waits.
+namespace skeyti.tests
+
+const PORT: u16 = 1883
+const MS: u64 = 1000000
+
+/// How the server treats a CONNECT.
+@derive(Copy, Eq)
+enum Manner {
+    Normal,
+    Refuse { why: skeyti.Refusal },
+    /// Takes everything and never answers.
+    Silent,
+    /// Accepts the session and hangs up.
+    HangUp,
+    Garbage,
+}
+
+/// A server that keeps one session. It counts what it delivers, by the number in the payload.
+struct Server {
+    /// Raw descriptors, so that a failing test does not have to give them back.
+    listener: i32,
+    conn: Option<i32>,
+    manner: Manner,
+    decoder: skeyti.Decoder,
+    out: std.bytes.Bytes,
+    has_session: bool,
+    seen: Vec<u16>,
+    delivered: Map<u64, u64>,
+    dials: u64,
+    goodbyes: u64,
+    pings: u64,
+}
+
+fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {})?
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    Server {
+        listener: std.os.into_raw(move listener), conn: .None, manner: .Normal, decoder: skeyti.Decoder.new(100000), out: std.bytes.Bytes.new(),
+        has_session: false, seen: [], delivered: Map.new(), dials: 0, goodbyes: 0, pings: 0,
+    }
+}
+
+fn Server.hang_up(mut v: Server) needs { std.sys.Net } {
+    if v.conn is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    v.conn = .None
+    v.out.clear()
+    v.decoder = skeyti.Decoder.new(100000)
+}
+
+fn Server.stop(move v: Server) needs { std.sys.Net } {
+    v.hang_up()
+    std.sys.Net.close_quiet(std.os.from_raw(v.listener))
+}
+
+fn Server.say(mut v: Server, p: skeyti.Packet) { v.out.push_bytes(wire(p)) }
+
+fn Server.take(mut v: Server, p: skeyti.Packet) {
+    match p {
+        .Connect(c) => match v.manner {
+            .Refuse(why) => v.say(.ConnAck(.Refused(why))),
+            .Silent => (),
+            .Garbage => v.out.push_bytes([0xF0u8, 0]),
+            _ => {
+                v.say(.ConnAck(.Accepted(v.has_session && !c.clean_session)))
+                if c.clean_session { v.seen.clear() }
+                v.has_session = !c.clean_session
+            },
+        },
+        .Publish(m) => {
+            let n = number(m.payload)
+            let new = match m.delivery {
+                .AtMostOnce => true,
+                .AtLeastOnce { id, .. } => { v.say(.PubAck(id)); true },
+                .ExactlyOnce { id, .. } => {
+                    v.say(.PubRec(id))
+                    let raw: u16 = id
+                    let first = !v.seen.contains(raw)
+                    if first { v.seen.push(raw) }
+                    first
+                },
+            }
+            if new { v.delivered.insert(n, (v.delivered.lookup(n) ?? 0) + 1) }
+        },
+        .PubRel(id) => {
+            let raw: u16 = id
+            v.seen.retain { x => x != raw }
+            v.say(.PubComp(id))
+        },
+        .PubRec(id) => v.say(.PubRel(id)),
+        .Subscribe { id, filters } => {
+            let grants: Vec<skeyti.Grant> = []
+            for f in filters { grants.push(.Granted(f.qos)) }
+            v.say(.SubAck { id, grants })
+        },
+        .Unsubscribe { id, .. } => v.say(.UnsubAck(id)),
+        .PingReq => { v.pings = v.pings + 1; if v.manner != .Silent { v.say(.PingResp) } },
+        .Disconnect => { v.goodbyes = v.goodbyes + 1 },
+        _ => (),
+    }
+}
+
+/// The next connection waiting on the raw listener `raw`, which stays open.
+fn accept_on(raw: i32) -> Option<i32> needs { std.sys.Net } {
+    let l = std.os.from_raw(raw)
+    let got: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(l)?)) } catch { _ => .None }
+    let _ = std.os.into_raw(move l)
+    got
+}
+
+/// Reads once. `false` when the connection is gone.
+fn read_on(raw: i32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let alive = try { std.sys.Net.recv_upto(fd, mut into, 4096)? > 0 } catch { e => e.kind == .WouldBlock }
+    let _ = std.os.into_raw(move fd)
+    alive
+}
+
+/// Writes once and answers how much went out, or `None` when the connection is gone.
+fn write_on(raw: i32, out: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let sent: Option<u64> = try { .Some(std.sys.Net.send_from(fd, out, 0)?) } catch { e => if e.kind == .WouldBlock { .Some(0) } else { .None } }
+    let _ = std.os.into_raw(move fd)
+    sent
+}
+
+/// Accepts, reads and writes whatever can be done without waiting.
+fn Server.serve(mut v: Server) needs { std.sys.Net } {
+    if accept_on(v.listener) is .Some(raw) {
+        v.hang_up()
+        v.dials = v.dials + 1
+        v.conn = .Some(raw)
+    }
+    let .Some(raw) = v.conn else { return }
+    let buffer = std.bytes.Bytes.new()
+    let gone = !read_on(raw, mut buffer)
+    v.decoder.feed(buffer)
+    let hello = false
+    loop {
+        let got = try { v.decoder.next()? } catch { _ => .None }
+        let .Some(p) = move got else { break }
+        if p is .Connect(_) { hello = true }
+        if p is .Disconnect { gone = true }
+        v.take(p)
+        continue()
+    }
+    if v.out.len() > 0 {
+        match write_on(raw, v.out) {
+            .Some(n) => v.out.consume(n),
+            .None => { gone = true },
+        }
+    }
+    if gone || (hello && v.manner == .HangUp) { v.hang_up() }
+}
+
+fn number(b: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    for x in b { n = n * 256 + x.to_u64() }
+    n
+}
+
+fn numbered(n: u64, qos: skeyti.Qos) -> skeyti.Message {
+    skeyti.Message { topic: "n", payload: [(n / 256).to_u8(), (n % 256).to_u8()], qos }
+}
+
+fn client(clean: bool) -> skeyti.Client needs { std.sys.Poll, std.sys.Clock } fails { skeyti.EncodeError, std.sys.IoError } {
+    let connect = skeyti.Connect { client_id: "sim", clean_session: clean, keep_alive: 20 }
+    let backoff = skeyti.Backoff { first: 100 * MS, max: 1600 * MS }
+    skeyti.Client.new(
+        std.sys.SocketAddr.localhost(PORT),
+        skeyti.ClientOptions { session: skeyti.Options { connect: move connect, window: 5 }, backoff, dial_timeout: 2000 * MS, max_packet: 1000 },
+    )?
+}
+
+/// Runs both sides in 10 ms turns for `time`, or until the client has an event.
+fn run(mut c: skeyti.Client, mut v: Server, time: u64) -> Option<skeyti.Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let end = std.sys.Clock.now() + time
+    while std.sys.Clock.now() < end {
+        v.serve()
+        if move c.next(10 * MS) is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
+test "connect, subscribe, publish at every QoS, receive, unsubscribe, disconnect" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let v = Server.start()?
+        let c = client(true)?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        let s = c.subscribe([skeyti.Subscription { filter: "n", qos: 2 }])?
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Subscribed { ticket: s, grants: [.Granted(2)] })
+        let _ = c.publish(numbered(1, 0))?
+        let one = c.publish(numbered(2, 1))?
+        let two = c.publish(numbered(3, 2))?
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Published { ticket: one, outcome: .Acknowledged })
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Published { ticket: two, outcome: .Acknowledged })
+        for n in 1u64..4 { assert v.delivered.lookup(n) == .Some(1) }
+        v.say(publish_of("n", .ExactlyOnce { id: 9, dup: false }))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Received { message: msg("n", 2), dup: false })
+        let u = c.unsubscribe(["n"])?
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Unsubscribed(u))
+        assert c.close() == [skeyti.Event.Disconnected(.Asked)]
+        v.serve()
+        assert v.goodbyes == 1
+        v.stop()
+    }
+}
+
+/// Publishes 40 messages while the network misbehaves, then lets it recover.
+/// The server keeps its session, so everything has to end, and the counts have to be right.
+fn chaos(seed: u64, faults: std.sim.NetFaults, cuts: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl }
+    fails { skeyti.EncodeError, std.sys.IoError }
+{
+    std.sim.Env.seed(seed)
+    let v = Server.start()?
+    let c = client(false)?
+    errdefer { let _ = c.close() }
+    std.sim.Env.set_net_faults(faults)
+    let tickets: Vec<skeyti.Ticket> = []
+    let outcomes: Map<u64, skeyti.Outcome> = Map.new()
+    let rng = std.rand.seeded(seed)
+    let drops: u64 = 0
+    let turn: u64 = 0
+    while turn < 60000 && (tickets.len() < 40 || c.unfinished() > 0) {
+        turn = turn + 1
+        if turn == 3000 {
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            std.sim.Env.heal_all()
+        }
+        if tickets.len() < 40 && turn % 20 == 0 {
+            let n = tickets.len()
+            let t: Option<skeyti.Ticket> = try { .Some(c.publish(numbered(n, skeyti.Qos((n % 2 + 1).to_u8())))?) } catch { _ => .None }
+            if t is .Some(x) { tickets.push(x) }
+        }
+        if cuts && turn < 3000 && rng.below(150) == 0 { v.hang_up() }
+        v.serve()
+        if move c.next(10 * MS) is .Some(e) {
+            match e {
+                .Published { ticket, outcome } => {
+                    for i in 0..tickets.len() { if tickets[i] == ticket { outcomes.insert(i, outcome) } }
+                },
+                .Disconnected(_) => { drops = drops + 1 },
+                _ => (),
+            }
+        }
+    }
+    let wrong = ""
+    if tickets.len() != 40 || outcomes.len() != 40 { wrong.push("${outcomes.len()} of ${tickets.len()} ended; ") }
+    for n in 0u64..40 {
+        let seen = v.delivered.lookup(n) ?? 0
+        let acked = outcomes.lookup(n) == .Some(.Acknowledged)
+        if acked && seen == 0 { wrong.push("$n acknowledged and lost; ") }
+        if n % 2 == 1 && seen > 1 { wrong.push("$n delivered $seen times; ") }
+        // The server never loses its session: QoS 1 is always resent until acknowledged.
+        if n % 2 == 0 && !acked { wrong.push("$n not acknowledged; ") }
+    }
+    if (cuts || faults.reset_one_in > 0) && drops == 0 { wrong.push("no connection was lost, so this tested nothing; ") }
+    let _ = c.close()
+    v.stop()
+    wrong
+}
+
+test "delays, short reads and writes" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let faults = std.sim.NetFaults { short_io: true, eagain_one_in: 4, base_delay_ns: 5 * MS, max_jitter_ns: 80 * MS }
+        assert chaos(seed, faults, false)? == ""
+    }
+}
+
+test "resets in the middle of anything" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let faults = std.sim.NetFaults { short_io: true, reset_one_in: 60, base_delay_ns: 2 * MS, max_jitter_ns: 30 * MS }
+        assert chaos(seed, faults, false)? == ""
+    }
+}
+
+test "a server that keeps hanging up, and dials that time out" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let faults = std.sim.NetFaults { base_delay_ns: 5 * MS, max_jitter_ns: 60 * MS, connect_timeout_one_in: 3 }
+        assert chaos(seed, faults, true)? == ""
+    }
+}
+
+test "a partition is noticed by the keep-alive, and healed over" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let v = Server.start()?
+        let c = client(false)?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        let here = std.sim.Endpoint.any()
+        std.sim.Env.partition_both(here, std.sim.Endpoint.loopback(PORT))
+        let t = c.publish(numbered(1, 2))?
+        let cut_at = std.sys.Clock.now()
+        assert run(mut c, mut v, 60 * skeyti.SECOND) == .Some(.Disconnected(.NoReply))
+        // Ping after 3/4 of 20 s, and 10 s for the answer.
+        let took = std.sys.Clock.now() - cut_at
+        assert took >= 24 * skeyti.SECOND && took <= 26 * skeyti.SECOND
+        std.sim.Env.heal_all()
+        let back = run(mut c, mut v, 60 * skeyti.SECOND)
+        while back is .Some(.Disconnected(_)) { back = run(mut c, mut v, 60 * skeyti.SECOND) }
+        assert back == .Some(.Connected(true))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Published { ticket: t, outcome: .Acknowledged })
+        assert v.delivered.lookup(1) == .Some(1)
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "waits double up to the limit, whether the port is closed or the server hangs up" {
+    for closed in [true, false] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+            let v = Server.start()?
+            v.manner = .HangUp
+            let c = client(true)?
+            errdefer { let _ = c.close() }
+            if closed {
+                std.sys.Net.close_quiet(std.os.from_raw(v.listener))
+                v.listener = -1
+            }
+            let last: Option<u64> = .None
+            for wait in [0u64, 100, 200, 400, 800, 1600, 1600] {
+                let e = run(mut c, mut v, 10 * skeyti.SECOND)
+                if e is .Some(.Connected(_)) { e = run(mut c, mut v, 10 * skeyti.SECOND) }
+                assert e is .Some(.Disconnected(_))
+                let now = std.sys.Clock.now()
+                if last is .Some(t) {
+                    // Between half the wait and all of it, and a few turns for the dial.
+                    assert now - t >= wait * MS / 2 && now - t <= wait * MS + 50 * MS
+                }
+                last = .Some(now)
+            }
+            let _ = c.close()
+            v.stop()
+        }
+    }
+}
+
+test "a refusal for good stops the client, and an unavailable server does not" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let v = Server.start()?
+        v.manner = .Refuse(.ServerUnavailable)
+        let c = client(true)?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Refused(.ServerUnavailable)))
+        assert !c.is_stopped()
+        v.manner = .Refuse(.BadCredentials)
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Refused(.BadCredentials)))
+        assert c.is_stopped()
+        let dials = v.dials
+        assert run(mut c, mut v, 100 * skeyti.SECOND) == .None
+        assert v.dials == dials
+        assert c.close().is_empty()
+        v.stop()
+    }
+}
+
+test "garbage, an oversized packet and silence each end the connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let v = Server.start()?
+        v.manner = .Garbage
+        let c = client(true)?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Malformed(.BadType { kind: 15 })))
+        v.manner = .Silent
+        assert run(mut c, mut v, 20 * skeyti.SECOND) == .Some(.Disconnected(.NoReply))
+        v.manner = .Normal
+        assert run(mut c, mut v, 20 * skeyti.SECOND) == .Some(.Connected(false))
+        v.out.push_bytes([0x30u8, 0xFF, 0xFF, 0xFF, 0x7F])
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Malformed(.TooLarge { size: 268435460, limit: 1000 })))
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "closing reports what is still open" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let v = Server.start()?
+        let c = client(false)?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        let tickets: Vec<skeyti.Ticket> = []
+        for n in 0u64..6 { tickets.push(c.publish(numbered(n, 1))?) }
+        let last = c.close()
+        assert last.len() == 7
+        assert last[0] == .Disconnected(.Asked)
+        assert last[1] == .Published { ticket: tickets[0], outcome: .Unknown }
+        assert last[6] == .Published { ticket: tickets[5], outcome: .NotSent }
+        v.stop()
+    }
+}
+
+test "a flood in small packets is delivered whole and in order" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let v = Server.start()?
+        let c = client(true)?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        for n in 0u64..20000 {
+            v.say(.Publish(skeyti.Publish { topic: "n", payload: [(n / 256).to_u8(), (n % 256).to_u8()], delivery: .AtLeastOnce { id: skeyti.PacketId((n + 1).to_u16()), dup: false } }))
+        }
+        let next: u64 = 0
+        while next < 20000 {
+            match move run(mut c, mut v, skeyti.SECOND) {
+                .Some(.Received { message, .. }) => {
+                    if number(message.payload) != next { break }
+                    next = next + 1
+                },
+                _ => break,
+            }
+        }
+        assert next == 20000
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "an application that was away does not lose a healthy connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let v = Server.start()?
+        let c = client(true)?
+        errdefer { let _ = c.close() }
+        // CONNACK, and later PINGRESP, wait in the socket until long after their time.
+        for _ in 0..3 { let _ = c.next(0) }
+        v.serve()
+        std.sim.Env.advance_ns(15 * skeyti.SECOND)
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        assert run(mut c, mut v, 16 * skeyti.SECOND) == .None
+        std.sim.Env.advance_ns(15 * skeyti.SECOND)
+        let _ = c.next(0)
+        v.serve()
+        std.sim.Env.advance_ns(12 * skeyti.SECOND)
+        assert run(mut c, mut v, 60 * skeyti.SECOND) == .None
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "pings go out while the application works through a backlog of events" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let v = Server.start()?
+        let c = client(true)?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        for _ in 0..50 { v.say(publish_of("n", .AtMostOnce)) }
+        for _ in 0..50 {
+            v.serve()
+            assert c.next(skeyti.SECOND) is .Some(.Received { .. })
+            // One second of work for each message.
+            std.sim.Env.advance_ns(skeyti.SECOND)
+        }
+        v.serve()
+        assert run(mut c, mut v, 40 * skeyti.SECOND) == .None
+        assert v.pings >= 3
+        let _ = c.close()
+        v.stop()
+    }
+}
