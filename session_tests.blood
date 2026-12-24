@@ -1,0 +1,326 @@
+namespace skeyti.tests
+
+fn options(clean: bool) -> skeyti.Options {
+    skeyti.Options { connect: skeyti.Connect { client_id: "c", clean_session: clean, keep_alive: 60 }, window: 2, max_queue: 3 }
+}
+
+fn msg(topic: str, qos: skeyti.Qos) -> skeyti.Message {
+    skeyti.Message { topic: topic.clone(), payload: [1], qos }
+}
+
+/// Everything the session wants written, in order.
+fn sent(mut s: skeyti.Session) -> Vec<skeyti.Packet> {
+    let out: Vec<skeyti.Packet> = []
+    loop {
+        match move s.take_packet(0) { .Some(p) => out.push(p), .None => return out }
+        continue()
+    }
+}
+
+fn events(mut s: skeyti.Session) -> Vec<skeyti.Event> {
+    let out: Vec<skeyti.Event> = []
+    loop {
+        match move s.take_event() { .Some(e) => out.push(e), .None => return out }
+        continue()
+    }
+}
+
+/// How `s` takes `p`: `None`, or why the connection has to end.
+fn give(mut s: skeyti.Session, p: skeyti.Packet) -> Option<skeyti.Down> {
+    try { s.receive(p.clone(), 0)?; .None } catch { e => .Some(e) }
+}
+
+fn ticks(mut s: skeyti.Session, now: u64) -> bool {
+    try { s.tick(now)?; true } catch { _ => false }
+}
+
+/// An online session with nothing pending.
+fn online(clean: bool) -> skeyti.Session fails { skeyti.EncodeError } {
+    let s = skeyti.Session.new(options(clean))?
+    s.connected(0)
+    assert sent(mut s).len() == 1
+    assert give(mut s, .ConnAck(.Accepted(false))) == .None
+    assert events(mut s) == [skeyti.Event.Connected(false)]
+    s
+}
+
+fn publish_of(topic: str, delivery: skeyti.Delivery) -> skeyti.Packet {
+    .Publish(skeyti.Publish { topic: topic.clone(), payload: [1], delivery })
+}
+
+test "3.1 CONNECT goes first and nothing follows until CONNACK" {
+    let s = skeyti.Session.new(options(false))?
+    let t = s.publish(msg("a", 1))?
+    s.connected(5)
+    assert sent(mut s) == [skeyti.Packet.Connect(options(false).connect)]
+    assert give(mut s, .ConnAck(.Accepted(true))) == .None
+    assert sent(mut s) == [publish_of("a", .AtLeastOnce { id: 1, dup: false })]
+    assert give(mut s, .PubAck(1)) == .None
+    assert events(mut s) == [skeyti.Event.Connected(true), .Published { ticket: t, outcome: .Acknowledged }]
+}
+
+test "3.2 a refusal, a second CONNACK and an impossible session end the connection" {
+    let s = skeyti.Session.new(options(true))?
+    s.connected(0)
+    assert give(mut s, .ConnAck(.Refused(.NotAuthorized))) == .Some(.Refused(.NotAuthorized))
+    assert give(mut s, .PingResp) == .Some(.Protocol(.Unexpected))
+    assert give(mut s, .ConnAck(.Accepted(true))) == .Some(.Protocol(.UnexpectedSession))
+    let o = online(true)?
+    assert give(mut o, .ConnAck(.Accepted(false))) == .Some(.Protocol(.Unexpected))
+}
+
+test "packets only a client sends are refused" {
+    for p in [skeyti.Packet.PingReq, .Disconnect, .Connect(options(true).connect), .Unsubscribe { id: 1, filters: ["a"] }] {
+        let s = online(true)?
+        assert give(mut s, p) == .Some(.Protocol(.Unexpected))
+    }
+}
+
+test "4.3.3 a QoS 2 publish goes through both stages" {
+    let s = online(false)?
+    let t = s.publish(msg("a", 2))?
+    assert sent(mut s) == [publish_of("a", .ExactlyOnce { id: 1, dup: false })]
+    assert give(mut s, .PubComp(1)) == .Some(.Protocol(.WrongAck { id: 1 }))
+    assert give(mut s, .PubAck(1)) == .Some(.Protocol(.WrongAck { id: 1 }))
+    assert give(mut s, .PubRec(1)) == .None
+    assert give(mut s, .PubRec(1)) == .None
+    assert sent(mut s) == [skeyti.Packet.PubRel(1), .PubRel(1)]
+    assert events(mut s).is_empty()
+    assert give(mut s, .PubComp(1)) == .None
+    assert events(mut s) == [skeyti.Event.Published { ticket: t, outcome: .Acknowledged }]
+    assert s.unfinished() == 0
+}
+
+test "4.3.3 a QoS 2 message is delivered once however often it is sent" {
+    let s = online(false)?
+    for dup in [false, true, false] { assert give(mut s, publish_of("a", .ExactlyOnce { id: 7, dup })) == .None }
+    assert events(mut s).len() == 1
+    assert sent(mut s) == [skeyti.Packet.PubRec(7), .PubRec(7), .PubRec(7)]
+    // Across a reconnect that keeps the session, too.
+    s.disconnected(.ServerClosed)
+    s.connected(0)
+    assert give(mut s, .ConnAck(.Accepted(true))) == .None
+    assert events(mut s).len() == 2
+    assert give(mut s, publish_of("a", .ExactlyOnce { id: 7, dup: true })) == .None
+    assert events(mut s).is_empty()
+    // Released: the identifier is free and names a new message.
+    assert give(mut s, .PubRel(7)) == .None
+    assert give(mut s, publish_of("a", .ExactlyOnce { id: 7, dup: false })) == .None
+    assert events(mut s).len() == 1
+}
+
+test "4.3.2 a QoS 1 message is delivered as often as it is sent" {
+    let s = online(false)?
+    for dup in [false, true] { assert give(mut s, publish_of("a", .AtLeastOnce { id: 7, dup })) == .None }
+    assert events(mut s).len() == 2
+    assert sent(mut s) == [skeyti.Packet.PubAck(7), .PubAck(7)]
+}
+
+test "4.4 and 4.6 a kept session resends in order with DUP, and PUBREL for what was released" {
+    let s = online(false)?
+    let _ = s.publish(msg("a", 2))?
+    let _ = s.publish(msg("b", 1))?
+    let _ = s.publish(msg("c", 1))?
+    assert sent(mut s).len() == 2
+    assert give(mut s, .PubRec(1)) == .None
+    s.disconnected(.ServerClosed)
+    s.connected(0)
+    assert sent(mut s).len() == 1
+    assert give(mut s, .ConnAck(.Accepted(true))) == .None
+    assert sent(mut s) == [skeyti.Packet.PubRel(1), publish_of("b", .AtLeastOnce { id: 2, dup: true })]
+    assert give(mut s, .PubAck(2)) == .None
+    assert sent(mut s) == [publish_of("c", .AtLeastOnce { id: 3, dup: false })]
+}
+
+test "a server that forgot the session: QoS 2 is unknown, QoS 1 is sent again" {
+    let s = online(false)?
+    let two = s.publish(msg("a", 2))?
+    let _ = s.publish(msg("b", 1))?
+    let _ = sent(mut s)
+    s.disconnected(.ServerClosed)
+    assert events(mut s) == [skeyti.Event.Disconnected(.ServerClosed)]
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, .ConnAck(.Accepted(false))) == .None
+    assert events(mut s) == [skeyti.Event.Connected(false), .Published { ticket: two, outcome: .Unknown }]
+    assert sent(mut s) == [publish_of("b", .AtLeastOnce { id: 2, dup: true })]
+}
+
+test "3.1.2.4 a clean session ends with its connection, but the queue survives" {
+    let s = online(true)?
+    let a = s.publish(msg("a", 1))?
+    let b = s.publish(msg("b", 2))?
+    let _ = s.publish(msg("c", 1))?
+    let q = s.subscribe([skeyti.Subscription { filter: "x", qos: 0 }])?
+    let _ = sent(mut s)
+    s.disconnected(.NoReply)
+    assert events(mut s) == [
+        skeyti.Event.Disconnected(.NoReply), .RequestLost(q),
+        .Published { ticket: a, outcome: .Unknown }, .Published { ticket: b, outcome: .Unknown },
+    ]
+    assert s.unfinished() == 1
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, .ConnAck(.Accepted(false))) == .None
+    assert sent(mut s) == [publish_of("c", .AtLeastOnce { id: 4, dup: false })]
+}
+
+test "the window and the queue are bounded" {
+    let s = online(false)?
+    for _ in 0..5 { let _ = s.publish(msg("a", 1))? }
+    assert sent(mut s).len() == 2
+    let why: Option<skeyti.PublishError> = try { let _ = s.publish(msg("a", 1))?; .None } catch { e => .Some(e) }
+    assert why == .Some(.QueueFull)
+    // QoS 0 needs neither.
+    let _ = s.publish(msg("z", 0))?
+    assert sent(mut s) == [publish_of("z", .AtMostOnce)]
+    // Queued publishes keep their order when the window opens.
+    assert give(mut s, .PubAck(2)) == .None
+    assert sent(mut s) == [publish_of("a", .AtLeastOnce { id: 3, dup: false })]
+}
+
+test "the QoS 0 outbox is bounded" {
+    let s = online(false)?
+    for _ in 0..skeyti.MAX_OUTBOX { let _ = s.publish(msg("z", 0))? }
+    let why: Option<skeyti.PublishError> = try { let _ = s.publish(msg("z", 0))?; .None } catch { e => .Some(e) }
+    assert why == .Some(.QueueFull)
+}
+
+test "offline, QoS 0 and subscriptions are refused, and finishing reports the queue" {
+    let s = skeyti.Session.new(options(false))?
+    let why: Option<skeyti.PublishError> = try { let _ = s.publish(msg("a", 0))?; .None } catch { e => .Some(e) }
+    assert why == .Some(.Offline)
+    let asked: Option<skeyti.RequestError> = try { let _ = s.unsubscribe(["a"])?; .None } catch { e => .Some(e) }
+    assert asked == .Some(.Offline)
+    let t = s.publish(msg("a", 1))?
+    s.finish()
+    assert events(mut s) == [skeyti.Event.Published { ticket: t, outcome: .NotSent }]
+    assert s.unfinished() == 0
+}
+
+test "invalid publishes and requests are refused before anything is kept" {
+    let s = online(false)?
+    let why: Option<skeyti.PublishError> = try { let _ = s.publish(msg("a/#", 1))?; .None } catch { e => .Some(e) }
+    assert why == .Some(.Invalid(.InvalidTopic))
+    let none: Vec<skeyti.Subscription> = []
+    let asked: Option<skeyti.RequestError> = try { let _ = s.subscribe(none)?; .None } catch { e => .Some(e) }
+    assert asked == .Some(.Invalid(.NothingListed))
+    assert sent(mut s).is_empty() && s.unfinished() == 0
+}
+
+test "3.8 to 3.11 subscribe and unsubscribe" {
+    let s = online(false)?
+    let a = s.subscribe([skeyti.Subscription { filter: "a", qos: 1 }, skeyti.Subscription { filter: "b", qos: 2 }])?
+    let b = s.unsubscribe(["a"])?
+    let _ = sent(mut s)
+    assert give(mut s, .SubAck { id: 1, grants: [.Granted(1)] }) == .Some(.Protocol(.WrongGrantCount { id: 1 }))
+    assert give(mut s, .UnsubAck(1)) == .Some(.Protocol(.WrongAck { id: 1 }))
+    assert give(mut s, .UnsubAck(2)) == .None
+    assert give(mut s, .SubAck { id: 1, grants: [.Granted(1), .Failed] }) == .None
+    assert events(mut s) == [skeyti.Event.Unsubscribed(b), .Subscribed { ticket: a, grants: [.Granted(1), .Failed] }]
+}
+
+test "acknowledgements for identifiers not in use change nothing" {
+    let s = online(false)?
+    for p in [skeyti.Packet.PubAck(9), .PubComp(9), .UnsubAck(9), .PingResp] { assert give(mut s, p) == .None }
+    assert sent(mut s).is_empty()
+    // PUBREC and PUBREL are answered, or the server would hold the identifier for good.
+    assert give(mut s, .PubRec(9)) == .None
+    assert give(mut s, .PubRel(9)) == .None
+    assert sent(mut s) == [skeyti.Packet.PubRel(9), .PubComp(9)]
+    assert events(mut s).is_empty()
+}
+
+test "3.1.2.10 keep-alive pings, and gives up when nothing comes back" {
+    let sec = skeyti.SECOND
+    let s = online(true)?
+    assert s.deadline() == .Some(45 * sec)
+    assert ticks(mut s, 44 * sec) && sent(mut s).is_empty()
+    assert ticks(mut s, 45 * sec) && sent(mut s) == [skeyti.Packet.PingReq]
+    assert s.deadline() == .Some(55 * sec)
+    assert ticks(mut s, 54 * sec) && sent(mut s).is_empty()
+    assert !ticks(mut s, 55 * sec)
+    let r = online(true)?
+    assert ticks(mut r, 45 * sec)
+    let _ = r.take_packet(45 * sec)
+    r.receive(.PingResp, 46 * sec)?
+    assert r.deadline() == .Some(90 * sec)
+}
+
+test "a client that only sends still pings" {
+    let sec = skeyti.SECOND
+    let s = online(true)?
+    let _ = s.publish(msg("a", 0))?
+    let _ = s.take_packet(40 * sec)
+    assert ticks(mut s, 45 * sec) && sent(mut s) == [skeyti.Packet.PingReq]
+}
+
+test "keep-alive 0 never pings, and CONNACK has a deadline of its own" {
+    let o = options(true)
+    o.connect.keep_alive = 0
+    let s = skeyti.Session.new(move o)?
+    s.connected(0)
+    assert ticks(mut s, 9 * skeyti.SECOND)
+    assert !ticks(mut s, 10 * skeyti.SECOND)
+    assert give(mut s, .ConnAck(.Accepted(false))) == .None
+    assert s.deadline() == .None
+}
+
+test "2.3.1 identifiers wrap past 65535, skip 0 and skip those in use" {
+    let s = online(false)?
+    let _ = s.publish(msg("held", 1))?
+    let _ = sent(mut s)
+    for _ in 0..65534 {
+        let _ = s.publish(msg("a", 1))?
+        match move s.take_packet(0) {
+            .Some(.Publish(p)) => match p.delivery {
+                .AtLeastOnce { id, .. } => { assert give(mut s, .PubAck(id)) == .None },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let _ = s.take_event()
+    }
+    let _ = s.publish(msg("b", 1))?
+    // 1 is still held by the first publish.
+    assert sent(mut s) == [publish_of("b", .AtLeastOnce { id: 2, dup: false })]
+}
+
+test "no order of server packets traps, and every publish ends once" {
+    verify.property(seed: 31, trials: 800) { mut t =>
+        let clean = t.bool()
+        let s = try { online(clean)? } catch { _ => return false }
+        let asked: u64 = 0
+        let ended: u64 = 0
+        for _ in 0..t.pick(60) {
+            match t.pick(8) {
+                0 | 1 => {
+                    let m = msg("a", skeyti.Qos((t.pick(2) + 1).to_u8()))
+                    asked = asked + (try { let _ = s.publish(m)?; 1 } catch { _ => 0 })
+                },
+                2 => {
+                    s.disconnected(.ServerClosed)
+                    s.connected(0)
+                    let _ = give(mut s, .ConnAck(.Accepted(!clean && t.bool())))
+                },
+                3 => { let _ = ticks(mut s, t.pick(100) * skeyti.SECOND) },
+                4 => { let _ = give(mut s, gen_packet(mut t)) },
+                _ => {
+                    // Identifiers from the small range that is in use.
+                    let id = skeyti.PacketId((t.pick(6) + 1).to_u16())
+                    let p: skeyti.Packet = match t.pick(5) {
+                        0 => .PubAck(id), 1 => .PubRec(id), 2 => .PubComp(id), 3 => .PubRel(id),
+                        _ => publish_of("s", .ExactlyOnce { id, dup: t.bool() }),
+                    }
+                    let _ = give(mut s, p)
+                },
+            }
+            for e in events(mut s) { if e is .Published { .. } { ended = ended + 1 } }
+            let _ = sent(mut s)
+            if asked != ended + s.unfinished() { return false }
+        }
+        s.finish()
+        ended = ended + events(mut s).len()
+        asked == ended && s.unfinished() == 0
+    }
+}
