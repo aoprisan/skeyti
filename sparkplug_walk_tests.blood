@@ -36,11 +36,11 @@ test "Sparkplug: the walk tries every server that has not refused, and waits onc
     assert one.leave(false) == .Some(false) && one.at == 0 && one.leave(true) == .None
 }
 
-fn port(i: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(skeyti.tests.PORT + i.to_u16()) }
+fn port(i: u64) -> skeyti.Place { .Address(std.sys.SocketAddr.localhost(skeyti.tests.PORT + i.to_u16())) }
 
 fn several(servers: u64, host: Option<str>, v5: bool) -> EdgeOptions {
     let o = options(host, false, v5)
-    for i in 1..servers { o.others.push(Server { address: port(i) }) }
+    for i in 1..servers { o.others.push(Server { place: port(i) }) }
     o
 }
 
@@ -116,7 +116,7 @@ fn Site.turn_host(mut s: Site, online: bool) {
 }
 
 fn trip(seed: u64, faults: std.sim.NetFaults, v5: bool) -> str
-    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    needs { std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
     fails { EdgeError, skeyti.EncodeError, skeyti.RestoreError, std.os.Errno, std.sys.IoError }
 {
     std.sim.Env.seed(seed)
@@ -168,7 +168,7 @@ fn trip(seed: u64, faults: std.sim.NetFaults, v5: bool) -> str
 }
 
 test "Sparkplug: three servers that fail, and a host that is not on all of them" (seed: u64) {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
         let faults = std.sim.NetFaults { short_io: true, reset_one_in: 400, base_delay_ns: 2 * skeyti.tests.MS, max_jitter_ns: 30 * skeyti.tests.MS }
         assert trip(seed, faults, false)? == ""
         assert trip(seed, faults, true)? == ""
@@ -176,7 +176,7 @@ test "Sparkplug: three servers that fail, and a host that is not on all of them"
 }
 
 /// Runs a node between two servers for `turns` hundredths of a second.
-fn go(mut n: EdgeNode, mut a: Site, mut b: Site, turns: u64) -> Vec<EdgeEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+fn go(mut n: EdgeNode, mut a: Site, mut b: Site, turns: u64) -> Vec<EdgeEvent> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
     let got: Vec<EdgeEvent> = []
     for _ in 0..turns {
         a.serve()
@@ -187,7 +187,7 @@ fn go(mut n: EdgeNode, mut a: Site, mut b: Site, turns: u64) -> Vec<EdgeEvent> n
 }
 
 test "Sparkplug: servers that refuse are left out, and only all of them stop the node" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let a = Site.new(0, false)?
         let b = Site.new(1, false)?
         a.v.manner = .Refuse(.NotAuthorized)
@@ -212,7 +212,7 @@ test "Sparkplug: servers that refuse are left out, and only all of them stop the
 }
 
 test "Sparkplug: a server that never heard of the host gets some time, a silent one is left" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let a = Site.new(0, false)?
         let b = Site.new(1, false)?
         a.quiet = true
@@ -246,7 +246,7 @@ test "Sparkplug: a server that never heard of the host gets some time, a silent 
 }
 
 test "Sparkplug: a host sends the node to the next server, and a second node with its name stops it" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let a = Site.new(0, true)?
         let b = Site.new(1, true)?
         let n = EdgeNode.new(port(0), several(2, .None, true), metrics())?

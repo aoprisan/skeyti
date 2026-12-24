@@ -64,8 +64,10 @@ struct Server {
 
 fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } { Server.start_at(PORT)? }
 
-fn Server.start_at(port: u16) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+fn Server.start_at(port: u16) -> Server needs { std.sys.Net } fails { std.sys.IoError } { Server.start_on(std.sys.SocketAddr.localhost(port))? }
+
+fn Server.start_on(at: std.sys.SocketAddr) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(at, std.sys.ListenOptions {})?
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     Server {
         listener: std.os.into_raw(move listener), conn: .None, manner: .Normal, decoder: skeyti.Decoder.new(100000), out: std.bytes.Bytes.new(),
@@ -343,19 +345,19 @@ fn scram_client(password: str) -> skeyti.Client
     let session = auth_options(.Scram(login(password)?))
     session.connect.keep_alive = 20
     session.window = skeyti.Window(5)
-    skeyti.Client.new(std.sys.SocketAddr.localhost(PORT), skeyti.ClientOptions { session, backoff: skeyti.Backoff { first: 100 * MS, max: 1600 * MS }, dial_timeout: 2000 * MS, max_packet: 1000 })?
+    skeyti.Client.new(.Address(std.sys.SocketAddr.localhost(PORT)), skeyti.ClientOptions { session, backoff: skeyti.Backoff { first: 100 * MS, max: 1600 * MS }, dial_timeout: 2000 * MS, max_packet: 1000 })?
 }
 
 fn client_of(move connect: skeyti.Connect, move websocket: Option<skeyti.WebSocket>) -> skeyti.Client needs { std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
     let backoff = skeyti.Backoff { first: 100 * MS, max: 1600 * MS }
     skeyti.Client.new(
-        std.sys.SocketAddr.localhost(PORT),
+        .Address(std.sys.SocketAddr.localhost(PORT)),
         skeyti.ClientOptions { session: skeyti.Options { connect: move connect, window: 5 }, backoff, dial_timeout: 2000 * MS, max_packet: 1000, websocket },
     )?
 }
 
 /// Runs both sides in 10 ms turns for `time`, or until the client has an event.
-fn run(mut c: skeyti.Client, mut v: Server, time: u64) -> Option<skeyti.Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+fn run(mut c: skeyti.Client, mut v: Server, time: u64) -> Option<skeyti.Event> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
     let end = std.sys.Clock.now() + time
     while std.sys.Clock.now() < end {
         v.serve()
@@ -365,7 +367,7 @@ fn run(mut c: skeyti.Client, mut v: Server, time: u64) -> Option<skeyti.Event> n
 }
 
 test "connect, subscribe, publish at every QoS, receive, unsubscribe, disconnect" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(true)?
         errdefer { let _ = c.close() }
@@ -392,7 +394,7 @@ test "connect, subscribe, publish at every QoS, receive, unsubscribe, disconnect
 /// Publishes 40 messages while the network misbehaves, then lets it recover.
 /// The server keeps its session, so everything has to end, and the counts have to be right.
 fn chaos(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool) -> str
-    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    needs { std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
     fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
 {
     chaos_in(seed, faults, cuts, web, false)?
@@ -401,7 +403,7 @@ fn chaos(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool) -> str
 /// `chaos`, with MQTT 5, a server that takes two publishes at a time, and a SCRAM login that is repeated now
 /// and then, when `v5`.
 fn chaos_in(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: bool) -> str
-    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    needs { std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
     fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
 {
     std.sim.Env.seed(seed)
@@ -468,7 +470,7 @@ fn chaos_in(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: boo
 }
 
 test "delays, short reads and writes" (seed: u64) {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
         let faults = std.sim.NetFaults { short_io: true, eagain_one_in: 4, base_delay_ns: 5 * MS, max_jitter_ns: 80 * MS }
         assert chaos(seed, faults, false, false)? == ""
         assert chaos(seed, faults, false, true)? == ""
@@ -477,7 +479,7 @@ test "delays, short reads and writes" (seed: u64) {
 }
 
 test "resets in the middle of anything" (seed: u64) {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
         let faults = std.sim.NetFaults { short_io: true, reset_one_in: 60, base_delay_ns: 2 * MS, max_jitter_ns: 30 * MS }
         assert chaos(seed, faults, false, false)? == ""
         assert chaos(seed, faults, false, true)? == ""
@@ -486,7 +488,7 @@ test "resets in the middle of anything" (seed: u64) {
 }
 
 test "a server that keeps hanging up, and dials that time out" (seed: u64) {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
         let faults = std.sim.NetFaults { base_delay_ns: 5 * MS, max_jitter_ns: 60 * MS, connect_timeout_one_in: 3 }
         assert chaos(seed, faults, true, false)? == ""
         assert chaos(seed, faults, true, true)? == ""
@@ -495,7 +497,7 @@ test "a server that keeps hanging up, and dials that time out" (seed: u64) {
 }
 
 test "a partition is noticed by the keep-alive, and healed over" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(false)?
         errdefer { let _ = c.close() }
@@ -521,7 +523,7 @@ test "a partition is noticed by the keep-alive, and healed over" {
 
 test "waits double up to the limit, whether the port is closed or the server hangs up" {
     for closed in [true, false] {
-        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
             let v = Server.start()?
             v.manner = .HangUp
             let c = client(true)?
@@ -549,7 +551,7 @@ test "waits double up to the limit, whether the port is closed or the server han
 }
 
 test "a refusal for good stops the client, and an unavailable server does not" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         v.manner = .Refuse(.ServerUnavailable)
         let c = client(true)?
@@ -568,7 +570,7 @@ test "a refusal for good stops the client, and an unavailable server does not" {
 }
 
 test "garbage, an oversized packet and silence each end the connection" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         v.manner = .Garbage
         let c = client(true)?
@@ -586,7 +588,7 @@ test "garbage, an oversized packet and silence each end the connection" {
 }
 
 test "closing reports what is still open" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(false)?
         errdefer { let _ = c.close() }
@@ -603,7 +605,7 @@ test "closing reports what is still open" {
 }
 
 test "a flood in small packets is delivered whole and in order" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(true)?
         errdefer { let _ = c.close() }
@@ -628,7 +630,7 @@ test "a flood in small packets is delivered whole and in order" {
 }
 
 test "an application that was away does not lose a healthy connection" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(true)?
         errdefer { let _ = c.close() }
@@ -649,7 +651,7 @@ test "an application that was away does not lose a healthy connection" {
 }
 
 test "pings go out while the application works through a backlog of events" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         let c = client(true)?
         errdefer { let _ = c.close() }
@@ -675,7 +677,7 @@ fn post(mut c: skeyti.Client, m: skeyti.Message) -> Option<skeyti.Ticket> {
 
 test "a crash and a restart at any moment lose nothing and repeat nothing" (seed: u64) {
     provide {
-        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, skeyti.FileStore("session"),
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.MemFs, skeyti.FileStore("session"),
     } {
         std.sim.Env.seed(seed)
         let v = Server.start()?
@@ -725,7 +727,7 @@ test "a crash and a restart at any moment lose nothing and repeat nothing" (seed
 
 test "nothing is sent while the session cannot be saved" {
     provide {
-        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, skeyti.FileStore("dir/session"),
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.MemFs, skeyti.FileStore("dir/session"),
     } {
         let v = Server.start()?
         let c = client(false)?
@@ -750,7 +752,7 @@ test "nothing is sent while the session cannot be saved" {
 
 test "closing with a store keeps open publishes for the next run" {
     provide {
-        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs, skeyti.FileStore("session"),
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.MemFs, skeyti.FileStore("session"),
     } {
         let v = Server.start()?
         let c = client(false)?
@@ -776,7 +778,7 @@ test "closing with a store keeps open publishes for the next run" {
 }
 
 test "MQTT 6: over a WebSocket, a refused upgrade, silence, then everything works" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
         let v = Server.start()?
         v.web = true
         v.denial = .Some("HTTP/1.1 503 Busy\r\n\r\n")
@@ -811,7 +813,7 @@ test "MQTT 6: over a WebSocket, a refused upgrade, silence, then everything work
 }
 
 test "MQTT 5: connect, limits, publish, receive, unsubscribe" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         v.speak5([.MaximumQos(1), .ResponseInfo("here")])
         let c = client5()?
@@ -835,7 +837,7 @@ test "MQTT 5: connect, limits, publish, receive, unsubscribe" {
 }
 
 test "MQTT 5: a client told that its session was taken over stays away, one told to wait comes back" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         v.speak5([])
         v.manner = .Refuse(.Code(skeyti.Reason { code: 0x9F }))
@@ -858,7 +860,7 @@ test "MQTT 5: a client told that its session was taken over stays away, one told
 }
 
 test "MQTT 5: SCRAM over the network, on every connection and again on a live one" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
         let v = Server.start()?
         v.speak5([])
         v.peer = [Peer { password: PEPPER.clone() }]
@@ -902,12 +904,12 @@ test "MQTT 5: SCRAM over the network, on every connection and again on a live on
 }
 
 test "MQTT 5: the program answers for a method of its own" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         v.speak5([])
         v.manner = .Silent
         let session = auth_options(own([1]))
-        let c = skeyti.Client.new(std.sys.SocketAddr.localhost(PORT), skeyti.ClientOptions { session })?
+        let c = skeyti.Client.new(.Address(std.sys.SocketAddr.localhost(PORT)), skeyti.ClientOptions { session })?
         errdefer { let _ = c.close() }
         assert run(mut c, mut v, 50 * MS) == .None
         v.say(step(0x18, "m", [2]))
@@ -929,7 +931,7 @@ test "MQTT 5: the program answers for a method of its own" {
 }
 
 test "MQTT 5: a server that only knows 3.1.1 stops the client" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = Server.start()?
         v.manner = .Garbage
         v.speak5([])

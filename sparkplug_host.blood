@@ -572,9 +572,9 @@ pub linear struct HostApp {
     priv rival: u64,
 }
 
-/// A host for the server at `address`. It connects on the first `next`. The client identifier has to
+/// A host for the server at `place`. It connects on the first `next`. The client identifier has to
 /// be unique, like `options.id`.
-pub fn HostApp.new(address: std.sys.SocketAddr, move options: HostOptions) -> HostApp
+pub fn HostApp.new(move place: skeyti.Place, move options: HostOptions) -> HostApp
     needs { std.sys.Poll, std.sys.Clock, skeyti.Store }
     fails { HostError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
 {
@@ -588,7 +588,7 @@ pub fn HostApp.new(address: std.sys.SocketAddr, move options: HostOptions) -> Ho
     with.session.connect.will = .Some(state_will(id, stamp))
     // `close` says goodbye itself, with the time of the goodbye.
     with.session.will_on_leaving = false
-    let client = skeyti.Client.new(address, move with)?
+    let client = skeyti.Client.new(move place, move with)?
     HostApp { client, plant, id, groups, asked: .None, birth: .None, again: false, online: false, stamp, connects: 0, rival: 0 }
 }
 
@@ -626,7 +626,7 @@ pub fn HostApp.request_rebirth(mut h: HostApp, node: NodeId) needs { std.sys.Clo
 
 /// Runs the host until something happened or `timeout` nanoseconds passed. Call it again and again: see
 /// `skeyti.Client.next`.
-pub fn HostApp.next(mut h: HostApp, timeout: u64) -> Option<HostEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+pub fn HostApp.next(mut h: HostApp, timeout: u64) -> Option<HostEvent> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
     let start = std.sys.Clock.now()
     loop {
         let now = std.sys.Clock.now()
@@ -746,7 +746,7 @@ priv fn HostApp.hear_state(mut h: HostApp, m: skeyti.Message) {
 
 /// Says that this host is offline (tck-id-host-topic-phid-death-payload-disconnect-clean), waits for the
 /// server to have that, and closes the connection. Takes at most about two seconds.
-pub fn HostApp.close(move h: HostApp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+pub fn HostApp.close(move h: HostApp) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
     let start = std.sys.Clock.now()
     let last: Option<skeyti.Ticket> = .None
     if h.client.is_online() { last = try { .Some(h.client.publish(state_message(h.id, false, std.num.max(wall_ms(), h.stamp)))?) } catch { _ => .None } }

@@ -440,7 +440,7 @@ fn Watch.look(mut w: Watch, v: skeyti.tests.Server) {
 /// Runs a node for a while, with values, rebirths, devices, cuts and a host that comes and goes.
 /// Then lets it settle and compares.
 fn shift(seed: u64, faults: std.sim.NetFaults, v5: bool, with_host: bool) -> str
-    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    needs { std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
     fails { EdgeError, skeyti.EncodeError, skeyti.RestoreError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
 {
     std.sim.Env.seed(seed)
@@ -454,7 +454,7 @@ fn shift(seed: u64, faults: std.sim.NetFaults, v5: bool, with_host: bool) -> str
         v.peer = [skeyti.tests.Peer { password: skeyti.tests.PEPPER.clone() }]
         o.client.session.auth = .Some(.Scram(skeyti.tests.login(skeyti.tests.PEPPER)?))
     }
-    let n = EdgeNode.new(std.sys.SocketAddr.localhost(skeyti.tests.PORT), move o, metrics())?
+    let n = EdgeNode.new(.Address(std.sys.SocketAddr.localhost(skeyti.tests.PORT)), move o, metrics())?
     errdefer { n.close() }
     n.add_device("pump", metrics())?
     std.sim.Env.set_net_faults(faults)
@@ -520,7 +520,7 @@ fn state_packet(online: bool, at: u64) -> skeyti.Publish {
 }
 
 test "Sparkplug: cuts, resets, rebirths and a host that comes and goes" (seed: u64) {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
         let faults = std.sim.NetFaults { short_io: true, reset_one_in: 400, base_delay_ns: 2 * skeyti.tests.MS, max_jitter_ns: 30 * skeyti.tests.MS }
         assert shift(seed, faults, false, false)? == ""
         assert shift(seed, faults, true, false)? == ""
@@ -530,11 +530,11 @@ test "Sparkplug: cuts, resets, rebirths and a host that comes and goes" (seed: u
 }
 
 test "Sparkplug: a message the server does not take" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
         let v = skeyti.tests.Server.start()?
         v.listens = true
         v.speak5([.MaximumPacketSize(400)])
-        let n = EdgeNode.new(std.sys.SocketAddr.localhost(skeyti.tests.PORT), options(.None, false, true), [Metric { name: "note", value: .String("") }])?
+        let n = EdgeNode.new(.Address(std.sys.SocketAddr.localhost(skeyti.tests.PORT)), options(.None, false, true), [Metric { name: "note", value: .String("") }])?
         errdefer { n.close() }
         n.add_device("big", [Metric { name: "text", value: .String("x".repeat(500)) }])?
         n.add_device("small", metrics())?

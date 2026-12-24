@@ -48,7 +48,12 @@ pub linear struct Client {
     priv websocket: Vec<WebSocket>,
     priv decoder: Decoder,
     priv version: Version,
-    priv address: std.sys.SocketAddr,
+    priv place: Place,
+    /// Addresses of `place` that this attempt has not tried yet, and the one in use or used last.
+    priv addresses: Vec<std.sys.SocketAddr>,
+    priv address: Option<std.sys.SocketAddr>,
+    /// The one that took a connection last and did not let us in.
+    priv avoid: Option<std.sys.SocketAddr>,
     priv max_packet: u64,
     priv dial_timeout: u64,
     priv backoff: Backoff,
@@ -70,9 +75,9 @@ pub linear struct Client {
     priv rng: u64,
 }
 
-/// A client for the server at `address`. It connects on the first `next`. When the `Store` holds a
+/// A client for the server at `place`. It connects on the first `next`. When the `Store` holds a
 /// session, it goes on with that one: outcomes and messages of the last run come first.
-pub fn Client.new(address: std.sys.SocketAddr, move options: ClientOptions) -> Client needs { std.sys.Poll, std.sys.Clock, Store } fails { EncodeError, RestoreError, std.sys.IoError } {
+pub fn Client.new(move place: Place, move options: ClientOptions) -> Client needs { std.sys.Poll, std.sys.Clock, Store } fails { EncodeError, RestoreError, std.sys.IoError } {
     let ClientOptions { session: with, max_packet, dial_timeout, websocket: wanted, backoff } = move options
     let websocket: Vec<WebSocket> = []
     if move wanted is .Some(w) { websocket.push(move w) }
@@ -90,7 +95,7 @@ pub fn Client.new(address: std.sys.SocketAddr, move options: ClientOptions) -> C
     }
     let poller = std.sys.Poll.open()?
     Client {
-        session, websocket, decoder: Decoder.speaking(version, max_packet), version, address, max_packet, dial_timeout, backoff, poller, ready: [],
+        session, websocket, decoder: Decoder.speaking(version, max_packet), version, place, addresses: [], address: .None, avoid: .None, max_packet, dial_timeout, backoff, poller, ready: [],
         link: .Waiting(now), fd: .None, watching: (false, false),
         out: std.bytes.Bytes.new(), out_at: 0, scratch: std.bytes.Bytes.new(),
         last_wait: 0, wait_before: 0, online_since: .None, connects: 0, rng: if rng == 0 { 1 } else { rng },
@@ -130,8 +135,9 @@ pub fn Client.reconnect(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sy
 /// and the next call to `next`, and only without a session: what one server knows of open messages the
 /// other does not, so this is not `pub`. `soon` leaves out the wait that was due, but for a short random one.
 /// Answers with the WebSocket of the last server.
-fn Client.aim(mut c: Client, address: std.sys.SocketAddr, move websocket: Vec<WebSocket>, soon: bool) -> Vec<WebSocket> needs { std.sys.Clock } {
-    c.address = address
+fn Client.aim(mut c: Client, place: Place, move websocket: Vec<WebSocket>, soon: bool) -> Vec<WebSocket> needs { std.sys.Clock } {
+    c.place = place.clone()
+    c.avoid = .None
     if soon || c.link is .Stopped {
         let now = std.sys.Clock.now()
         if soon {
@@ -173,8 +179,8 @@ pub fn Client.unsubscribe(mut c: Client, filters: Vec<str>) -> Ticket fails { Re
 /// Runs the connection until something happened or `timeout` nanoseconds passed. Call it again and
 /// again: reading, writing, saving, keep-alive and reconnecting only happen in here. With a store,
 /// calling it again also says that the last event was dealt with: one that was not comes again after
-/// a restart.
-pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
+/// a restart. Only looking up the server's name can take longer than `timeout`, while there is no connection.
+pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Store } {
     let end = add(std.sys.Clock.now(), timeout)
     loop {
         // An event that is already waiting comes first. Nothing more is read before the application
@@ -272,15 +278,16 @@ priv fn Client.farewell(mut c: Client, end: u64) needs { std.sys.Net, std.sys.Po
 priv fn add(a: u64, b: u64) -> u64 { if a > 18446744073709551615 - b { 18446744073709551615 } else { a + b } }
 
 /// One wait, ending at `end` or when a timer is due, and the work it brought.
-priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } fails { Down } {
+priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Store } fails { Down } {
     match c.link {
         .Stopped => { let _ = c.wait_for(false, false, left(now, end))? },
-        .Waiting(until) => if now >= until { c.record()?; c.dial(now)? } else { let _ = c.wait_for(false, false, left(now, std.num.min(until, end)))? },
+        .Waiting(until) => if now >= until { c.record()?; c.look_up()?; c.dial()? } else { let _ = c.wait_for(false, false, left(now, std.num.min(until, end)))? },
         .Dialing(since) => {
             let limit = add(since, c.dial_timeout)
-            if now >= limit { fail Down.NoReply }
+            if now >= limit { return c.dial_other(.NoReply)? }
             if c.wait_for(false, true, left(now, std.num.min(limit, end)))? {
-                if c.fd is .Some(fd) { try { std.sys.Net.connect_finish(fd)? } catch { e => fail Down.Network { kind: e.kind } } }
+                let failed: Option<Down> = if c.fd is .Some(fd) { try { std.sys.Net.connect_finish(fd)?; .None } catch { e => .Some(network(e)) } } else { .None }
+                if failed is .Some(why) { return c.dial_other(why)? }
                 c.opened(std.sys.Clock.now())?
             }
         },
@@ -342,18 +349,42 @@ priv fn Client.wait_for(mut c: Client, read: bool, write: bool, timeout: u64) ->
     } catch { e => fail network(e) }
 }
 
-priv fn Client.dial(mut c: Client, now: u64) needs { std.sys.Net, Store } fails { Down } {
-    let started = try { std.sys.Net.connect_start(c.address)? } catch { e => fail network(e) }
-    match move started {
-        .Connected(fd) => {
-            c.hold(move fd)
-            c.opened(now)?
-        },
-        .InProgress(fd) => {
-            c.hold(move fd)
-            c.link = .Dialing(now)
-        },
+/// Finds out where the server is now.
+priv fn Client.look_up(mut c: Client) needs { std.sys.Dns } fails { Down } {
+    c.addresses = try { c.place.find(c.avoid)? } catch { error => fail Down.Lookup { error } }
+}
+
+/// Dials the first address left that can be dialed.
+priv fn Client.dial(mut c: Client) needs { std.sys.Net, std.sys.Clock, Store } fails { Down } {
+    let why = Down.Lookup { error: .NotFound }
+    while !c.addresses.is_empty() {
+        let at = c.addresses[0]
+        c.addresses.drop_front(1)
+        c.address = .Some(at)
+        let started: Option<std.os.TcpConnectStart> = try { .Some(std.sys.Net.connect_start(at)?) } catch { e => { why = network(e); .None } }
+        let .Some(way) = move started else { continue() }
+        // A lookup may have taken a while.
+        let now = std.sys.Clock.now()
+        match move way {
+            .Connected(fd) => {
+                c.hold(move fd)
+                c.opened(now)?
+            },
+            .InProgress(fd) => {
+                c.hold(move fd)
+                c.link = .Dialing(now)
+            },
+        }
+        return
     }
+    fail why
+}
+
+/// There was no connection to be had, because of `why`: on to the next address, if there is one.
+priv fn Client.dial_other(mut c: Client, why: Down) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } fails { Down } {
+    if c.addresses.is_empty() { fail why }
+    c.let_go()
+    c.dial()?
 }
 
 priv fn Client.hold(mut c: Client, move fd: std.os.Fd) needs { std.sys.Net } {
@@ -472,14 +503,22 @@ priv fn Client.random(mut c: Client) -> u64 {
     x
 }
 
-/// Closes the connection, tells the session, and plans the next attempt.
-priv fn Client.drop_link(mut c: Client, why: Down) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
-    let now = std.sys.Clock.now()
+/// Closes the socket, if there is one.
+priv fn Client.let_go(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
     if move std.mem.replace(mut c.fd, .None) is .Some(fd) {
         std.sys.Poll.deregister(mut c.poller, fd.borrow().raw_fd()) ?? ()
         std.sys.Net.close_quiet(move fd)
     }
     c.watching = (false, false)
+}
+
+/// Closes the connection, tells the session, and plans the next attempt.
+priv fn Client.drop_link(mut c: Client, why: Down) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
+    let now = std.sys.Clock.now()
+    // Of an address that takes connections and leads nowhere the next attempt should not begin with.
+    let reached = c.link is .Open || c.link is .Upgrading(_)
+    if reached { c.avoid = if c.online_since.is_some() { .None } else { c.address } }
+    c.let_go()
     c.out.clear()
     c.out_at = 0
     c.decoder = Decoder.speaking(c.version, c.max_packet)
@@ -491,7 +530,7 @@ priv fn Client.drop_link(mut c: Client, why: Down) needs { std.sys.Net, std.sys.
     c.link = match why {
         .Refused(.ServerUnavailable) => c.plan(now),
         .Refused(.Code(reason)) => if may_pass(reason) { c.plan(now) } else { .Stopped },
-        .Refused(_) => .Stopped,
+        .Refused(_) | .Lookup(.Invalid) => .Stopped,
         // Not authorized, use another server, server moved, and session taken over: two clients with one
         // identifier would otherwise throw each other out for ever.
         .Told(reason) => match reason.code { 0x87 | 0x8E | 0x9C | 0x9D => .Stopped, _ => c.plan(now) },

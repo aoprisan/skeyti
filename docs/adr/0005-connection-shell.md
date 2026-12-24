@@ -25,5 +25,4 @@ stop the client, because trying again gives the same answer.
 for at most a second. Closing with unread input would reset the connection, and the server could miss
 the DISCONNECT and publish the will.
 
-**Addresses.** `Client.new` takes a `SocketAddr`. Looking names up would block and need `Dns`, so it is
-the caller's to do.
+**Addresses.** At first `Client.new` took only a `SocketAddr`. Names came with ADR 0015, and `Dns` with them.

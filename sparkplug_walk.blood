@@ -3,7 +3,7 @@ namespace skeyti.sparkplug
 
 /// A server for `EdgeOptions.others`.
 pub struct Server {
-    pub address: std.sys.SocketAddr,
+    pub place: skeyti.Place,
     /// As `skeyti.ClientOptions.websocket`. Every server needs one of its own.
     pub websocket: Option<skeyti.WebSocket> = .None,
 }

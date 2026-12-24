@@ -1,0 +1,85 @@
+/// Where a server is: an address, or a name to look up. Decisions are in ADR 0015.
+namespace skeyti
+
+/// How many addresses of one name are tried in one attempt to connect.
+pub const MAX_ADDRESSES: u64 = 16
+
+@derive(Eq, Hash)
+pub enum Place {
+    Address { at: std.sys.SocketAddr },
+    /// Looked up before every attempt to connect, so that a server may move. The lookup is the system's: it can take
+    /// longer than the timeout given to `Client.next`, which waits for it.
+    Name { host: str, port: u16 },
+}
+
+impl Show for Place {
+    fn show(x: Self, mut s: str) {
+        match x { .Address(at) => s.push(at.text()), .Name { host, port } => s.push("$host:$port") }
+    }
+}
+
+/// `127.0.0.1:1883`, `[::1]:1883` or `broker.example:1883`. The port has to be there.
+pub fn Place.parse(text: str) -> Place fails { std.Malformed } {
+    let literal: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(text)?) } catch { std.Malformed { .. } => .None }
+    if literal is .Some(at) { return .Address(at) }
+    let parts = text.split(":")
+    if parts.len() != 2 || !is_host(parts[0]) { fail std.Malformed { at: 0 } }
+    let digits = parts[1].clone()
+    if digits.is_empty() { fail std.Malformed { at: 0 } }
+    for i in 0..digits.len() { if digits.byte(i) < '0' || digits.byte(i) > '9' { fail std.Malformed { at: 0 } } }
+    let n = std.num.parse_u64(digits) ?? 0
+    if n == 0 || n > 65535 { fail std.Malformed { at: 0 } }
+    .Name { host: parts[0].clone(), port: n.to_u16() }
+}
+
+/// Letters, digits, dots, hyphens and underscores, and not only digits and dots: that is an address with a slip in it,
+/// which some systems would read as another address.
+priv fn is_host(s: str) -> bool {
+    if s.is_empty() || s.len() > std.sys.DNS_MAX_HOST_LEN { return false }
+    let named = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_'
+        if !letter && c != '.' && !(c >= '0' && c <= '9') { return false }
+        named = named || letter
+    }
+    named
+}
+
+/// Why a name gave no address.
+@derive(Copy, Eq, Hash, Show)
+pub enum LookupError {
+    /// Nothing that can be a name. The client stops.
+    Invalid,
+    /// No such name, or it has no address. That can be so only for now, as while a machine starts.
+    NotFound,
+    /// The name server did not answer, or could not.
+    Unavailable,
+    /// Anything else, with the system's own number for it, or 0.
+    Other { code: i32 },
+}
+
+/// The addresses of `p`, in the order to try them. `avoid` goes to the end: it did not let us in last time.
+fn Place.find(p: Place, avoid: Option<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { LookupError } {
+    let (host, port) = match p { .Address(at) => return [at], .Name { host, port } => (host.clone(), port) }
+    if !is_host(host) { fail LookupError.Invalid }
+    let found = try { std.sys.Dns.resolve(host)? } catch {
+        std.sys.DnsError.InvalidHost { .. } => fail LookupError.Invalid,
+        std.sys.DnsError.NotFound { .. } => fail LookupError.NotFound,
+        std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } => fail LookupError.Unavailable,
+        std.sys.DnsError.OutOfMemory { .. } => fail LookupError.Other { code: 0 },
+        std.sys.DnsError.Platform { code, .. } => fail LookupError.Other { code },
+    }
+    let all: Vec<std.sys.SocketAddr> = []
+    for text in found {
+        // What the system says and we cannot read is as good as not there.
+        let one: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(text, port)?) } catch { std.Malformed { .. } => .None }
+        if one is .Some(at) && !all.contains(at) && all.len() < MAX_ADDRESSES { all.push(at) }
+    }
+    if all.is_empty() { fail LookupError.NotFound }
+    if avoid is .Some(bad) && all.contains(bad) {
+        all.retain { a => a != bad }
+        all.push(bad)
+    }
+    all
+}

@@ -31,7 +31,7 @@ fn switch_in(w: skeyti.sparkplug.Reading) -> Option<bool> {
 }
 
 fn simulate(to: examples.Target, others: Vec<examples.Target>, group: str, node: str, seconds: u64, host: Option<str>) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
     fails { skeyti.sparkplug.EdgeError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError, std.NotFound }
 {
     let password: Option<Vec<u8>> = if std.sys.Env.var("MQTT_PASSWORD") is .Some(p) { .Some(std.bytes.of_str(p)) } else { .None }
@@ -41,8 +41,8 @@ fn simulate(to: examples.Target, others: Vec<examples.Target>, group: str, node:
         backoff: skeyti.Backoff { first: skeyti.SECOND / 5, max: 5 * skeyti.SECOND },
     }
     let options = skeyti.sparkplug.EdgeOptions { group: group.clone(), node: node.clone(), primary_host: host.clone(), aliases: true, client: move client }
-    for t in others { options.others.push(skeyti.sparkplug.Server { address: t.at, websocket: t.websocket()? }) }
-    let n = skeyti.sparkplug.EdgeNode.new(to.at, move options, [
+    for t in others { options.others.push(skeyti.sparkplug.Server { place: t.at.clone(), websocket: t.websocket()? }) }
+    let n = skeyti.sparkplug.EdgeNode.new(to.at.clone(), move options, [
         skeyti.sparkplug.Metric { name: "count", value: .UInt32(0) }, skeyti.sparkplug.Metric { name: "Tank", value: tank(.None, 0.0, false) },
     ])?
     errdefer { n.close() }
@@ -91,7 +91,7 @@ fn simulate(to: examples.Target, others: Vec<examples.Target>, group: str, node:
     if live { 0 } else { 1 }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store } {
     let a = std.os.args()
     if a.len() == 4 || a.len() == 5 {
         let seconds: Option<u64> = try { .Some(std.num.parse_u64(a[3])?) } catch { _ => .None }

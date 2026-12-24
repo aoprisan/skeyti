@@ -27,7 +27,7 @@ fn text(v: skeyti.sparkplug.Value) -> str {
 }
 
 fn watch(to: examples.Target, id: str, seconds: u64, groups: Vec<str>) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
     fails { skeyti.sparkplug.HostError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
 {
     let password: Option<Vec<u8>> = if std.sys.Env.var("MQTT_PASSWORD") is .Some(p) { .Some(std.bytes.of_str(p)) } else { .None }
@@ -36,7 +36,7 @@ fn watch(to: examples.Target, id: str, seconds: u64, groups: Vec<str>) -> u8
         session: skeyti.Options { connect: move connect }, websocket: to.websocket()?,
         backoff: skeyti.Backoff { first: skeyti.SECOND / 5, max: 5 * skeyti.SECOND },
     }
-    let h = skeyti.sparkplug.HostApp.new(to.at, skeyti.sparkplug.HostOptions { id: id.clone(), groups: groups.clone(), client: move client })?
+    let h = skeyti.sparkplug.HostApp.new(to.at.clone(), skeyti.sparkplug.HostOptions { id: id.clone(), groups: groups.clone(), client: move client })?
     errdefer { h.close() }
     let seen: Vec<Seen> = []
     let start = std.sys.Clock.now()
@@ -87,7 +87,7 @@ fn remember(mut seen: Vec<Seen>, node: skeyti.sparkplug.NodeId, device: Option<s
     seen.push(Seen { node: node.clone(), device: device.clone(), name: name.clone() })
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store } {
     let a = std.os.args()
     if a.len() == 3 || a.len() == 4 {
         let seconds: Option<u64> = try { .Some(std.num.parse_u64(a[2])?) } catch { _ => .None }

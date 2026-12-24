@@ -6,15 +6,10 @@ pub fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n
 
 pub fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 
-/// `text` as a socket address such as `127.0.0.1:1883`.
-pub fn address(text: str) -> Option<std.sys.SocketAddr> {
-    try { .Some(std.sys.SocketAddr.parse(text)?) } catch { std.Malformed { .. } => .None }
-}
-
 /// Where the server is, the path when it is to be reached over a WebSocket, and which MQTT to speak.
-pub struct Target { pub at: std.sys.SocketAddr, host: str, path: Option<str>, pub version: skeyti.Version }
+pub struct Target { pub at: skeyti.Place, host: str, path: Option<str>, pub version: skeyti.Version }
 
-/// `127.0.0.1:1883` for TCP, or `ws://127.0.0.1:8080/mqtt`. MQTT 5 with `5:` in front of either.
+/// `127.0.0.1:1883` or `localhost:1883` for TCP, or `ws://127.0.0.1:8080/mqtt`. MQTT 5 with `5:` in front of either.
 pub fn target(full: str) -> Option<Target> {
     let v5 = full.starts_with("5:")
     let text: str = if v5 { full[2..full.len()].clone() } else { full.clone() }
@@ -22,7 +17,8 @@ pub fn target(full: str) -> Option<Target> {
     let rest: str = if web { text[5..text.len()].clone() } else { text.clone() }
     let slash = if web { rest.find("/") ?? rest.len() } else { rest.len() }
     let host: str = rest[0..slash].clone()
-    let .Some(at) = address(host) else { return .None }
+    let place: Option<skeyti.Place> = try { .Some(skeyti.Place.parse(host)?) } catch { _ => .None }
+    let .Some(at) = place else { return .None }
     let path: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
     .Some(Target { at, host, path: if web { .Some(path) } else { .None }, version: if v5 { .V5 } else { .V311 } })
 }
@@ -57,5 +53,5 @@ pub fn connect(to: Target, client_id: str, clean: bool) -> skeyti.Client
         version: to.version,
     }
     let aliases = to.aliases()
-    skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: aliases, aliases_out: aliases, auth: auth()? }, websocket: to.websocket()? })?
+    skeyti.Client.new(to.at.clone(), skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: aliases, aliases_out: aliases, auth: auth()? }, websocket: to.websocket()? })?
 }

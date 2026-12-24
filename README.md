@@ -9,7 +9,7 @@ The name: Icelandic for "message" or "telegram".
 ## Limits
 
 - **No TLS.** Everything travels in the clear, user names and passwords included. Blood's own TLS and
-  cryptography are unaudited, so adding them would not make this safe either.
+  cryptography are early, unaudited and, in their authors' words, not for production.
 - **The session is only in memory unless you provide a `FileStore`** ([below](#surviving-a-restart)).
   Without one, unfinished messages are gone when the process ends, and if it comes back with the same
   client identifier and `clean_session: false`, QoS 2 is no longer exactly once.
@@ -37,7 +37,8 @@ The name: Icelandic for "message" or "telegram".
 - **Sparkplug without metadata and extensions.** An edge node can have several servers, a `HostApp` has one.
   The official test kit was not run. Values that change while the node is offline are lost, except the last
   of each metric, unless you keep them yourself.
-- No name lookup: `Client.new` takes an IP address and a port.
+- **Looking up a name blocks.** `next` can then take longer than its timeout, but only while there is no
+  connection. Give an address if that is too long. Without TLS nothing proves that the name led to your server.
 - Tested on Linux, against the simulated network and Mosquitto 2.0.18, for SCRAM with a plugin of our own in it. mochi-mqtt 2.7.9 was tried with MQTT 5
   and an uncut connection only. It answers QoS 1 publishes with a reason code that MQTT 5 does not allow there, and
   this client hangs up on that; the test corrects it in the broker.
@@ -47,9 +48,9 @@ The name: Icelandic for "message" or "telegram".
 ## Use
 
 ```blood
-fn report(at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError, skeyti.PublishError } {
+fn report() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError, skeyti.PublishError } {
     let connect = skeyti.Connect { client_id: "greenhouse-7", clean_session: false }
-    let c = skeyti.Client.new(at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect } })?
+    let c = skeyti.Client.new(.Name { host: "broker.example", port: 1883 }, skeyti.ClientOptions { session: skeyti.Options { connect: move connect } })?
     errdefer { let _ = c.close() }
     // Queued until there is a connection.
     let _ = c.publish(skeyti.Message { topic: "greenhouse/7/temperature", payload: std.bytes.of_str("21.5"), qos: 1 })?
@@ -89,13 +90,20 @@ provide { skeyti.FileStore("/var/lib/greenhouse/session") } { report(at)? }
 
 `examples/restart.blood` is a program that can be killed at any moment.
 
+## Where the server is
+
+`.Address(at)` with a `std.sys.SocketAddr`, `.Name { host, port }`, or `skeyti.Place.parse("broker.example:1883")` for
+text from a user. A name is looked up before every attempt to connect, and all its addresses are tried before the
+client waits. `Disconnected(.Lookup(why))` says that there was none; the client keeps trying
+([ADR 0015](docs/adr/0015-host-names.md)). Your program needs `std.sys.Dns` and the `.Net` capability.
+
 ## Over a WebSocket
 
 ```blood
 skeyti.ClientOptions { session: options, websocket: .Some(skeyti.WebSocket.new("broker.example:8080", "/mqtt")?) }
 ```
 
-`Client.new` still takes the IP address and port to connect to. The host is for the request. `WebSocket.new`
+`Client.new` still takes the place to connect to. The host here is for the request. `WebSocket.new`
 needs `std.sys.Random`, and so your package the `.Random` capability; nothing else does but `Scram.new`.
 
 ## MQTT 5
@@ -155,11 +163,11 @@ The decisions are in [ADR 0014](docs/adr/0014-enhanced-authentication.md).
 ## Sparkplug
 
 ```blood
-fn tank(at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.sparkplug.EdgeError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
+fn tank(move at: skeyti.Place) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.sparkplug.EdgeError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
     let client = skeyti.ClientOptions { session: skeyti.Options { connect: skeyti.Connect { client_id: "plant-tank-7" } } }
     let options = skeyti.sparkplug.EdgeOptions { group: "plant", node: "tank-7", aliases: true, client: move client }
     // Everything that will ever be reported is declared first.
-    let n = skeyti.sparkplug.EdgeNode.new(at, move options, [skeyti.sparkplug.Metric { name: "level", value: .Double(0.0) }])?
+    let n = skeyti.sparkplug.EdgeNode.new(move at, move options, [skeyti.sparkplug.Metric { name: "level", value: .Double(0.0) }])?
     errdefer { n.close() }
     n.add_device("pump", [skeyti.sparkplug.Metric { name: "on", value: .Boolean(false) }])?
     while !n.is_stopped() {
@@ -210,9 +218,9 @@ fn motors() -> Vec<skeyti.sparkplug.Metric> {
 The other side is a host application:
 
 ```blood
-fn control_room(at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.sparkplug.HostError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
+fn control_room(move at: skeyti.Place) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.sparkplug.HostError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
     let client = skeyti.ClientOptions { session: skeyti.Options { connect: skeyti.Connect { client_id: "control-room" } } }
-    let h = skeyti.sparkplug.HostApp.new(at, skeyti.sparkplug.HostOptions { id: "control-room", groups: ["plant"], client: move client })?
+    let h = skeyti.sparkplug.HostApp.new(move at, skeyti.sparkplug.HostOptions { id: "control-room", groups: ["plant"], client: move client })?
     errdefer { h.close() }
     while !h.is_stopped() {
         match move h.next(skeyti.SECOND) {
@@ -250,7 +258,7 @@ blood build examples.sub_cli.main -o sub
 ./pub 127.0.0.1:1883 greenhouse/7/temperature 21.5 1
 ```
 
-Instead of `127.0.0.1:1883` both take `ws://127.0.0.1:8080/mqtt`. Put `5:` in front for MQTT 5. A user name and password come from `MQTT_USER` and
+Instead of `127.0.0.1:1883` both take a name, as `localhost:1883`, or `ws://127.0.0.1:8080/mqtt`. Put `5:` in front for MQTT 5. A user name and password come from `MQTT_USER` and
 `MQTT_PASSWORD`, those for SCRAM from `MQTT_SCRAM_USER` and `MQTT_SCRAM_PASSWORD`.
 
 ## Inside

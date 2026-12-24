@@ -25,10 +25,11 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 
 - MQTT 3.1.1 is the default, MQTT 5 a choice in `Connect.version` (ADR 0008). Both share the session. What a version does not
   have is refused, never dropped.
+- A server is a `Place`; names are looked up anew for every attempt, which blocks (ADR 0015).
 - Topic aliases never leave the session: messages, events and saved sessions hold topics (ADR 0011).
 - Enhanced authentication (`auth.blood`, ADR 0014): SCRAM-SHA-256 is the session's work, any other method the
   program's. Nothing is sent before a SCRAM server has proven itself.
-- Three layers: codec (no `needs`; `websocket.blood` belongs here too), session (no `needs`, takes the time as an argument), connection (`Net`, `Poll`, `Clock`, and `Store`, which only needs `Fs` when the program provides `FileStore`).
+- Three layers: codec (no `needs`; `websocket.blood` belongs here too), session (no `needs`, takes the time as an argument), connection (`Net`, `Dns`, `Poll`, `Clock`, and `Store`, which only needs `Fs` when the program provides `FileStore`).
 - Network bytes are hostile. Malformed input gives a typed error and closes the connection. It never traps, and a length field never causes an allocation before it passes a limit the caller set.
 - Use refinement types for wire limits: remaining length, packet identifiers (never 0), QoS 0 to 2.
 - QoS rules are exact. QoS 1 may deliver twice. QoS 2 delivers once within a session. A publish whose acknowledgement never came has an unknown outcome, and the API says so.

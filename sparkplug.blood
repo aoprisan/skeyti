@@ -559,26 +559,26 @@ pub linear struct EdgeNode {
 
 /// The WebSocket is with the client while the node is at this server. It is moved, never copied: a copy
 /// would use its masks again.
-struct KnownServer { address: std.sys.SocketAddr, websocket: Vec<skeyti.WebSocket> }
+struct KnownServer { place: skeyti.Place, websocket: Vec<skeyti.WebSocket> }
 
 /// The wall clock in milliseconds since 1970, in UTC as every Sparkplug timestamp.
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1000000 }
 
-/// A node that reports on `metrics`, for the server at `address`. It connects on the first `next`.
+/// A node that reports on `metrics`, for the server at `place`. It connects on the first `next`.
 /// `group` and `node` together have to be unique among all nodes, and so does the client identifier.
-pub fn EdgeNode.new(address: std.sys.SocketAddr, move options: EdgeOptions, metrics: Vec<Metric>) -> EdgeNode
+pub fn EdgeNode.new(move place: skeyti.Place, move options: EdgeOptions, metrics: Vec<Metric>) -> EdgeNode
     needs { std.sys.Poll, std.sys.Clock, skeyti.Store }
     fails { EdgeError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
 {
     let now = wall_ms()
     let edge = Edge.new(options, metrics, now)?
     let EdgeOptions { client: with, others, host_patience, .. } = move options
-    let servers: Vec<KnownServer> = [KnownServer { address, websocket: [] }]
+    let servers: Vec<KnownServer> = [KnownServer { place: place.clone(), websocket: [] }]
     for s in move others {
-        let Server { address: next, websocket } = move s
-        let place = KnownServer { address: next, websocket: [] }
-        if move websocket is .Some(w) { place.websocket.push(move w) }
-        servers.push(move place)
+        let Server { place: next, websocket } = move s
+        let known = KnownServer { place: next, websocket: [] }
+        if move websocket is .Some(w) { known.websocket.push(move w) }
+        servers.push(move known)
     }
     let walk = Walk.new(servers.len())
     // A node keeps no session (tck-id-principles-persistence-clean-session-311 and -50).
@@ -586,7 +586,7 @@ pub fn EdgeNode.new(address: std.sys.SocketAddr, move options: EdgeOptions, metr
     with.session.connect.properties.retain { p => !(p is .SessionExpiry(_)) }
     with.session.connect.will = .Some(edge.will(now))
     with.session.will_on_leaving = true
-    let client = skeyti.Client.new(address, move with)?
+    let client = skeyti.Client.new(move place, move with)?
     EdgeNode { client, edge, events: [], asked: .None, servers, walk, host_patience, patience: .None }
 }
 
@@ -594,7 +594,7 @@ pub fn EdgeNode.new(address: std.sys.SocketAddr, move options: EdgeOptions, metr
 pub fn EdgeNode.is_live(n: EdgeNode) -> bool { n.edge.alive && !n.edge.due && !n.edge.birthing }
 
 /// The server the node is connected to, or tries next.
-pub fn EdgeNode.server(n: EdgeNode) -> std.sys.SocketAddr { n.servers[n.walk.at].address }
+pub fn EdgeNode.server(n: EdgeNode) -> skeyti.Place { n.servers[n.walk.at].place.clone() }
 
 /// See `skeyti.Client.is_stopped`. With `others`, when all of them refused, or when another client with the same
 /// identifier took over: that is a second node with this name, and it would be there on the next server too.
@@ -651,7 +651,7 @@ priv fn EdgeNode.speak(mut n: EdgeNode, now: u64) {
 
 /// Runs the node until something happened or `timeout` nanoseconds passed. Call it again and again:
 /// see `skeyti.Client.next`.
-pub fn EdgeNode.next(mut n: EdgeNode, timeout: u64) -> Option<EdgeEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+pub fn EdgeNode.next(mut n: EdgeNode, timeout: u64) -> Option<EdgeEvent> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
     let start = std.sys.Clock.now()
     loop {
         if n.patience is .Some(end) && std.sys.Clock.now() >= end { n.patience = .None; n.edge.hang_up = true }
@@ -727,7 +727,7 @@ priv fn EdgeNode.move_on(mut n: EdgeNode) needs { std.sys.Clock } {
     if n.walk.at == last { return }
     n.edge.server = n.walk.at
     let websocket = std.mem.replace(mut n.servers[n.walk.at].websocket, [])
-    n.servers[last].websocket = n.client.aim(n.servers[n.walk.at].address, move websocket, soon)
+    n.servers[last].websocket = n.client.aim(n.servers[n.walk.at].place, move websocket, soon)
 }
 
 /// Sends what is due, tells the hosts goodbye with NDEATH, and closes the connection. Takes at most
