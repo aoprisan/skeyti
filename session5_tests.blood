@@ -1,0 +1,306 @@
+/// The session over MQTT 5. Section numbers are those of the OASIS MQTT 5.0 standard.
+namespace skeyti.tests
+
+fn options5(clean: bool, move properties: Vec<skeyti.Property>) -> skeyti.Options {
+    skeyti.Options { connect: skeyti.Connect { client_id: "c", clean_session: clean, version: .V5, properties } }
+}
+
+fn welcome(session_present: bool, move properties: Vec<skeyti.Property>) -> skeyti.Packet { .Welcome { session_present, properties } }
+
+/// Connects `s` to a server that says `said`, and drops what CONNECT and `Connected` left.
+fn greet(mut s: skeyti.Session, present: bool, move said: Vec<skeyti.Property>) {
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, welcome(present, move said)) == .None
+}
+
+fn online5(move said: Vec<skeyti.Property>) -> skeyti.Session fails { skeyti.EncodeError } {
+    let s = skeyti.Session.new(options5(false, []))?
+    greet(mut s, false, move said)
+    let _ = events(mut s)
+    s
+}
+
+fn reason(code: u8) -> skeyti.Reason { skeyti.Reason { code } }
+
+fn refused5(mut s: skeyti.Session, m: skeyti.Message) -> Option<skeyti.PublishError> {
+    try { let _ = s.publish(m)?; .None } catch { e => .Some(e) }
+}
+
+/// The delivery of every PUBLISH in `all`.
+fn deliveries(all: Vec<skeyti.Packet>) -> Vec<skeyti.Delivery> {
+    let out: Vec<skeyti.Delivery> = []
+    for p in all { if p is .Publish(m) { out.push(m.delivery) } }
+    out
+}
+
+test "MQTT 5 3.1.2.11.2: a session to keep is asked for, unless the caller said how long" {
+    let s = skeyti.Session.new(options5(false, []))?
+    s.connected(0)
+    let first = sent(mut s)
+    assert first[0] is .Connect(c) && c.properties == [skeyti.Property.SessionExpiry(4294967295)]
+    let t = skeyti.Session.new(options5(false, [.SessionExpiry(60)]))?
+    t.connected(0)
+    let second = sent(mut t)
+    assert second[0] is .Connect(c) && c.properties == [skeyti.Property.SessionExpiry(60)]
+    let u = skeyti.Session.new(options5(true, []))?
+    u.connected(0)
+    let third = sent(mut u)
+    assert third[0] is .Connect(c) && c.properties.is_empty()
+}
+
+test "MQTT 5: what this client does not do is refused at once" {
+    let out: Vec<skeyti.Property> = [.TopicAliasMaximum(1), .AuthMethod("m")]
+    for p in out {
+        let e: Option<skeyti.EncodeError> = try { let _ = skeyti.Session.new(options5(true, [p.clone()]))?; .None } catch { e => .Some(e) }
+        assert e is .Some(.NotSupported(_))
+    }
+    let s = online5([])?
+    let m = msg("t", 1)
+    m.properties = [.TopicAlias(1)]
+    assert refused5(mut s, m) == .Some(.Invalid(.NotSupported(0x23)))
+    m.properties = [.SubscriptionId(1)]
+    assert refused5(mut s, m) == .Some(.Invalid(.NotSupported(0x0B)))
+    m.properties = [.WillDelay(1)]
+    assert refused5(mut s, m) == .Some(.Invalid(.BadProperty(0x18)))
+    // And MQTT 3.1.1 has no properties at all.
+    let old = online(false)?
+    m.properties = [.MessageExpiry(1)]
+    assert refused5(mut old, m) == .Some(.Invalid(.NotInVersion))
+}
+
+test "MQTT 5: each version takes only its own CONNACK" {
+    let s = skeyti.Session.new(options5(true, []))?
+    s.connected(0)
+    assert give(mut s, .ConnAck(.Accepted(false))) == .Some(.Protocol(.Unexpected))
+    let t = skeyti.Session.new(options(true))?
+    t.connected(0)
+    assert give(mut t, welcome(false, [])) == .Some(.Protocol(.Unexpected))
+    let u = skeyti.Session.new(options5(true, []))?
+    u.connected(0)
+    assert give(mut u, .ConnAck(.Refused(.Code(reason(0x9F))))) == .Some(.Refused(.Code(reason(0x9F))))
+}
+
+test "MQTT 5: properties travel both ways" {
+    let s = online5([.ResponseInfo("r")])?
+    assert s.server_properties() == [skeyti.Property.ResponseInfo("r")]
+    let m = msg("t", 1)
+    m.properties = [.ResponseTopic("back"), .User { name: "a", value: "b" }]
+    let _ = s.publish(m)?
+    let out = sent(mut s)
+    assert out[0] is .Publish(p) && p.properties == m.properties
+    assert give(mut s, .Publish(skeyti.Publish { topic: "t", payload: [], properties: [.ContentType("x")] })) == .None
+    let got = events(mut s)
+    assert got[0] is .Received { message, .. } && message.properties == [skeyti.Property.ContentType("x")]
+    // No alias was allowed (3.1.2.11.5).
+    assert give(mut s, .Publish(skeyti.Publish { topic: "t", payload: [], properties: [.TopicAlias(1)] })) == .Some(.Protocol(.TopicAlias))
+}
+
+test "MQTT 5 4.9: never more in flight than the server takes, also when sending again" {
+    let s = online5([.ReceiveMaximum(2)])?
+    for _ in 0..4 { let _ = s.publish(msg("t", 1))? }
+    assert deliveries(sent(mut s)) == [skeyti.Delivery.AtLeastOnce { id: 1, dup: false }, .AtLeastOnce { id: 2, dup: false }]
+    assert give(mut s, .PubAck(1)) == .None
+    assert deliveries(sent(mut s)) == [skeyti.Delivery.AtLeastOnce { id: 3, dup: false }]
+    s.disconnected(.ServerClosed)
+    // The server takes fewer now: 2 and 3 were sent, 4 was not.
+    greet(mut s, true, [.ReceiveMaximum(1)])
+    assert deliveries(sent(mut s)) == [skeyti.Delivery.AtLeastOnce { id: 2, dup: true }]
+    assert give(mut s, .PubAck(2)) == .None
+    assert deliveries(sent(mut s)) == [skeyti.Delivery.AtLeastOnce { id: 3, dup: true }]
+    assert give(mut s, .PubAck(3)) == .None
+    assert deliveries(sent(mut s)) == [skeyti.Delivery.AtLeastOnce { id: 4, dup: false }]
+}
+
+test "MQTT 5 3.2.2.3: publishes over the server's limits" {
+    let limits: Vec<skeyti.Property> = [.MaximumQos(1), .RetainAvailable(false), .MaximumPacketSize(20)]
+    let s = skeyti.Session.new(options5(false, []))?
+    // Queued before anybody knew.
+    let a = s.publish(msg("t", 2))?
+    let b = s.publish(msg("t", 1))?
+    greet(mut s, false, limits.clone())
+    assert events(mut s) == [skeyti.Event.Connected(false), .Published { ticket: a, outcome: .Refused(reason(0x9B)) }]
+    assert deliveries(sent(mut s)).len() == 1
+    assert give(mut s, .PubAck(1)) == .None
+    assert events(mut s) == [skeyti.Event.Published { ticket: b, outcome: .Acknowledged }]
+    assert s.unfinished() == 0
+    // Refused at once when it is known.
+    assert refused5(mut s, msg("t", 2)) == .Some(.Refused(reason(0x9B)))
+    let m = msg("t", 0)
+    m.retain = true
+    assert refused5(mut s, m) == .Some(.Refused(reason(0x9A)))
+    // 20 bytes are type, length, topic of 3, no properties: 14 are left for the payload at QoS 0.
+    let big = skeyti.Message { topic: "t", payload: Vec.filled(14, 0u8) }
+    assert refused5(mut s, big) == .None
+    big.payload.push(0)
+    assert refused5(mut s, big) == .Some(.Refused(reason(0x95)))
+    let out = sent(mut s)
+    assert wire5(out[0]).len() == 20
+}
+
+test "MQTT 5: what was sent and the next server cannot take ends as unknown" {
+    let s = online5([])?
+    let a = s.publish(msg("t", 2))?
+    let b = s.publish(msg("t", 1))?
+    let _ = sent(mut s)
+    s.disconnected(.ServerClosed)
+    let _ = events(mut s)
+    greet(mut s, true, [.MaximumQos(1)])
+    assert events(mut s) == [skeyti.Event.Connected(true), .Published { ticket: a, outcome: .Unknown }]
+    assert sent(mut s)[0] == .PubRel(1)
+    assert give(mut s, .PubComp(1)) == .None
+    assert give(mut s, .PubAck(2)) == .None
+    assert events(mut s) == [skeyti.Event.Published { ticket: b, outcome: .Acknowledged }]
+}
+
+test "MQTT 5 3.4 and 3.5: a refusal says why, but only for a publish sent once" {
+    let s = online5([])?
+    let a = s.publish(msg("t", 1))?
+    let b = s.publish(msg("t", 2))?
+    let c = s.publish(msg("t", 1))?
+    let d = s.publish(msg("t", 2))?
+    let _ = sent(mut s)
+    assert give(mut s, .PubAckFailed { id: 1, reason: reason(0x97) }) == .None
+    assert give(mut s, .PubRecFailed { id: 2, reason: reason(0x87) }) == .None
+    // No PUBREL for a refused publish (4.3.3).
+    assert sent(mut s).is_empty()
+    assert events(mut s) == [skeyti.Event.Published { ticket: a, outcome: .Refused(reason(0x97)) }, .Published { ticket: b, outcome: .Refused(reason(0x87)) }]
+    s.disconnected(.ServerClosed)
+    let _ = events(mut s)
+    greet(mut s, true, [])
+    let _ = events(mut s)
+    let _ = sent(mut s)
+    assert give(mut s, .PubAckFailed { id: 3, reason: reason(0x97) }) == .None
+    assert give(mut s, .PubRecFailed { id: 4, reason: reason(0x97) }) == .None
+    assert events(mut s) == [skeyti.Event.Published { ticket: c, outcome: .Unknown }, .Published { ticket: d, outcome: .Unknown }]
+    assert s.unfinished() == 0
+}
+
+test "MQTT 5: a refusal that does not fit the publish ends the connection" {
+    let s = online5([])?
+    let _ = s.publish(msg("t", 1))?
+    let _ = s.publish(msg("t", 2))?
+    assert give(mut s, .PubRecFailed { id: 1, reason: reason(0x97) }) == .Some(.Protocol(.WrongAck(1)))
+    assert give(mut s, .PubAckFailed { id: 2, reason: reason(0x97) }) == .Some(.Protocol(.WrongAck(2)))
+    assert give(mut s, .PubRec(2)) == .None
+    assert give(mut s, .PubRecFailed { id: 2, reason: reason(0x97) }) == .Some(.Protocol(.WrongAck(2)))
+    // One nobody is waiting for changes nothing.
+    assert give(mut s, .PubAckFailed { id: 77, reason: reason(0x97) }) == .None
+}
+
+test "MQTT 5 3.2.2.3.14: the server's keep-alive counts" {
+    let s = online5([.ServerKeepAlive(4)])?
+    assert !ticks(mut s, 3 * skeyti.SECOND - 1) || sent(mut s).is_empty()
+    assert s.deadline() == .Some(3 * skeyti.SECOND)
+    let t = online5([.ServerKeepAlive(0)])?
+    assert t.deadline() == .None
+}
+
+test "MQTT 5 3.8 to 3.11: subscriptions the server has not, and reasons for each filter" {
+    let s = online5([.WildcardsAvailable(false), .SharedAvailable(false)])?
+    let asks: [(str, u8); 2] = [("a/#", 0xA2), ("$$share/g/t", 0x9E)]
+    for a in asks {
+        let e: Option<skeyti.RequestError> = try { let _ = s.subscribe([skeyti.Subscription { filter: a.0.clone(), qos: 1 }])?; .None } catch { e => .Some(e) }
+        assert e == .Some(.Refused(reason(a.1)))
+    }
+    let x = s.subscribe([skeyti.Subscription { filter: "a", qos: 1, no_local: true }])?
+    assert give(mut s, .SubAck { id: 1, grants: [.Refused(reason(0x87))] }) == .None
+    let y = s.unsubscribe(["a", "b"])?
+    assert give(mut s, .UnsubAckCodes { id: 2, reasons: [reason(0), reason(0x11)] }) == .None
+    assert events(mut s) == [
+        skeyti.Event.Subscribed { ticket: x, grants: [.Refused(reason(0x87))] },
+        .Unsubscribed { ticket: y, reasons: [reason(0), reason(0x11)] },
+    ]
+    let _ = s.unsubscribe(["a", "b"])?
+    assert give(mut s, .UnsubAckCodes { id: 3, reasons: [reason(0)] }) == .Some(.Protocol(.WrongGrantCount(3)))
+}
+
+test "MQTT 5 3.14: the server says why it leaves" {
+    let s = online5([])?
+    assert give(mut s, .DisconnectWith(reason(0x8B))) == .Some(.Told(reason(0x8B)))
+    assert give(mut s, .Disconnect) == .Some(.Told(reason(0)))
+    // Only a client may ask for the will.
+    assert give(mut s, .DisconnectWith(reason(4))) == .Some(.Protocol(.Unexpected))
+}
+
+test "MQTT 5: properties and refusals are saved, and MQTT 3.1.1 does not take them over" {
+    let s = online5([])?
+    let a = s.publish(msg("t", 1))?
+    let m = msg("t", 2)
+    m.properties = [.MessageExpiry(9), .CorrelationData([1, 2])]
+    let _ = s.publish(m)?
+    let _ = sent(mut s)
+    assert give(mut s, .PubAckFailed { id: 1, reason: reason(0x97) }) == .None
+    let saved = s.save()
+    let t = skeyti.Session.restore(options5(false, []), saved)?
+    assert t.save() == saved
+    assert events(mut t) == [skeyti.Event.Published { ticket: a, outcome: .Refused(reason(0x97)) }]
+    greet(mut t, true, [])
+    let out = sent(mut t)
+    assert out[0] is .Publish(p) && p.properties == m.properties && p.delivery == .ExactlyOnce { id: 2, dup: true }
+    let e: Option<skeyti.RestoreError> = try { let _ = skeyti.Session.restore(saved_options("c", false), saved)?; .None } catch {
+        skeyti.RestoreError.NeedsMqtt5 => .Some(.NeedsMqtt5),
+        _ => .None,
+    }
+    assert e == .Some(.NeedsMqtt5)
+}
+
+test "MQTT 5: whatever the server sends, every publish ends once and the quota holds" {
+    verify.property(seed: 32, trials: 1000) { mut t =>
+        let s = try { online5([])? } catch { _ => return false }
+        let asked: u64 = 0
+        let ended: u64 = 0
+        let quota: u64 = 65535
+        let flying: Vec<u16> = []
+        for _ in 0..t.pick(60) {
+            match t.pick(8) {
+                0 | 1 => {
+                    let m = msg("a", skeyti.Qos((t.pick(2) + 1).to_u8()))
+                    asked = asked + (try { let _ = s.publish(m)?; 1 } catch { _ => 0 })
+                },
+                2 => {
+                    let _ = sent(mut s)
+                    flying.clear()
+                    s.disconnected(.ServerClosed)
+                    s.connected(0)
+                    quota = t.pick(3) + 1
+                    let said: Vec<skeyti.Property> = [.ReceiveMaximum(quota.to_u16())]
+                    if t.pick(3) == 0 { said.push(.MaximumQos(1)) }
+                    let _ = give(mut s, welcome(t.bool(), move said))
+                },
+                3 => { let _ = give(mut s, gen_packet5(mut t)) },
+                _ => {
+                    let id = skeyti.PacketId((t.pick(6) + 1).to_u16())
+                    let p: skeyti.Packet = match t.pick(7) {
+                        0 => .PubAck(id), 1 => .PubRec(id), 2 => .PubComp(id), 3 => .PubRel(id),
+                        4 => .PubAckFailed { id, reason: gen_failure(mut t) },
+                        5 => .PubRecFailed { id, reason: gen_failure(mut t) },
+                        _ => publish_of("s", .ExactlyOnce { id, dup: t.bool() }),
+                    }
+                    // Whatever could end a publish does so for the count, even when the session refuses it.
+                    match p {
+                        .PubAck(x) | .PubComp(x) | .PubAckFailed { id: x, .. } | .PubRecFailed { id: x, .. } => {
+                            let n: u16 = x
+                            if give(mut s, p) == .None { flying.retain { y => y != n } }
+                        },
+                        _ => { let _ = give(mut s, p); () },
+                    }
+                },
+            }
+            for e in events(mut s) { if e is .Published { .. } { ended = ended + 1 } }
+            for p in sent(mut s) {
+                let _ = wire5(p)
+                if p is .Publish(m) {
+                    match m.delivery {
+                        .AtLeastOnce { id, .. } | .ExactlyOnce { id, .. } => { let n: u16 = id; if !flying.contains(n) { flying.push(n) } },
+                        _ => (),
+                    }
+                }
+            }
+            if flying.len() > quota || asked != ended + s.unfinished() { return false }
+        }
+        s.finish()
+        ended = ended + events(mut s).len()
+        asked == ended && s.unfinished() == 0
+    }
+}

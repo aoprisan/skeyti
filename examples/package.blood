@@ -1,6 +1,6 @@
 Package {
     name: "skeyti-examples"
     version: "0.1.0"
-    caps: [.Net, .Clock, .Env, .Stdio, .Fs]
+    caps: [.Net, .Clock, .Env, .Stdio, .Fs, .Random]
     deps: [Dep { name: "skeyti", source: .Path { path: ".." }, caps: [.Net, .Clock] }]
 }

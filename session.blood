@@ -26,6 +26,15 @@ pub struct Options {
     pub max_queue: u64 = 1000,
     /// How long the server may take to answer CONNECT and PINGREQ, in nanoseconds.
     pub reply_timeout: u64 = 10000000000,
+    /// Publishes the will also when the client leaves on purpose: at QoS 0, right before DISCONNECT.
+    /// With MQTT 5 the server is asked to publish it as well (reason 0x04). Sparkplug wants both.
+    pub will_on_leaving: bool = false,
+    /// MQTT 5 only: how many topic aliases the server may use, 0 for none (3.1.2.11.5). Each can make the
+    /// session keep a topic, of up to 65535 bytes, for as long as the connection lasts.
+    pub aliases_in: u16 = 0,
+    /// MQTT 5 only: how many topics may be sent as an alias, if the server allows as many. The first ones
+    /// published on a connection get them, so this pays off for a client with few topics that are long.
+    pub aliases_out: u16 = 0,
 }
 
 @derive(Eq, Hash)
@@ -34,11 +43,22 @@ pub struct Message {
     pub payload: Vec<u8>,
     pub qos: Qos = 0,
     pub retain: bool = false,
+    /// MQTT 5 only. A publish cannot have a `TopicAlias` or a `SubscriptionId`. A message from the server
+    /// can have the second, and never has the first: the session puts the topic in.
+    pub properties: Vec<Property> = [],
+}
+
+/// The identifiers of the subscriptions that `m` came for, as given to `subscribe_as`. None of them is
+/// from a subscription made without one.
+pub fn Message.subscriptions(m: Message) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for p in m.properties { if p is .SubscriptionId(id) { all.push(id) } }
+    all
 }
 
 impl Show for Message {
     fn show(x: Self, mut s: str) {
-        s.push("Message { topic: ${x.topic}, payload: ${x.payload.len()} bytes, qos: ${x.qos}, retain: ${x.retain} }")
+        s.push("Message { topic: ${x.topic}, payload: ${x.payload.len()} bytes, qos: ${x.qos}, retain: ${x.retain}, properties: ${x.properties} }")
     }
 }
 
@@ -60,6 +80,9 @@ pub enum Outcome {
     Unknown,
     /// It never left the queue.
     NotSent,
+    /// MQTT 5: the server turned it down, or it broke a limit the server had named and was not sent.
+    /// When it had been sent twice the outcome is `Unknown`, because only the second copy was refused.
+    Refused { reason: Reason },
 }
 
 /// Why a connection ended.
@@ -74,20 +97,24 @@ pub enum Down {
     /// No answer to the dial, to CONNECT or to PINGREQ in time.
     NoReply,
     Refused { why: Refusal },
-    /// The server sent bytes that are not MQTT 3.1.1.
+    /// MQTT 5: the server ended the connection and said why.
+    Told { reason: Reason },
+    /// The server sent bytes that are not MQTT, or not of the version asked for.
     Malformed { error: DecodeError },
     /// The server sent a packet it may not send at that point.
     Protocol { error: ProtocolError },
     /// The session could not be saved, so the client stopped talking before it said anything it might
     /// not remember. It tries again by itself.
     Storage { kind: std.sys.IoKind },
+    /// The WebSocket under the connection could not be opened, or ended.
+    WebSocket { error: WebSocketError },
 }
 
 impl Hash for Down {
     fn hash(x: Self) -> u64 {
         match x {
             .Asked => 0, .ServerClosed => 1, .Network(_) => 2, .NoReply => 3,
-            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6, .Storage(_) => 7,
+            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6, .Storage(_) => 7, .WebSocket(_) => 8, .Told(_) => 9,
         }
     }
 }
@@ -100,9 +127,11 @@ impl Show for Down {
             .Network(kind) => s.push("Network { ${kind.message()} }"),
             .NoReply => s.push("NoReply"),
             .Refused(why) => s.push("Refused { $why }"),
+            .Told(reason) => s.push("Told { $reason }"),
             .Malformed(error) => s.push("Malformed { $error }"),
             .Protocol(error) => s.push("Protocol { $error }"),
             .Storage(kind) => s.push("Storage { ${kind.message()} }"),
+            .WebSocket(error) => s.push("WebSocket { $error }"),
         }
     }
 }
@@ -120,9 +149,10 @@ pub enum Event {
     Received { message: Message, dup: bool },
     /// The end of a QoS 1 or 2 publish. A QoS 0 publish has no event: nobody learns what became of it.
     Published { ticket: Ticket, outcome: Outcome },
-    /// One grant per filter, in the order asked. A grant can be `Failed`.
+    /// One grant per filter, in the order asked. A grant can be `Failed` or `Refused`.
     Subscribed { ticket: Ticket, grants: Vec<Grant> },
-    Unsubscribed { ticket: Ticket },
+    /// With MQTT 5 one reason per filter, in the order asked; with 3.1.1 none.
+    Unsubscribed { ticket: Ticket, reasons: Vec<Reason> },
     /// The connection ended before a subscribe or unsubscribe was answered. It may have taken effect.
     RequestLost { ticket: Ticket },
 }
@@ -134,6 +164,8 @@ pub enum PublishError {
     /// The offline queue, or for QoS 0 the outbox, is full.
     QueueFull,
     Invalid { error: EncodeError },
+    /// MQTT 5: over a limit the server named when it accepted the connection.
+    Refused { reason: Reason },
 }
 
 @derive(Copy, Eq, Show)
@@ -142,6 +174,8 @@ pub enum RequestError {
     Offline,
     TooManyRequests,
     Invalid { error: EncodeError },
+    /// MQTT 5: the server said that it has no such subscriptions.
+    Refused { reason: Reason },
 }
 
 /// Something the server may not do. The connection has to be closed (4.8).
@@ -153,8 +187,10 @@ pub enum ProtocolError {
     UnexpectedSession,
     /// An acknowledgement that does not fit the QoS or the stage of the publish it names.
     WrongAck { id: PacketId },
-    /// A SUBACK with fewer or more codes than filters asked for (3.8.4).
+    /// A SUBACK, or in MQTT 5 an UNSUBACK, with fewer or more codes than filters asked for (3.8.4).
     WrongGrantCount { id: PacketId },
+    /// MQTT 5: a topic alias over `aliases_in`, or one that no topic was given for (3.3.2.3.4).
+    TopicAlias,
 }
 
 @derive(Copy, Eq, Hash)
@@ -169,6 +205,61 @@ priv enum Phase {
 @derive(Copy, Eq, Hash)
 priv enum Stage { Sent, Released }
 
+/// MQTT 5 limits how many publishes may be on their way, also when they are sent again.
+@derive(Copy, Eq, Hash)
+priv enum Trip {
+    /// Sent once. With MQTT 3.1.1 nobody asks, so it stays this.
+    First,
+    /// To be sent again as soon as the server has room.
+    Waits,
+    Again,
+}
+
+/// What the server of an MQTT 5 connection allows (3.2.2.3). MQTT 3.1.1 names no limits.
+@derive(Copy, Eq, Hash)
+priv struct Limits {
+    in_flight: u64 = 65535,
+    qos: Qos = 2,
+    retain: bool = true,
+    /// Header included.
+    packet: u64 = 268435460,
+    wildcards: bool = true,
+    shared: bool = true,
+    subscription_ids: bool = true,
+    /// Topic aliases this client uses. Without a word from the server there are none (3.2.2.3.8).
+    aliases: u16 = 0,
+    keep_alive: u16,
+}
+
+priv fn limits_of(keep_alive: u16, said: Vec<Property>) -> Limits {
+    let l = Limits { keep_alive }
+    for p in said {
+        match p {
+            .ReceiveMaximum(count) => { l.in_flight = count.to_u64() },
+            .MaximumQos(qos) => { l.qos = qos },
+            .RetainAvailable(yes) => { l.retain = yes },
+            .MaximumPacketSize(bytes) => { l.packet = bytes.to_u64() },
+            .WildcardsAvailable(yes) => { l.wildcards = yes },
+            .SharedAvailable(yes) => { l.shared = yes },
+            .SubscriptionIdsAvailable(yes) => { l.subscription_ids = yes },
+            .TopicAliasMaximum(count) => { l.aliases = count },
+            .ServerKeepAlive(seconds) => { l.keep_alive = seconds },
+            _ => (),
+        }
+    }
+    l
+}
+
+/// Why the server would not take `m`, whose remaining length is `size`.
+priv fn Limits.refuses(l: Limits, m: Message, size: u64) -> Option<Reason> {
+    let qos: u8 = m.qos
+    let most: u8 = l.qos
+    if qos > most { return .Some(Reason { code: 0x9B }) }
+    if m.retain && !l.retain { return .Some(Reason { code: 0x9A }) }
+    if packet_size(size) > l.packet { return .Some(Reason { code: 0x95 }) }
+    .None
+}
+
 @derive(Eq, Hash)
 priv struct Outgoing {
     ticket: Ticket,
@@ -176,13 +267,14 @@ priv struct Outgoing {
     stage: Stage,
     /// Emptied once released: from there on only the identifier matters (4.3.3).
     message: Message,
+    trip: Trip = .First,
 }
 
 @derive(Eq, Hash)
 priv struct Queued { ticket: Ticket, message: Message }
 
 @derive(Copy, Eq, Hash)
-priv enum Asked { Subscribe { filters: u64 }, Unsubscribe }
+priv enum Asked { Subscribe { filters: u64 }, Unsubscribe { filters: u64 } }
 
 @derive(Copy, Eq, Hash)
 priv struct Request { ticket: Ticket, id: PacketId, asked: Asked }
@@ -215,22 +307,57 @@ pub struct Session {
     /// A CONNECT went out and no CONNACK came back. The server may have started a new session for it,
     /// and the next `session_present` would then speak of that one, not of ours.
     priv in_doubt: bool,
+    /// What the last MQTT 5 CONNACK said, and what follows from it.
+    priv said: Vec<Property>,
+    priv limits: Limits,
+    /// The topics behind the server's aliases 1, 2, ... on this connection, empty where it set none, and
+    /// those behind ours. At most `options.aliases_in` and `limits.aliases`.
+    priv names_in: Vec<str>,
+    priv names_out: Vec<str>,
     /// Something `save` writes has changed since `mark_saved`.
     priv unsaved: bool,
 }
 
+/// The property `id` of a packet we would send that this client cannot live up to, if there is one.
+priv fn unsupported(all: Vec<Property>) -> Option<EncodeError> {
+    for p in all {
+        match p {
+            // Aliases have options of their own. The others: enhanced authentication, and what only a server may send.
+            .TopicAlias(_) | .TopicAliasMaximum(_) | .AuthMethod(_) | .AuthData(_) | .SubscriptionId(_) => return .Some(.NotSupported(p.id())),
+            _ => (),
+        }
+    }
+    .None
+}
+
 /// Fails when `options.connect` cannot be sent.
+///
+/// `clean_session` means the same in both versions. MQTT 5 by itself ends every session with its
+/// connection, so without a `SessionExpiry` property `clean_session: false` asks for one that never
+/// expires, which is what MQTT 3.1.1 does.
 pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
+    if options.connect.version is .V5 && !options.connect.clean_session {
+        let set = options.connect.properties.find_index { p => p is .SessionExpiry(_) }.is_some()
+        if !set { options.connect.properties.push(.SessionExpiry(4294967295)) }
+    }
+    if unsupported(options.connect.properties) is .Some(e) { fail e }
+    if options.connect.version is .V311 && (options.aliases_in > 0 || options.aliases_out > 0) { fail EncodeError.NotInVersion }
+    if options.aliases_in > 0 { options.connect.properties.push(.TopicAliasMaximum(options.aliases_in)) }
     let connect = Packet.Connect(options.connect.clone())
-    check_packet(connect)?
+    let _ = checked_size(options.connect.version, connect)?
+    let limits = Limits { keep_alive: options.connect.keep_alive }
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
         outgoing: [], queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
-        last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, unsaved: false,
+        last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, names_in: [], names_out: [], unsaved: false,
     }
 }
 
 pub fn Session.is_online(s: Session) -> bool { s.phase is .Online }
+
+/// What the server said in the last MQTT 5 CONNACK: its limits, which the session keeps to by itself,
+/// and things like `AssignedClientId` or `ResponseInfo`. Empty with MQTT 3.1.1.
+pub fn Session.server_properties(s: Session) -> Vec<Property> { s.said.clone() }
 
 /// QoS 1 and 2 publishes whose outcome `take_event` has not given yet.
 pub fn Session.unfinished(s: Session) -> u64 { s.open }
@@ -251,7 +378,31 @@ pub fn Session.take_packet(mut s: Session, now: u64) -> Option<Packet> {
     if s.outbox.is_empty() { return .None }
     if s.phase is .Connecting { since, asked: false } { s.phase = .Connecting { since, asked: true } }
     s.last_sent = now
-    s.outbox.pop()
+    if s.limits.aliases == 0 { return s.outbox.pop() }
+    let .Some(next) = s.outbox.pop() else { return .None }
+    match move next {
+        .Publish(p) => .Some(.Publish(s.shorten(move p))),
+        other => .Some(other),
+    }
+}
+
+/// `p` with an alias for its topic, if it is worth it. Only here, where packets leave in their final
+/// order: the server has to see the topic before the alias alone.
+priv fn Session.shorten(mut s: Session, move p: Publish) -> Publish {
+    // An alias takes three bytes itself.
+    if p.topic.len() <= 3 { return p }
+    if s.names_out.find_index({ t => t == p.topic }) is .Some(at) {
+        p.topic = ""
+        p.properties.push(.TopicAlias((at + 1).to_u16()))
+        return p
+    }
+    if s.names_out.len() >= s.limits.aliases.to_u64() { return p }
+    // The first time it makes the packet longer, by one more byte if the length of the properties grows.
+    let size = (body_size5(p) ?? MAX_REMAINING) + 4
+    if size > MAX_REMAINING || packet_size(size) > s.limits.packet { return p }
+    s.names_out.push(p.topic.clone())
+    p.properties.push(.TopicAlias(s.names_out.len().to_u16()))
+    p
 }
 
 /// Whether `take_event` has something to give.
@@ -292,14 +443,35 @@ priv fn Session.new_id(mut s: Session) -> PacketId {
 priv fn publish_packet(o: Outgoing, dup: bool) -> Packet {
     let id = o.id
     let delivery: Delivery = if o.message.qos == 1 { .AtLeastOnce { id, dup } } else { .ExactlyOnce { id, dup } }
-    .Publish(Publish { topic: o.message.topic.clone(), payload: o.message.payload.clone(), delivery, retain: o.message.retain })
+    .Publish(Publish { topic: o.message.topic.clone(), payload: o.message.payload.clone(), delivery, retain: o.message.retain, properties: o.message.properties.clone() })
 }
 
-/// Moves queued publishes into the window, oldest first.
+/// Whether a new publish may go out now.
+priv fn Session.has_room(s: Session) -> bool {
+    s.outgoing.len() < std.num.min(s.options.window.to_u64(), s.limits.in_flight)
+}
+
+/// Sends again what waits for it, then moves queued publishes into the window, oldest first.
 priv fn Session.fill_window(mut s: Session) {
-    while s.phase is .Online && !s.queue.is_empty() && s.outgoing.len() < s.options.window.to_u64() {
+    if !s.is_online() { return }
+    let flying = s.outgoing.count { o => !(o.trip is .Waits) }
+    for i in 0..s.outgoing.len() {
+        if s.outgoing[i].trip is .Waits && flying < s.limits.in_flight {
+            flying = flying + 1
+            s.outgoing[i].trip = .Again
+            let again = publish_packet(s.outgoing[i], true)
+            s.outbox.push(move again)
+        }
+    }
+    while !s.queue.is_empty() && s.has_room() {
         let .Some(q) = s.queue.pop() else { return }
         let Queued { ticket, message } = move q
+        // It was queued before the server named its limits.
+        if s.limits.refuses(message, sized(s.options.connect.version, message)) is .Some(reason) {
+            s.unsaved = true
+            s.events.push(.Published { ticket, outcome: .Refused(reason) })
+            continue()
+        }
         let o = Outgoing { ticket, id: s.new_id(), stage: .Sent, message }
         s.unsaved = true
         s.outbox.push(publish_packet(o, false))
@@ -307,18 +479,23 @@ priv fn Session.fill_window(mut s: Session) {
     }
 }
 
+/// The remaining length of a publish that was checked when it was taken in.
+priv fn sized(version: Version, m: Message) -> u64 { publish_size(version, m) ?? MAX_REMAINING }
+
 /// Publishes `m`. QoS 1 and 2 are queued when there is no connection or no room in the window, and
 /// end with exactly one `Event.Published` for the ticket. QoS 0 is sent at once or refused.
 pub fn Session.publish(mut s: Session, m: Message) -> Ticket fails { PublishError } {
-    let size = try { topic_size(m.topic)? + 2 + m.payload.len() } catch { error => fail PublishError.Invalid { error } }
+    if unsupported(m.properties) is .Some(error) { fail PublishError.Invalid { error } }
+    let size = try { publish_size(s.options.connect.version, m)? } catch { error => fail PublishError.Invalid { error } }
     if size > MAX_REMAINING { fail PublishError.Invalid { error: .PacketTooLarge { size } } }
+    if s.is_online() && s.limits.refuses(m, size) is .Some(reason) { fail PublishError.Refused { reason } }
     if m.qos == 0 {
         if !s.is_online() { fail PublishError.Offline }
         if s.outbox.len() >= MAX_OUTBOX { fail PublishError.QueueFull }
-        s.outbox.push(.Publish(Publish { topic: m.topic.clone(), payload: m.payload.clone(), retain: m.retain }))
+        s.outbox.push(.Publish(Publish { topic: m.topic.clone(), payload: m.payload.clone(), retain: m.retain, properties: m.properties.clone() }))
         return s.new_ticket()
     }
-    let direct = s.is_online() && s.queue.is_empty() && s.outgoing.len() < s.options.window.to_u64()
+    let direct = s.is_online() && s.queue.is_empty() && s.has_room()
     if !direct && s.queue.len() >= s.options.max_queue { fail PublishError.QueueFull }
     let ticket = s.new_ticket()
     s.open = s.open + 1
@@ -331,7 +508,17 @@ pub fn Session.publish(mut s: Session, m: Message) -> Ticket fails { PublishErro
 priv fn Session.check_request(s: Session, p: Packet) fails { RequestError } {
     if !s.is_online() { fail RequestError.Offline }
     if s.requests.len() >= MAX_REQUESTS { fail RequestError.TooManyRequests }
-    try { check_packet(p)? } catch { error => fail RequestError.Invalid { error } }
+    let size = try { checked_size(s.options.connect.version, p)? } catch { error => fail RequestError.Invalid { error } }
+    if size > s.limits.packet { fail RequestError.Refused { reason: Reason { code: 0x95 } } }
+    if p is .SubscribeWith { .. } && !s.limits.subscription_ids { fail RequestError.Refused { reason: Reason { code: 0xA1 } } }
+    match p {
+        .Subscribe { filters, .. } | .SubscribeWith { filters, .. } => for f in filters {
+            let wild = f.filter.contains("+") || f.filter.contains("#")
+            if wild && !s.limits.wildcards { fail RequestError.Refused { reason: Reason { code: 0xA2 } } }
+            if f.filter.starts_with("$$share/") && !s.limits.shared { fail RequestError.Refused { reason: Reason { code: 0x9E } } }
+        },
+        _ => (),
+    }
 }
 
 /// Asks for `filters`. Ends with `Event.Subscribed`, or `Event.RequestLost`.
@@ -339,9 +526,25 @@ pub fn Session.subscribe(mut s: Session, filters: Vec<Subscription>) -> Ticket f
     let probe = Packet.Subscribe { id: 1, filters: filters.clone() }
     s.check_request(probe)?
     let id = s.new_id()
-    let ticket = s.new_ticket()
-    s.requests.push(Request { ticket, id, asked: .Subscribe(filters.len()) })
     s.outbox.push(.Subscribe { id, filters: filters.clone() })
+    s.asked(id, .Subscribe(filters.len()))
+}
+
+/// MQTT 5 only: as `subscribe`, and the server puts `id` (1 to 268435455) into every message that comes
+/// for one of `filters`. See `Message.subscriptions`. Subscribing to a filter again replaces its `id`.
+pub fn Session.subscribe_as(mut s: Session, filters: Vec<Subscription>, id: u32) -> Ticket fails { RequestError } {
+    let properties: Vec<Property> = [.SubscriptionId(id)]
+    let probe = Packet.SubscribeWith { id: 1, filters: filters.clone(), properties: properties.clone() }
+    s.check_request(probe)?
+    let packet = s.new_id()
+    s.outbox.push(.SubscribeWith { id: packet, filters: filters.clone(), properties })
+    s.asked(packet, .Subscribe(filters.len()))
+}
+
+/// Waits for the answer to request `id`.
+priv fn Session.asked(mut s: Session, id: PacketId, asked: Asked) -> Ticket {
+    let ticket = s.new_ticket()
+    s.requests.push(Request { ticket, id, asked })
     ticket
 }
 
@@ -350,10 +553,8 @@ pub fn Session.unsubscribe(mut s: Session, filters: Vec<str>) -> Ticket fails { 
     let probe = Packet.Unsubscribe { id: 1, filters: filters.clone() }
     s.check_request(probe)?
     let id = s.new_id()
-    let ticket = s.new_ticket()
-    s.requests.push(Request { ticket, id, asked: .Unsubscribe })
     s.outbox.push(.Unsubscribe { id, filters: filters.clone() })
-    ticket
+    s.asked(id, .Unsubscribe(filters.len()))
 }
 
 /// A new transport connection is open: CONNECT goes first (3.1), and nothing else until CONNACK.
@@ -405,9 +606,28 @@ priv fn end_session(mut s: Session) {
     s.lose { _ => true }
 }
 
-/// Sends DISCONNECT, which also makes the server drop the will (3.14).
+/// Sends DISCONNECT, which also makes the server drop the will (3.14), unless `will_on_leaving`.
 pub fn Session.disconnect(mut s: Session) {
-    if s.is_online() { s.outbox.push(.Disconnect) }
+    if !s.is_online() { return }
+    if s.options.will_on_leaving && s.options.connect.will is .Some(w) {
+        let last = Publish { topic: w.topic.clone(), payload: w.payload.clone(), retain: w.retain, properties: w.properties.clone() }
+        // The one property that only a will can have.
+        last.properties.retain { p => !(p is .WillDelay(_)) }
+        s.outbox.push(.Publish(move last))
+        if s.options.connect.version is .V5 {
+            s.outbox.push(.DisconnectWith(Reason { code: 4 }))
+            return
+        }
+    }
+    s.outbox.push(.Disconnect)
+}
+
+/// Replaces the will, from the next CONNECT on. After a failure the old one stays.
+pub fn Session.set_will(mut s: Session, will: Option<Will>) fails { EncodeError } {
+    let connect = s.options.connect.clone()
+    connect.will = will.clone()
+    let _ = checked_size(connect.version, .Connect(connect.clone()))?
+    s.options.connect = move connect
 }
 
 /// Gives up: every publish still open gets its outcome, `Unknown` when it was sent.
@@ -421,9 +641,20 @@ pub fn Session.finish(mut s: Session) {
     }
 }
 
-priv fn Session.accepted(mut s: Session, session_present: bool) fails { ProtocolError } {
+/// Whether a server with these limits takes no second copy of `o`.
+priv fn is_hopeless(limits: Limits, o: Outgoing) -> bool {
+    o.stage is .Sent && limits.refuses(o.message, sized(.V5, o.message)).is_some()
+}
+
+priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<Property>) fails { ProtocolError } {
     if session_present && s.options.connect.clean_session { fail ProtocolError.UnexpectedSession }
     s.phase = .Online
+    s.limits = limits_of(s.options.connect.keep_alive, said)
+    s.limits.aliases = std.num.min(s.limits.aliases, s.options.aliases_out)
+    // Both ends start afresh with every connection (3.3.2.3.4).
+    s.names_in.clear()
+    s.names_out.clear()
+    s.said = move said
     s.events.push(.Connected(session_present))
     if s.has_exchanges() { s.unsaved = true }
     if !session_present {
@@ -439,8 +670,21 @@ priv fn Session.accepted(mut s: Session, session_present: bool) fails { Protocol
         for h in mut s.incoming { h.stale = true }
     }
     s.in_doubt = false
-    // Unfinished publishes go out again with their identifiers, in their first order (4.4, 4.6).
+    let v5 = s.options.connect.version is .V5
+    if v5 {
+        // What this server will not take cannot be sent again, and nobody can say what became of the
+        // first copy. PUBREL frees the identifier in case it is known there.
+        let limits = s.limits
+        for o in s.outgoing { if o.message.qos == 2 && is_hopeless(limits, o) { s.outbox.push(.PubRel(o.id)) } }
+        s.lose { o => is_hopeless(limits, o) }
+    }
+    // Unfinished publishes go out again with their identifiers, in their first order (4.4, 4.6). With
+    // MQTT 5 `fill_window` sends them, as many at a time as the server takes.
     for i in 0..s.outgoing.len() {
+        if v5 && s.outgoing[i].stage is .Sent {
+            s.outgoing[i].trip = .Waits
+            continue()
+        }
         let again: Packet = match s.outgoing[i].stage {
             .Sent => publish_packet(s.outgoing[i], true),
             .Released => .PubRel(s.outgoing[i].id),
@@ -452,31 +696,57 @@ priv fn Session.accepted(mut s: Session, session_present: bool) fails { Protocol
 
 priv fn Session.find(s: Session, id: PacketId) -> Option<u64> { s.outgoing.find_index { o => o.id == id } }
 
-priv fn Session.acknowledged(mut s: Session, at: u64) {
+priv fn Session.ended(mut s: Session, at: u64, outcome: Outcome) {
     let ticket = s.outgoing[at].ticket
     let id = s.outgoing[at].id
     s.unsaved = true
     s.outgoing.retain { o => o.id != id }
-    s.events.push(.Published { ticket, outcome: .Acknowledged })
+    s.events.push(.Published { ticket, outcome })
     s.fill_window()
 }
 
-priv fn Session.answered(mut s: Session, id: PacketId, grants: Option<Vec<Grant>>) fails { ProtocolError } {
+/// The server refused the publish at `at`. If it was sent twice, the first copy may have got through.
+priv fn Session.turned_down(mut s: Session, at: u64, reason: Reason) {
+    s.ended(at, if s.outgoing[at].trip is .First { .Refused(reason) } else { .Unknown })
+}
+
+priv enum Answer { Grants { all: Vec<Grant> }, Dropped, Reasons { all: Vec<Reason> } }
+
+priv fn Session.answered(mut s: Session, id: PacketId, answer: Answer) fails { ProtocolError } {
     let .Some(at) = s.requests.find_index { r => r.id == id } else { return }
     let r = s.requests[at]
-    match (r.asked, grants) {
-        (.Subscribe(filters), .Some(g)) => {
+    match (r.asked, answer) {
+        (.Subscribe(filters), .Grants(g)) => {
             if g.len() != filters { fail ProtocolError.WrongGrantCount { id } }
             s.events.push(.Subscribed { ticket: r.ticket, grants: g.clone() })
         },
-        (.Unsubscribe, .None) => s.events.push(.Unsubscribed(r.ticket)),
+        (.Unsubscribe(_), .Dropped) => s.events.push(.Unsubscribed { ticket: r.ticket, reasons: [] }),
+        (.Unsubscribe(filters), .Reasons(all)) => {
+            if all.len() != filters { fail ProtocolError.WrongGrantCount { id } }
+            s.events.push(.Unsubscribed { ticket: r.ticket, reasons: all.clone() })
+        },
         _ => fail ProtocolError.WrongAck { id },
     }
     s.requests.retain { q => q.id != id }
 }
 
-priv fn Session.delivered(mut s: Session, move p: Publish) {
-    let Publish { topic, payload, delivery, retain } = move p
+priv fn Session.delivered(mut s: Session, move p: Publish) fails { ProtocolError } {
+    let Publish { topic, payload, delivery, retain, properties } = move p
+    // Before anything else: an alias also counts when the message was seen before.
+    let alias: Option<u64> = .None
+    for x in properties { if x is .TopicAlias(a) { alias = .Some(a.to_u64()) } }
+    if alias is .Some(n) {
+        properties.retain { x => !(x is .TopicAlias(_)) }
+        if n == 0 || n > s.options.aliases_in.to_u64() { fail ProtocolError.TopicAlias }
+        if topic.is_empty() {
+            if n > s.names_in.len() { fail ProtocolError.TopicAlias }
+            topic = s.names_in[n - 1].clone()
+        } else {
+            while s.names_in.len() < n { s.names_in.push("") }
+            s.names_in[n - 1] = topic.clone()
+        }
+    }
+    if topic.is_empty() { fail ProtocolError.TopicAlias }
     if delivery.qos() > 0 { s.unsaved = true }
     let dup = match delivery {
         .AtMostOnce => false,
@@ -492,7 +762,7 @@ priv fn Session.delivered(mut s: Session, move p: Publish) {
             dup
         },
     }
-    s.events.push(.Received { message: Message { topic, payload, qos: delivery.qos(), retain }, dup })
+    s.events.push(.Received { message: Message { topic, payload, qos: delivery.qos(), retain, properties }, dup })
 }
 
 /// Takes one packet from the server. After a failure, close the connection and pass the failure to
@@ -500,23 +770,43 @@ priv fn Session.delivered(mut s: Session, move p: Publish) {
 pub fn Session.receive(mut s: Session, move p: Packet, now: u64) fails { Down } {
     s.last_received = now
     if s.phase is .Connecting { .. } && p is .ConnAck(.Refused(why)) { fail Down.Refused { why } }
+    if s.is_online() && s.options.connect.version is .V5 {
+        // Only a client may say "disconnect with will" (3.14.2.1).
+        if p is .Disconnect { fail Down.Told { reason: Reason { code: 0 } } }
+        if p is .DisconnectWith(reason) && reason.is_failure() { fail Down.Told { reason } }
+    }
     try { s.handle(move p)? } catch { error => fail Down.Protocol { error } }
 }
 
 priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
     if s.phase is .Connecting { .. } {
         // The first packet from the server is CONNACK (3.2).
-        if p is .ConnAck(.Accepted(session_present)) { return s.accepted(session_present)? }
+        let v5 = s.options.connect.version is .V5
+        if !v5 && p is .ConnAck(.Accepted(session_present)) { return s.accepted(session_present, [])? }
+        if v5 && p is .Welcome { session_present, properties } { return s.accepted(session_present, properties.clone())? }
         fail ProtocolError.Unexpected
     }
     if !s.is_online() { fail ProtocolError.Unexpected }
     match move p {
-        .Publish(m) => s.delivered(move m),
+        .Publish(m) => s.delivered(move m)?,
         .PubAck(id) => {
             let .Some(at) = s.find(id) else { return }
             if s.outgoing[at].message.qos != 1 { fail ProtocolError.WrongAck { id } }
-            s.acknowledged(at)
+            s.ended(at, .Acknowledged)
         },
+        // The codec gives none of the next three to a client of MQTT 3.1.1.
+        .PubAckFailed { id, reason } => {
+            let .Some(at) = s.find(id) else { return }
+            if s.outgoing[at].message.qos != 1 { fail ProtocolError.WrongAck { id } }
+            s.turned_down(at, reason)
+        },
+        // The exchange ends here, without PUBREL (4.3.3).
+        .PubRecFailed { id, reason } => {
+            let .Some(at) = s.find(id) else { return }
+            if s.outgoing[at].message.qos != 2 || s.outgoing[at].stage is .Released { fail ProtocolError.WrongAck { id } }
+            s.turned_down(at, reason)
+        },
+        .UnsubAckCodes { id, reasons } => s.answered(id, .Reasons(move reasons))?,
         .PubRec(id) => {
             if s.find(id) is .Some(at) {
                 if s.outgoing[at].message.qos != 2 { fail ProtocolError.WrongAck { id } }
@@ -530,22 +820,23 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
         .PubComp(id) => {
             let .Some(at) = s.find(id) else { return }
             if !(s.outgoing[at].stage is .Released) { fail ProtocolError.WrongAck { id } }
-            s.acknowledged(at)
+            s.ended(at, .Acknowledged)
         },
         .PubRel(id) => {
             s.unsaved = true
             s.incoming.retain { h => h.id != id }
             s.outbox.push(.PubComp(id))
         },
-        .SubAck { id, grants } => s.answered(id, .Some(move grants))?,
-        .UnsubAck(id) => s.answered(id, .None)?,
+        .SubAck { id, grants } => s.answered(id, .Grants(move grants))?,
+        .UnsubAck(id) => s.answered(id, .Dropped)?,
         .PingResp => { s.ping_since = .None },
-        .Connect(_) | .ConnAck(_) | .Subscribe { .. } | .Unsubscribe { .. } | .PingReq | .Disconnect => fail ProtocolError.Unexpected,
+        .Connect(_) | .ConnAck(_) | .Subscribe { .. } | .SubscribeWith { .. } | .Unsubscribe { .. } | .PingReq | .Disconnect => fail ProtocolError.Unexpected,
+        .Welcome { .. } | .DisconnectWith(_) => fail ProtocolError.Unexpected,
     }
 }
 
 /// Three quarters of the keep-alive, so that the ping is on the wire before the server's time is up.
-priv fn Session.ping_after(s: Session) -> u64 { s.options.connect.keep_alive.to_u64() * SECOND / 4 * 3 }
+priv fn Session.ping_after(s: Session) -> u64 { s.limits.keep_alive.to_u64() * SECOND / 4 * 3 }
 
 /// When `tick` has something to do next, if ever.
 pub fn Session.deadline(s: Session) -> Option<u64> {
@@ -555,7 +846,7 @@ pub fn Session.deadline(s: Session) -> Option<u64> {
         .Online => if s.ping_since is .Some(t) {
             // Anything that arrives shows that the server is there, not only PINGRESP.
             .Some(std.num.max(t, s.last_received) + s.options.reply_timeout)
-        } else if s.options.connect.keep_alive == 0 {
+        } else if s.limits.keep_alive == 0 {
             .None
         } else {
             .Some(std.num.min(s.last_sent, s.last_received) + s.ping_after())

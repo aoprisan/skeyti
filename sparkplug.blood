@@ -1,0 +1,615 @@
+/// A Sparkplug B edge node (Eclipse Sparkplug 3.0). `Edge` is what the node knows and has to say, pure
+/// like the session. `EdgeNode` is that and a `Client`. `tck-id-...` names requirements of the
+/// specification. Decisions are in ADR 0009.
+namespace skeyti.sparkplug
+
+/// What a node or device reports on, declared before anything is sent. A birth has to list every
+/// metric that will ever be reported (tck-id-topics-nbirth-metric-reqs).
+pub struct Metric {
+    pub name: str,
+    /// The value now. It also fixes the type.
+    pub value: Value,
+    /// Milliseconds since 1970 in UTC when the value was read; now when left out.
+    pub timestamp: Option<u64> = .None,
+    /// Not worth keeping in a historian.
+    pub transient: bool = false,
+}
+
+/// A new value: one to report, or one that a host wants written.
+@derive(Eq)
+pub struct Reading {
+    pub name: str,
+    pub value: Value,
+    pub timestamp: Option<u64> = .None,
+}
+
+impl Show for Reading {
+    fn show(x: Self, mut s: str) { s.push("Reading { ${x.name}, ${x.value} }") }
+}
+
+pub struct EdgeOptions {
+    pub group: str,
+    pub node: str,
+    /// Waits for this host application: births go out only while it is online.
+    pub primary_host: Option<str> = .None,
+    /// Gives every metric a number and sends that instead of the name after the birth.
+    pub aliases: bool = false,
+    /// The most metrics to accept in one command.
+    pub max_metrics: u64 = 10000,
+    /// The node sets the will, the clean session and `will_on_leaving` in here itself.
+    pub client: skeyti.ClientOptions,
+}
+
+@derive(Eq, Show)
+pub enum EdgeError {
+    /// Empty, or with a character that cannot stand in a topic level: `+`, `/`, `#`, NUL.
+    BadId { id: str },
+    DuplicateMetric { name: str },
+    /// `bdSeq` and `Node Control/Rebirth` belong to the node itself.
+    ReservedName { name: str },
+    UnknownMetric { name: str },
+    WrongType { name: str, declared: DataType },
+    /// A string with a NUL inside an array.
+    BadValue { name: str },
+    UnknownDevice { id: str },
+    DuplicateDevice { id: str },
+    /// Old values can only be sent while the births are out.
+    NotLive,
+    NotSent { error: skeyti.PublishError },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Certificate { NodeBirth, NodeData, DeviceBirth, DeviceData, DeviceDeath }
+
+@derive(Eq, Show)
+pub enum EdgeEvent {
+    /// Every birth is out, at first, after a reconnect, or because a host asked.
+    Born,
+    HostOnline,
+    /// The primary host is gone. The node says goodbye and connects again, to wait for it.
+    HostOffline,
+    /// The connection is gone; see `skeyti.Down`. The node comes back by itself.
+    Offline { why: skeyti.Down },
+    /// A host wants values written: to the node, or to `device`. Nothing is reported back unless you
+    /// do. `ignored` counts metrics that were not declared or had another type.
+    Command { device: Option<str>, writes: Vec<Reading>, ignored: u64 },
+    /// The server refused the subscriptions for commands, without which there may be no birth.
+    CannotListen,
+    /// The server or MQTT does not take a message, for example because it is too large. After a birth
+    /// that failed, node or device stay silent until the next one.
+    CannotSend { what: Certificate, error: skeyti.PublishError },
+    /// A command or host state that cannot be read, or a command that was retained and may be old.
+    Ignored { topic: str },
+}
+
+priv const NAMESPACE: str = "spBv1.0"
+priv const REBIRTH: str = "Node Control/Rebirth"
+priv const BD_SEQ: str = "bdSeq"
+
+@derive(Eq)
+struct Known {
+    name: str,
+    alias: Option<u64>,
+    value: Value,
+    timestamp: u64,
+    transient: bool,
+    /// Changed since a birth or data message last said it.
+    fresh: bool,
+}
+
+@derive(Eq)
+struct Device {
+    id: str,
+    metrics: Vec<Known>,
+    /// Its birth has to go out.
+    due: bool,
+    /// Its birth went out on this connection.
+    alive: bool,
+}
+
+/// What a host says about itself on its STATE topic (tck-id-host-topic-phid-birth-payload).
+@derive(std.Json, Copy)
+priv struct HostState { online: bool, timestamp: u64 }
+
+/// The next message to send.
+@derive(Copy, Eq, Show)
+enum Step {
+    NodeBirth,
+    /// For the first of `leaving`.
+    DeviceDeath,
+    DeviceBirth { at: u64 },
+    NodeData,
+    DeviceData { at: u64 },
+}
+
+@derive(Eq)
+struct Edge {
+    group: str,
+    node: str,
+    host: Option<str>,
+    aliases: bool,
+    max_metrics: u64,
+    next_alias: u64,
+    metrics: Vec<Known>,
+    devices: Vec<Device>,
+    /// Commands can arrive: the subscriptions are granted.
+    listening: bool,
+    /// The birth of the node has to go out, and whether one went out on this connection.
+    due: bool,
+    alive: bool,
+    /// `Born` was not told yet since the last birth of the node.
+    birthing: bool,
+    /// Devices removed after their birth, whose death was not sent.
+    leaving: Vec<str>,
+    seq: u8,
+    /// The number in the will of this connection.
+    bd_seq: u64,
+    host_online: bool,
+    /// The latest STATE that counted, and the latest that said online.
+    host_seen: Option<u64>,
+    host_since: Option<u64>,
+    /// The primary host went away while the node was alive.
+    hang_up: bool,
+}
+
+priv fn check_id(id: str) fails { EdgeError } {
+    if id.is_empty() || id.contains("+") || id.contains("/") || id.contains("#") || id.contains("\0") { fail EdgeError.BadId { id: id.clone() } }
+}
+
+fn Edge.new(options: EdgeOptions, metrics: Vec<Metric>, now: u64) -> Edge fails { EdgeError } {
+    check_id(options.group)?
+    check_id(options.node)?
+    if options.primary_host is .Some(host) { check_id(host)? }
+    let e = Edge {
+        group: options.group.clone(), node: options.node.clone(), host: options.primary_host.clone(), aliases: options.aliases,
+        max_metrics: options.max_metrics, next_alias: 1, metrics: [], devices: [], listening: false, due: true, alive: false, birthing: false,
+        leaving: [], seq: 0, bd_seq: 0, host_online: false, host_seen: .None, host_since: .None, hang_up: false,
+    }
+    e.metrics = e.declared(metrics, now)?
+    e
+}
+
+fn Edge.declared(mut e: Edge, metrics: Vec<Metric>, now: u64) -> Vec<Known> fails { EdgeError } {
+    let known: Vec<Known> = []
+    let names: Map<str, bool> = Map.new()
+    for m in metrics {
+        if m.name == REBIRTH || m.name == BD_SEQ { fail EdgeError.ReservedName { name: m.name.clone() } }
+        if names.contains(m.name) { fail EdgeError.DuplicateMetric { name: m.name.clone() } }
+        if !is_writable(m.value) { fail EdgeError.BadValue { name: m.name.clone() } }
+        names.insert(m.name.clone(), true)
+        // Never given out twice, not even after a device was removed (tck-id-payloads-alias-uniqueness).
+        let alias: Option<u64> = if e.aliases { .Some(e.next_alias) } else { .None }
+        e.next_alias = e.next_alias + 1
+        known.push(Known { name: m.name.clone(), alias, value: m.value.clone(), timestamp: m.timestamp ?? now, transient: m.transient, fresh: false })
+    }
+    known
+}
+
+fn Edge.find_device(e: Edge, id: str) -> Option<u64> { e.devices.find_index { d => d.id == id } }
+
+fn Edge.add_device(mut e: Edge, id: str, metrics: Vec<Metric>, now: u64) fails { EdgeError } {
+    check_id(id)?
+    if e.find_device(id).is_some() { fail EdgeError.DuplicateDevice { id: id.clone() } }
+    let known = e.declared(metrics, now)?
+    e.devices.push(Device { id: id.clone(), metrics: known, due: true, alive: false })
+}
+
+fn Edge.remove_device(mut e: Edge, id: str) fails { EdgeError } {
+    let .Some(at) = e.find_device(id) else { fail EdgeError.UnknownDevice { id: id.clone() } }
+    if e.devices[at].alive { e.leaving.push(id.clone()) }
+    e.devices.retain { d => d.id != id }
+}
+
+/// Where the metrics of `device` are: `None` for the node itself.
+fn Edge.owner(e: Edge, device: Option<str>) -> Option<u64> fails { EdgeError } {
+    let .Some(id) = device else { return .None }
+    let .Some(at) = e.find_device(id) else { fail EdgeError.UnknownDevice { id: id.clone() } }
+    .Some(at)
+}
+
+/// Where each of `readings` belongs in `known`.
+priv fn places(known: Vec<Known>, readings: Vec<Reading>) -> Vec<u64> fails { EdgeError } {
+    let at: Vec<u64> = []
+    for r in readings {
+        let .Some(i) = known.find_index { k => k.name == r.name } else { fail EdgeError.UnknownMetric { name: r.name.clone() } }
+        if known[i].value.kind() != r.value.kind() { fail EdgeError.WrongType { name: r.name.clone(), declared: known[i].value.kind() } }
+        if !is_writable(r.value) { fail EdgeError.BadValue { name: r.name.clone() } }
+        at.push(i)
+    }
+    at
+}
+
+priv fn update(mut known: Vec<Known>, readings: Vec<Reading>, now: u64) fails { EdgeError } {
+    let at = places(known, readings)?
+    for i in 0..at.len() {
+        known[at[i]].value = readings[i].value.clone()
+        known[at[i]].timestamp = readings[i].timestamp ?? now
+        known[at[i]].fresh = true
+    }
+}
+
+/// Takes new values. All of them or, after a failure, none.
+fn Edge.report(mut e: Edge, device: Option<str>, readings: Vec<Reading>, now: u64) fails { EdgeError } {
+    match e.owner(device)? {
+        .None => update(mut e.metrics, readings, now)?,
+        .Some(at) => update(mut e.devices[at].metrics, readings, now)?,
+    }
+}
+
+/// Whether births may go out: the subscriptions stand, and so does the primary host
+/// (tck-id-message-flow-edge-node-birth-publish-phid-wait).
+fn Edge.may_speak(e: Edge) -> bool { e.listening && (e.host.is_none() || e.host_online) }
+
+/// The next message, if there is one. Births come before all data, and data stops when one is due
+/// (tck-id-payloads-ndata-order, tck-id-operational-behavior-data-commands-rebirth-action-1).
+fn Edge.step(e: Edge) -> Option<Step> {
+    if !e.may_speak() { return .None }
+    if e.alive && !e.leaving.is_empty() { return .Some(.DeviceDeath) }
+    if e.due { return .Some(.NodeBirth) }
+    // Its birth could not be sent.
+    if !e.alive { return .None }
+    if (e.devices.find_index { d => d.due }) is .Some(at) { return .Some(.DeviceBirth(at)) }
+    if (e.metrics.find_index { m => m.fresh }).is_some() { return .Some(.NodeData) }
+    for i in 0..e.devices.len() {
+        if e.devices[i].alive && (e.devices[i].metrics.find_index { m => m.fresh }).is_some() { return .Some(.DeviceData(i)) }
+    }
+    .None
+}
+
+fn Edge.topic(e: Edge, verb: str, device: Option<str>) -> str {
+    let t = "$NAMESPACE/${e.group}/$verb/${e.node}"
+    if device is .Some(id) { t.push("/$id") }
+    t
+}
+
+priv fn births(known: Vec<Known>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for k in known {
+        out.push(Entry { name: .Some(k.name.clone()), alias: k.alias, timestamp: k.timestamp, typed: true, historical: false, transient: k.transient, value: k.value.clone() })
+    }
+    out
+}
+
+/// What changes after the birth: the alias or the name, and no type (tck-id-payloads-metric-datatype-not-req).
+priv fn change(k: Known, value: Value, timestamp: u64, historical: bool) -> Entry {
+    let name: Option<str> = if k.alias.is_some() { .None } else { .Some(k.name.clone()) }
+    Entry { name, alias: k.alias, timestamp, typed: false, historical, transient: k.transient, value: value.clone() }
+}
+
+priv fn changes(known: Vec<Known>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for k in known { if k.fresh { out.push(change(k, k.value, k.timestamp, false)) } }
+    out
+}
+
+fn Edge.bd_entry(e: Edge, now: u64) -> Entry {
+    Entry { name: .Some(BD_SEQ), alias: .None, timestamp: now, typed: true, historical: false, transient: false, value: .Int64(e.bd_seq.to_i64()) }
+}
+
+/// NDEATH: the number that ties it to the birth, and no `seq` (tck-id-topics-ndeath-payload,
+/// tck-id-topics-ndeath-seq).
+fn Edge.will(e: Edge, now: u64) -> skeyti.Will {
+    skeyti.Will { topic: e.topic("NDEATH", .None), payload: payload(now, .None, [e.bd_entry(now)]), qos: 1 }
+}
+
+/// Everything goes at QoS 0 and is never retained (tck-id-topics-nbirth-mqtt).
+fn Edge.message(e: Edge, step: Step, now: u64) -> skeyti.Message {
+    match step {
+        .NodeBirth => {
+            let all = births(e.metrics)
+            all.push(e.bd_entry(now))
+            // Never with an alias (tck-id-operational-behavior-data-commands-rebirth-name-aliases).
+            all.push(Entry { name: .Some(REBIRTH), alias: .None, timestamp: now, typed: true, historical: false, transient: false, value: .Boolean(false) })
+            skeyti.Message { topic: e.topic("NBIRTH", .None), payload: payload(now, .Some(0), move all) }
+        },
+        .DeviceDeath => skeyti.Message { topic: e.topic("DDEATH", .Some(e.leaving[0].clone())), payload: payload(now, .Some(e.seq), []) },
+        .DeviceBirth(at) => skeyti.Message { topic: e.topic("DBIRTH", .Some(e.devices[at].id.clone())), payload: payload(now, .Some(e.seq), births(e.devices[at].metrics)) },
+        .NodeData => skeyti.Message { topic: e.topic("NDATA", .None), payload: payload(now, .Some(e.seq), changes(e.metrics)) },
+        .DeviceData(at) => skeyti.Message { topic: e.topic("DDATA", .Some(e.devices[at].id.clone())), payload: payload(now, .Some(e.seq), changes(e.devices[at].metrics)) },
+    }
+}
+
+/// 0 to 255 and round again (tck-id-payloads-sequence-num-incrementing).
+fn Edge.count(mut e: Edge) { e.seq = if e.seq == 255 { 0 } else { e.seq + 1 } }
+
+priv fn settle(mut known: Vec<Known>) { for k in mut known { k.fresh = false } }
+
+/// `step` was handed over for sending.
+fn Edge.sent(mut e: Edge, step: Step) {
+    e.count()
+    match step {
+        .NodeBirth => {
+            // tck-id-topics-nbirth-seq-num.
+            e.seq = 1
+            e.due = false
+            e.alive = true
+            e.birthing = true
+            settle(mut e.metrics)
+            // For the hosts this birth ended every device.
+            for d in mut e.devices { d.due = true; d.alive = false }
+        },
+        .DeviceDeath => e.leaving.drop_front(1),
+        .DeviceBirth(at) => {
+            e.devices[at].due = false
+            e.devices[at].alive = true
+            settle(mut e.devices[at].metrics)
+        },
+        .NodeData => settle(mut e.metrics),
+        .DeviceData(at) => settle(mut e.devices[at].metrics),
+    }
+}
+
+/// `step` can never be sent as it is.
+fn Edge.refused(mut e: Edge, step: Step) -> Certificate {
+    match step {
+        .NodeBirth => {
+            e.due = false
+            e.alive = false
+            for d in mut e.devices { d.due = false; d.alive = false }
+            .NodeBirth
+        },
+        .DeviceDeath => { e.leaving.drop_front(1); .DeviceDeath },
+        .DeviceBirth(at) => { e.devices[at].due = false; e.devices[at].alive = false; .DeviceBirth },
+        .NodeData => { settle(mut e.metrics); .NodeData },
+        .DeviceData(at) => { settle(mut e.devices[at].metrics); .DeviceData },
+    }
+}
+
+/// Whether the last birth just went out; true once.
+fn Edge.is_newborn(mut e: Edge) -> bool {
+    let births_left = e.due || (e.devices.find_index { d => d.due }).is_some()
+    if !e.birthing || births_left { return false }
+    e.birthing = false
+    true
+}
+
+/// Old values of one owner, as one message (`is_historical`). It uses the next `seq`: call `count`
+/// when it was sent.
+fn Edge.history(e: Edge, device: Option<str>, readings: Vec<Reading>, now: u64) -> skeyti.Message fails { EdgeError } {
+    let owner = e.owner(device)?
+    let known: Vec<Known> = if owner is .Some(at) { e.devices[at].metrics.clone() } else { e.metrics.clone() }
+    let at = places(known, readings)?
+    let silent = if owner is .Some(d) { !e.devices[d].alive } else { false }
+    if !e.may_speak() || !e.alive || silent { fail EdgeError.NotLive }
+    match e.step() { .Some(.NodeBirth) | .Some(.DeviceBirth(_)) | .Some(.DeviceDeath) => fail EdgeError.NotLive, _ => () }
+    let entries: Vec<Entry> = []
+    for i in 0..at.len() { entries.push(change(known[at[i]], readings[i].value, readings[i].timestamp ?? now, true)) }
+    let verb: str = if owner.is_some() { "DDATA" } else { "NDATA" }
+    skeyti.Message { topic: e.topic(verb, device.clone()), payload: payload(now, .Some(e.seq), move entries) }
+}
+
+/// Subscribed at QoS 1 (tck-id-message-flow-edge-node-ncmd-subscribe, tck-id-message-flow-device-dcmd-subscribe).
+fn Edge.filters(e: Edge) -> Vec<skeyti.Subscription> {
+    let all: Vec<skeyti.Subscription> = [
+        skeyti.Subscription { filter: e.topic("NCMD", .None), qos: 1 },
+        skeyti.Subscription { filter: e.topic("DCMD", .Some("+")), qos: 1 },
+    ]
+    if e.host is .Some(id) { all.push(skeyti.Subscription { filter: "$NAMESPACE/STATE/$id", qos: 1 }) }
+    all
+}
+
+/// The connection is gone, and with it everything a host knew. `connects` is how many CONNECT packets
+/// were sent so far: `bdSeq` counts from 0, one more for each, and 0 after 255
+/// (tck-id-message-flow-edge-node-birth-publish-will-message-payload-bdSeq).
+fn Edge.lost(mut e: Edge, connects: u64) {
+    e.bd_seq = connects % 256
+    e.listening = false
+    e.due = true
+    e.alive = false
+    e.birthing = false
+    e.leaving.clear()
+    for d in mut e.devices { d.due = true; d.alive = false }
+    // The state is retained: it comes again. Its timestamps still count.
+    e.host_online = false
+    e.hang_up = false
+}
+
+fn Edge.hear(mut e: Edge, m: skeyti.Message) -> Vec<EdgeEvent> {
+    if e.host is .Some(id) && m.topic == "$NAMESPACE/STATE/$id" { return e.hear_host(m) }
+    let device: Option<str> = .None
+    if m.topic != e.topic("NCMD", .None) {
+        let front = e.topic("DCMD", .Some(""))
+        if !m.topic.starts_with(front) { return [] }
+        device = .Some(m.topic[front.len()..m.topic.len()].clone())
+    }
+    // Commands are never retained (tck-id-topics-ncmd-mqtt). One that is may be days old, and doing it
+    // again at every connect could move a machine.
+    if m.retain { return [.Ignored(m.topic.clone())] }
+    let read: Option<Incoming> = try { .Some(read_payload(m.payload, e.max_metrics)?) } catch { _ => .None }
+    let .Some(p) = move read else { return [.Ignored(m.topic.clone())] }
+    let owner = e.owner(device) ?? .None
+    if device.is_some() && owner.is_none() { return [.Ignored(m.topic.clone())] }
+    let writes: Vec<Reading> = []
+    let ignored: u64 = 0
+    let asked = false
+    for r in p.metrics {
+        if owner.is_none() && r.name == .Some(REBIRTH) {
+            if r.raw is .Boolean(true) { asked = true } else { ignored = ignored + 1 }
+            continue()
+        }
+        let one = if owner is .Some(at) { resolve(e.devices[at].metrics, r) } else { resolve(e.metrics, r) }
+        match move one { .Some(w) => writes.push(move w), .None => { ignored = ignored + 1 } }
+    }
+    // The whole sequence again, with the same bdSeq (tck-id-operational-behavior-data-commands-rebirth-action-2, -3).
+    if asked && e.alive { e.due = true }
+    if writes.is_empty() && ignored == 0 { return [] }
+    [.Command { device, writes, ignored }]
+}
+
+/// `r` as a value for one of `known`, by alias or by name.
+priv fn resolve(known: Vec<Known>, r: RawMetric) -> Option<Reading> {
+    let at: Option<u64> = .None
+    if r.alias.is_some() { at = known.find_index { k => k.alias == r.alias } }
+    if at.is_none() && r.name is .Some(name) { at = known.find_index { k => k.name == name } }
+    let .Some(i) = at else { return .None }
+    let kind = known[i].value.kind()
+    if r.kind is .Some(code) && code != kind.code() { return .None }
+    let value: Option<Value> = if r.is_null { .Some(.Null(kind)) } else { typed(r.raw, kind) }
+    let .Some(v) = move value else { return .None }
+    .Some(Reading { name: known[i].name.clone(), value: v, timestamp: r.timestamp })
+}
+
+fn Edge.hear_host(mut e: Edge, m: skeyti.Message) -> Vec<EdgeEvent> {
+    let read: Option<HostState> = try { .Some(std.json.decode_bytes<HostState>(m.payload)?) } catch { _ => .None }
+    let .Some(s) = move read else { return [.Ignored(m.topic.clone())] }
+    // Older news is about a session the host no longer has: "online" has to be as new as anything
+    // before (tck-id-message-flow-edge-node-birth-publish-phid-wait-timestamp), "offline" as new as the
+    // last "online" (tck-id-operational-behavior-edge-node-termination-host-offline-timestamp).
+    let bar = if s.online { e.host_seen } else { e.host_since }
+    if bar is .Some(t) && s.timestamp < t { return [] }
+    e.host_seen = .Some(std.num.max(s.timestamp, e.host_seen ?? 0))
+    if s.online { e.host_since = .Some(s.timestamp) }
+    let was = e.host_online
+    e.host_online = s.online
+    if s.online { return if was { [] } else { [.HostOnline] } }
+    // Alive: say goodbye and start over (tck-id-message-flow-edge-node-birth-publish-phid-offline).
+    // Otherwise there is nothing to take back, and no second server to try, so just wait.
+    if e.alive { e.hang_up = true }
+    if was { [.HostOffline] } else { [] }
+}
+
+// ---- the shell ----
+
+/// An edge node that keeps itself connected and born. Linear: end it with `close`.
+pub linear struct EdgeNode {
+    priv client: skeyti.Client,
+    priv edge: Edge,
+    priv events: Vec<EdgeEvent>,
+    /// The subscriptions under way.
+    priv asked: Option<skeyti.Ticket>,
+}
+
+/// The wall clock in milliseconds since 1970, in UTC as every Sparkplug timestamp.
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1000000 }
+
+/// A node that reports on `metrics`, for the server at `address`. It connects on the first `next`.
+/// `group` and `node` together have to be unique among all nodes, and so does the client identifier.
+pub fn EdgeNode.new(address: std.sys.SocketAddr, move options: EdgeOptions, metrics: Vec<Metric>) -> EdgeNode
+    needs { std.sys.Poll, std.sys.Clock, skeyti.Store }
+    fails { EdgeError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
+{
+    let now = wall_ms()
+    let edge = Edge.new(options, metrics, now)?
+    let EdgeOptions { client: with, .. } = move options
+    // A node keeps no session (tck-id-principles-persistence-clean-session-311 and -50).
+    with.session.connect.clean_session = true
+    with.session.connect.properties.retain { p => !(p is .SessionExpiry(_)) }
+    with.session.connect.will = .Some(edge.will(now))
+    with.session.will_on_leaving = true
+    let client = skeyti.Client.new(address, move with)?
+    EdgeNode { client, edge, events: [], asked: .None }
+}
+
+/// Whether the births are out and values go straight to the server.
+pub fn EdgeNode.is_live(n: EdgeNode) -> bool { n.edge.alive && !n.edge.due && !n.edge.birthing }
+
+/// See `skeyti.Client.is_stopped`.
+pub fn EdgeNode.is_stopped(n: EdgeNode) -> bool { n.client.is_stopped() }
+
+/// Reports new values of the node itself, or of a device. While the node is live they are sent at
+/// once, in one message. Otherwise the last value of each metric is kept and goes out with the next
+/// birth, and values in between are gone: see `report_history`.
+pub fn EdgeNode.report(mut n: EdgeNode, device: Option<str>, readings: Vec<Reading>) needs { std.sys.Clock } fails { EdgeError } {
+    let now = wall_ms()
+    n.edge.report(device, readings, now)?
+    n.speak(now)
+}
+
+/// Sends old values, marked as such. Hosts do not take them for the current ones, and neither does
+/// the next birth. Fails `NotLive` until the births are out: keep them until `Born`.
+pub fn EdgeNode.report_history(mut n: EdgeNode, device: Option<str>, readings: Vec<Reading>) needs { std.sys.Clock } fails { EdgeError } {
+    let now = wall_ms()
+    n.speak(now)
+    let m = n.edge.history(device, readings, now)?
+    try { let _ = n.client.publish(m)?; () } catch { error => fail EdgeError.NotSent { error } }
+    n.edge.count()
+}
+
+/// Adds a device. Its birth goes out when the node is live.
+pub fn EdgeNode.add_device(mut n: EdgeNode, id: str, metrics: Vec<Metric>) needs { std.sys.Clock } fails { EdgeError } {
+    let now = wall_ms()
+    n.edge.add_device(id, metrics, now)?
+    n.speak(now)
+}
+
+/// Removes a device, for example because its connection to the node broke. Hosts get its death.
+pub fn EdgeNode.remove_device(mut n: EdgeNode, id: str) needs { std.sys.Clock } fails { EdgeError } {
+    n.edge.remove_device(id)?
+    n.speak(wall_ms())
+}
+
+/// Hands what is due to the client, as much as it takes.
+priv fn EdgeNode.speak(mut n: EdgeNode, now: u64) {
+    loop {
+        let .Some(step) = n.edge.step() else { return }
+        let m = n.edge.message(step, now)
+        let e: Option<skeyti.PublishError> = try { let _ = n.client.publish(m)?; .None } catch { e => .Some(e) }
+        match e {
+            .None => n.edge.sent(step),
+            // Later: nothing is lost, and the values may be newer by then.
+            .Some(.QueueFull) | .Some(.Offline) => return,
+            .Some(error) => { let what = n.edge.refused(step); n.events.push(.CannotSend { what, error }) },
+        }
+        if n.edge.is_newborn() { n.events.push(.Born) }
+        continue()
+    }
+}
+
+/// Runs the node until something happened or `timeout` nanoseconds passed. Call it again and again:
+/// see `skeyti.Client.next`.
+pub fn EdgeNode.next(mut n: EdgeNode, timeout: u64) -> Option<EdgeEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+    let start = std.sys.Clock.now()
+    loop {
+        if n.edge.hang_up {
+            n.edge.hang_up = false
+            n.client.reconnect()
+        }
+        n.speak(wall_ms())
+        if !n.events.is_empty() {
+            let first = n.events[0].clone()
+            n.events.drop_front(1)
+            return .Some(first)
+        }
+        let spent = std.sys.Clock.now() - start
+        let wait = if spent >= timeout { 0 } else { timeout - spent }
+        // More is due than the client takes at once: come back soon.
+        if n.edge.step().is_some() { wait = std.num.min(wait, skeyti.SECOND / 100) }
+        let got = n.client.next(wait)
+        match move got {
+            .Some(e) => n.handle(move e),
+            .None => if std.sys.Clock.now() - start >= timeout && n.events.is_empty() { return .None },
+        }
+        continue()
+    }
+}
+
+priv fn EdgeNode.handle(mut n: EdgeNode, move e: skeyti.Event) needs { std.sys.Clock } {
+    match move e {
+        .Connected(_) => {
+            let filters = n.edge.filters()
+            n.asked = try { .Some(n.client.subscribe(filters)?) } catch { _ => .None }
+            if n.asked.is_none() { n.events.push(.CannotListen) }
+        },
+        .Subscribed { ticket, grants } => if n.asked == .Some(ticket) {
+            let refused = grants.find_index { g => !(g is .Granted(_)) }
+            if refused.is_none() { n.edge.listening = true } else { n.events.push(.CannotListen) }
+        },
+        .Disconnected(why) => {
+            n.asked = .None
+            n.edge.lost(n.client.connects())
+            // Cannot fail: the topic is that of the first will, and the payload has a few dozen bytes.
+            n.client.set_will(.Some(n.edge.will(wall_ms()))) ?? ()
+            n.events.push(.Offline(why))
+        },
+        .Received { message, .. } => for x in n.edge.hear(message) { n.events.push(x.clone()) },
+        _ => (),
+    }
+}
+
+/// Sends what is due, tells the hosts goodbye with NDEATH, and closes the connection. Takes at most
+/// about a second.
+pub fn EdgeNode.close(move n: EdgeNode) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+    n.speak(wall_ms())
+    let EdgeNode { client, .. } = move n
+    let _ = client.close()
+}

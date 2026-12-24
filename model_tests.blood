@@ -13,6 +13,8 @@
 ///   known          `Unknown` is only reported when the broker lost the session, or when a connection
 ///                  was cut before CONNACK and the client cannot tell
 ///   progress       when nothing is under way and the connection is up, nothing is unfinished
+///   quota          with MQTT 5, never more publishes on their way than the broker's receive maximum
+///   refused        with MQTT 5, a publish reported as `Refused` was not delivered
 ///   accepted       the client never refuses what a correct broker sends
 namespace skeyti.tests
 
@@ -32,6 +34,10 @@ enum Break {
     ClientRestarts,
     /// The client sends first and saves once everything it sent has arrived.
     ClientSavesLate,
+    /// MQTT 5: the broker says a larger receive maximum than it has.
+    BrokerHidesQuota,
+    /// MQTT 5: the broker refuses a publish that it has passed on.
+    BrokerRefusesLate,
 }
 
 /// Publishes from the client and from the broker, by QoS, and how much may go wrong.
@@ -45,6 +51,10 @@ struct World {
     /// Crashes of the client process, which comes back with what it saved (ADR 0006).
     crashes: u8 = 0,
     broken: Break = .None,
+    /// MQTT 5, from a broker that takes one publish at a time.
+    v5: bool = false,
+    /// Publishes the broker may refuse, new ones and copies alike.
+    refusals: u8 = 0,
 }
 
 @derive(Eq, Hash)
@@ -84,10 +94,13 @@ struct State {
     lost_session: bool,
     unanswered: bool,
     refused: bool,
+    refusals: u8,
+    /// Identifiers of publishes the client sent on this connection that were not answered for good.
+    flying: Vec<u16>,
 }
 
 @derive(Copy, Eq, Show)
-enum Act { Publish, BrokerPublish, Dial, Cut, LoseSession, Crash, ToBroker, ToClient, DoubleUp, DoubleDown }
+enum Act { Publish, BrokerPublish, Dial, Cut, LoseSession, Crash, ToBroker, Refuse, ToClient, DoubleUp, DoubleDown }
 
 /// Saves when the session asks for it.
 fn record(w: World, mut s: State) {
@@ -96,15 +109,19 @@ fn record(w: World, mut s: State) {
     s.client.mark_saved()
 }
 
+fn connect_of(w: World) -> skeyti.Connect {
+    skeyti.Connect { client_id: "c", clean_session: w.clean, keep_alive: 0, version: if w.v5 { .V5 } else { .V311 } }
+}
+
 /// The client process after a crash.
 fn reborn(w: World, disk: Vec<u8>) -> Option<skeyti.Session> {
     if disk.is_empty() { return new_client(w) }
-    let connect = skeyti.Connect { client_id: "c", clean_session: w.clean, keep_alive: 0 }
+    let connect = connect_of(w)
     try { .Some(skeyti.Session.restore(skeyti.Options { connect: move connect, window: 2 }, disk)?) } catch { _ => .None }
 }
 
 fn new_client(w: World) -> Option<skeyti.Session> {
-    let connect = skeyti.Connect { client_id: "c", clean_session: w.clean, keep_alive: 0 }
+    let connect = connect_of(w)
     try { .Some(skeyti.Session.new(skeyti.Options { connect: move connect, window: 2 })?) } catch { _ => .None }
 }
 
@@ -116,6 +133,8 @@ fn pump(w: World, mut s: State) {
             .None => break,
             .Some(p) => {
                 let q = move p
+                if q is .Publish(m) && m.delivery is .AtLeastOnce { id, .. } { fly(mut s, id) }
+                if q is .Publish(m) && m.delivery is .ExactlyOnce { id, .. } { fly(mut s, id) }
                 if w.broken == .ClientRenames && q is .Publish(m) && m.delivery is .ExactlyOnce { id, dup: true } {
                     let n: u16 = id
                     let renamed = skeyti.Publish {
@@ -148,6 +167,11 @@ fn pump(w: World, mut s: State) {
     }
 }
 
+fn fly(mut s: State, id: skeyti.PacketId) {
+    let n: u16 = id
+    if !s.flying.contains(n) { s.flying.push(n) }
+}
+
 /// `pump`, and the application asking for more, which says it dealt with every event.
 fn settle(w: World, mut s: State) {
     pump(w, mut s)
@@ -172,7 +196,11 @@ fn broker_takes(w: World, mut s: State, p: skeyti.Packet) {
                 s.broker.out.clear()
             }
             let present = s.broker.has_session || (w.broken == .BrokerLies && s.lost_session)
-            s.to_client.push(.ConnAck(.Accepted(present)))
+            s.to_client.push(if w.v5 {
+                .Welcome { session_present: present, properties: [.ReceiveMaximum(if w.broken == .BrokerHidesQuota { 2 } else { 1 })] }
+            } else {
+                .ConnAck(.Accepted(present))
+            })
             s.broker.has_session = true
             for o in s.broker.out { s.to_client.push(broker_packet(o, true)) }
         },
@@ -211,7 +239,33 @@ fn broker_takes(w: World, mut s: State, p: skeyti.Packet) {
     }
 }
 
+/// Whether a PUBLISH comes next that the broker may turn down. A QoS 2 identifier it holds has to be
+/// answered with success until PUBREL (4.3.3 of MQTT 5).
+fn may_refuse(s: State) -> bool {
+    if s.to_broker.is_empty() { return false }
+    match s.to_broker[0] {
+        .Publish(m) => match m.delivery {
+            .ExactlyOnce { id, .. } => { let n: u16 = id; !s.broker.seen.contains(n) },
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+/// The broker turns down the PUBLISH that comes next (4.3.2, 4.3.3 of MQTT 5).
+fn broker_refuses(w: World, mut s: State, m: skeyti.Publish) {
+    let k = m.payload[0].to_u64()
+    if w.broken == .BrokerRefusesLate { s.broker.delivered[k] = s.broker.delivered[k] + 1 }
+    let reason = skeyti.Reason { code: 0x97 }
+    match m.delivery {
+        .AtMostOnce => (),
+        .AtLeastOnce { id, .. } => s.to_client.push(.PubAckFailed { id, reason }),
+        .ExactlyOnce { id, .. } => s.to_client.push(.PubRecFailed { id, reason }),
+    }
+}
+
 fn cut(mut s: State) {
+    s.flying.clear()
     s.linked = false
     s.to_broker.clear()
     s.to_client.clear()
@@ -229,7 +283,7 @@ impl verify.Model<State, Act> for World {
                 delivered: Vec.filled(ups, 0u8), completed: Vec.filled(downs, false),
             },
             tickets: [], outcomes: Vec.filled(ups, Option.None), received: Vec.filled(downs, 0u8),
-            sent_down: 0, cuts: w.cuts, doubles: w.doubles, losses: w.losses, crashes: w.crashes, lost_session: false, unanswered: false, refused: false,
+            sent_down: 0, cuts: w.cuts, doubles: w.doubles, losses: w.losses, crashes: w.crashes, lost_session: false, unanswered: false, refused: false, refusals: w.refusals, flying: [],
         })
     }
 
@@ -244,6 +298,7 @@ impl verify.Model<State, Act> for World {
         } else {
             if s.cuts > 0 { out.push(.Cut) }
             if !s.to_broker.is_empty() { out.push(.ToBroker) }
+            if s.refusals > 0 && may_refuse(s) { out.push(.Refuse) }
             if !s.to_client.is_empty() { out.push(.ToClient) }
             if s.doubles > 0 && s.client.is_online() {
                 if !s.to_broker.is_empty() { out.push(.DoubleUp) }
@@ -308,8 +363,21 @@ impl verify.Model<State, Act> for World {
                 n.to_broker.drop_front(1)
                 broker_takes(w, mut n, p)
             },
+            .Refuse => {
+                let p = n.to_broker[0].clone()
+                n.to_broker.drop_front(1)
+                n.refusals = n.refusals - 1
+                if p is .Publish(m) { broker_refuses(w, mut n, m) }
+            },
             .ToClient => {
                 let p = n.to_client[0].clone()
+                match p {
+                    .PubAck(id) | .PubComp(id) | .PubAckFailed { id, .. } | .PubRecFailed { id, .. } => {
+                        let done: u16 = id
+                        n.flying.retain { x => x != done }
+                    },
+                    _ => (),
+                }
                 n.to_client.drop_front(1)
                 try { n.client.receive(move p, 0)? } catch { _ => { n.refused = true } }
             },
@@ -334,10 +402,14 @@ impl verify.Model<State, Act> for World {
             let done = s.outcomes[k] == .Some(.Acknowledged)
             if w.up[k] == 1 && done && seen == 0 { broken.push(verify.FailureId.invariant("at-least-once", .Custom("up"))) }
             if w.up[k] == 2 && (seen > 1 || (done && seen == 0)) { broken.push(verify.FailureId.invariant("exactly-once", .Custom("up"))) }
-            if s.outcomes[k] == .Some(.Unknown) && !w.clean && !s.lost_session && !s.unanswered {
+            if s.outcomes[k] == .Some(.Unknown) && !w.clean && !s.lost_session && !s.unanswered && s.refusals == w.refusals {
                 broken.push(verify.FailureId.invariant("known", .Custom("up")))
             }
         }
+        for k in 0..s.outcomes.len() {
+            if s.outcomes[k] is .Some(.Refused(_)) && s.broker.delivered[k] > 0 { broken.push(verify.FailureId.invariant("refused", .Custom("up"))) }
+        }
+        if w.v5 && s.flying.len() > 1 { broken.push(verify.FailureId.invariant("quota", .Custom("up"))) }
         for k in 0..s.received.len() {
             let got = s.received[k]
             let done = s.broker.completed[k]
@@ -413,6 +485,27 @@ test "model: a cut before CONNACK three times over" {
 /// Asserts that `w` breaks exactly the promise `op`.
 fn caught(w: World, op: str) needs { std.test.Asserts } {
     verify.breaks("${w.broken}", explored(w, "${w.broken}"), verify.BreakOptions { op: .Some(op.clone()) }).assert_caught()
+}
+
+test "model: MQTT 5, two publishes to a broker that takes one at a time" {
+    explored(World { up: [2, 2], down: [], v5: true }, "v5 up").assert_proved()
+    explored(World { up: [1, 2], down: [], v5: true, cuts: 1, crashes: 1 }, "v5 crash").assert_proved()
+}
+
+test "model: MQTT 5, publishes from the broker" {
+    explored(World { up: [1], down: [2], v5: true }, "v5 both").assert_proved()
+}
+
+test "model: MQTT 5, a broker that refuses" {
+    // Nothing is doubled here. A broker that refused one of two copies on one connection and took the
+    // other would look to the client like a plain refusal; TCP does not make such copies.
+    explored(World { up: [1, 2], down: [], v5: true, refusals: 2, losses: 0, doubles: 0 }, "v5 refusals").assert_proved()
+    explored(World { up: [2], down: [], v5: true, refusals: 2, doubles: 0 }, "v5 refusals, lost").assert_proved()
+}
+
+test "model: MQTT 5, broken variants are caught" {
+    caught(World { up: [2, 2], down: [], v5: true, broken: .BrokerHidesQuota }, "quota")
+    caught(World { up: [1], down: [], v5: true, refusals: 1, broken: .BrokerRefusesLate }, "refused")
 }
 
 test "model: every broken variant is caught" {

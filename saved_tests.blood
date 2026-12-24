@@ -120,14 +120,32 @@ test "the saved form, byte by byte" {
     let t = s.publish(skeyti.Message { topic: "a", payload: [7], qos: 2, retain: true })?
     assert t.number() == 1
     let want: Vec<u8> = std.bytes.of_str("SKEYTI")
-    want.push_bytes([1u8, 0, 1, 'c', 0])
+    want.push_bytes([2u8, 0, 1, 'c', 0])
     want.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 2, 0, 1])                                     // next ticket, next identifier
     want.push_bytes([0u8, 0, 0, 0])                                                       // in flight
-    want.push_bytes([0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 1, 'a', 0, 0, 0, 1, 7]) // queued
+    want.push_bytes([0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 1, 'a', 0, 0, 0, 1, 7, 0]) // queued, without properties
     want.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0])                                           // held, events
     want.push_bytes([0u8, 0, 0, 0])
     put_sum(mut want)
     assert s.save() == want
+}
+
+test "the form before MQTT 5 is still read" {
+    let old: Vec<u8> = std.bytes.of_str("SKEYTI")
+    old.push_bytes([1u8, 0, 1, 'c', 0])
+    old.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 3, 0, 2])
+    old.push_bytes([0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 'a', 0, 0, 0, 1, 7])
+    old.push_bytes([0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 1, 'b', 0, 0, 0, 0])
+    old.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0])
+    old.push_bytes([0u8, 0, 0, 0])
+    put_sum(mut old)
+    let s = skeyti.Session.restore(saved_options("c", false), old)?
+    assert s.unfinished() == 2
+    assert refusal(s.save(), "c") == .None
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, .ConnAck(.Accepted(true))) == .None
+    assert deliveries(sent(mut s)) == [skeyti.Delivery.AtLeastOnce { id: 1, dup: true }, .ExactlyOnce { id: 2, dup: false }]
 }
 
 test "neither the user name nor the password is saved" {

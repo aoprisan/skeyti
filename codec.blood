@@ -39,8 +39,13 @@ pub enum DecodeError {
     EmptyClientId,
     /// Reserved bits or a reserved code in a CONNACK, or session-present on a refusal (3.2.2).
     BadConnAck,
-    /// A SUBACK code other than 0, 1, 2 and 0x80 (3.9.3).
+    /// A SUBACK code other than 0, 1, 2 and 0x80 (3.9.3), or for MQTT 5 other than 0, 1, 2 and failures.
     BadGrant { code: u8 },
+    /// MQTT 5: a property that is unknown, not allowed in its packet, repeated, or has a value it may
+    /// not have (2.2.2).
+    BadProperty { id: u64 },
+    /// MQTT 5: a reason code that the packet may not carry (2.4).
+    BadReason { code: u8 },
 }
 
 /// Why a packet has no encoding.
@@ -60,6 +65,15 @@ pub enum EncodeError {
     PasswordAlone,
     /// No client identifier, but a session to keep (3.1.3.1).
     NoClientId,
+    /// Something only the other version of MQTT has: properties or subscription options in 3.1.1, or a
+    /// packet that version writes differently.
+    NotInVersion,
+    /// MQTT 5: a property that does not belong into its packet, is repeated, or may not have its value.
+    BadProperty { id: u8 },
+    /// MQTT 5: a reason code that the packet may not carry.
+    BadReason { code: u8 },
+    /// MQTT 5: a part of it that this client does not have, such as enhanced authentication, or does by itself, such as topic aliases.
+    NotSupported { id: u8 },
 }
 
 /// What the front of a byte stream holds.
@@ -128,6 +142,8 @@ priv fn filter_size(f: str) -> u64 fails { EncodeError } {
 }
 
 priv fn connect_size(c: Connect) -> u64 fails { EncodeError } {
+    if c.version != .V311 || !c.properties.is_empty() { fail EncodeError.NotInVersion }
+    if c.will is .Some(w) && !w.properties.is_empty() { fail EncodeError.NotInVersion }
     if c.client_id.is_empty() && !c.clean_session { fail EncodeError.NoClientId }
     if c.password.is_some() && c.username.is_none() { fail EncodeError.PasswordAlone }
     let n = 10 + text_size(c.client_id)?
@@ -142,13 +158,17 @@ priv fn body_size(p: Packet) -> u64 fails { EncodeError } {
     match p {
         .Connect(c) => connect_size(c)?,
         .Publish(m) => {
+            if !m.properties.is_empty() { fail EncodeError.NotInVersion }
             let id: u64 = if m.delivery is .AtMostOnce { 0 } else { 2 }
             topic_size(m.topic)? + id + m.payload.len()
         },
         .Subscribe { filters, .. } => {
             if filters.is_empty() { fail EncodeError.NothingListed }
             let n: u64 = 2
-            for f in filters { n = n + filter_size(f.filter)? + 1 }
+            for f in filters {
+                if f.no_local || f.as_published || f.retained != .Send { fail EncodeError.NotInVersion }
+                n = n + filter_size(f.filter)? + 1
+            }
             n
         },
         .Unsubscribe { filters, .. } => {
@@ -159,8 +179,11 @@ priv fn body_size(p: Packet) -> u64 fails { EncodeError } {
         },
         .SubAck { grants, .. } => {
             if grants.is_empty() { fail EncodeError.NothingListed }
+            for g in grants { if g is .Refused(_) { fail EncodeError.NotInVersion } }
             2 + grants.len()
         },
+        .ConnAck(.Refused(.Code(_))) => fail EncodeError.NotInVersion,
+        .SubscribeWith { .. } | .Welcome { .. } | .PubAckFailed { .. } | .PubRecFailed { .. } | .UnsubAckCodes { .. } | .DisconnectWith(_) => fail EncodeError.NotInVersion,
         .ConnAck(_) | .PubAck(_) | .PubRec(_) | .PubRel(_) | .PubComp(_) | .UnsubAck(_) => 2,
         .PingReq | .PingResp | .Disconnect => 0,
     }
@@ -237,6 +260,7 @@ pub fn encode(mut out: Vec<u8>, p: Packet) fails { EncodeError } {
                         .ServerUnavailable => 3,
                         .BadCredentials => 4,
                         .NotAuthorized => 5,
+                        .Code(_) => fail EncodeError.NotInVersion,
                     })
                 },
             }
@@ -273,7 +297,7 @@ pub fn encode(mut out: Vec<u8>, p: Packet) fails { EncodeError } {
             put_length(mut out, n)
             out.push_u16_be(id)
             for g in grants {
-                out.push(match g { .Granted(qos) => qos, .Failed => 0x80 })
+                out.push(match g { .Granted(qos) => qos, .Failed => 0x80, .Refused(_) => fail EncodeError.NotInVersion })
             }
         },
         .Unsubscribe { id, filters } => {
@@ -286,6 +310,7 @@ pub fn encode(mut out: Vec<u8>, p: Packet) fails { EncodeError } {
         .PingReq => { out.push(0xC0); out.push(0) },
         .PingResp => { out.push(0xD0); out.push(0) },
         .Disconnect => { out.push(0xE0); out.push(0) },
+        .SubscribeWith { .. } | .Welcome { .. } | .PubAckFailed { .. } | .PubRecFailed { .. } | .UnsubAckCodes { .. } | .DisconnectWith(_) => fail EncodeError.NotInVersion,
     }
 }
 

@@ -1,0 +1,272 @@
+/// The WebSocket under MQTT, against RFC 6455 and a small server's half written for the tests.
+namespace skeyti.tests
+
+/// A frame as a server sends it: no mask.
+fn frame(mut out: Vec<u8>, first: u8, payload: Vec<u8>) {
+    out.push(first)
+    let n = payload.len()
+    if n < 126 { out.push(n.to_u8()) } else if n < 65536 {
+        out.push(126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push(127)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+}
+
+/// Takes the first frame off what a client wrote: its first byte and its payload. `None` when there
+/// is no whole one. A frame without a mask is an error in the test.
+fn unframe(mut b: Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    if b.len() < 2 { return .None }
+    assert b[1] >= 128
+    let n: u64 = b[1].to_u64() - 128
+    let at: u64 = 2
+    if n >= 126 {
+        let wide: u64 = if n == 126 { 2 } else { 8 }
+        at = 2 + wide
+        if b.len() < at { return .None }
+        n = 0
+        for i in 2..at { n = n * 256 + b[i].to_u64() }
+    }
+    if b.len() < at + 4 + n { return .None }
+    let payload: Vec<u8> = []
+    for i in 0..n { payload.push(b[at + 4 + i] ^ b[at + i % 4]) }
+    let first = b[0]
+    b.drop_front(at + 4 + n)
+    .Some((first, payload))
+}
+
+/// The value of `name` in a request.
+fn header(request: str, name: str) -> str {
+    for line in request.split("\r\n") { if line.starts_with("$name: ") { return line[name.len() + 2..line.len()].clone() } }
+    ""
+}
+
+/// A server's consent to `request`.
+fn consent(request: str) -> str {
+    let accept = skeyti.accept_for(header(request, "Sec-WebSocket-Key"))
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nconnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n"
+}
+
+fn new_socket() -> skeyti.WebSocket fails { skeyti.WebSocketError, std.os.Errno } {
+    provide { std.sys.Random.Fixed } { skeyti.WebSocket.new("broker:8080", "/mqtt")? }
+}
+
+/// How `w` takes `bytes`: `None`, or why it ends.
+fn hear(mut w: skeyti.WebSocket, bytes: Vec<u8>, mut data: Vec<u8>, mut reply: Vec<u8>) -> Option<skeyti.WebSocketError> {
+    try { w.take(bytes, mut data, mut reply)?; .None } catch { e => .Some(e) }
+}
+
+fn opened() -> skeyti.WebSocket fails { skeyti.WebSocketError, std.os.Errno, std.Malformed } {
+    let w = new_socket()?
+    let request = std.text.from_utf8(w.hello())?
+    let data: Vec<u8> = []
+    let reply: Vec<u8> = []
+    assert hear(mut w, std.bytes.of_str(consent(request)), mut data, mut reply) == .None
+    assert w.is_open() && data.is_empty() && reply.is_empty()
+    w
+}
+
+/// Why a fresh open socket ends when it gets `bytes`.
+fn ends(bytes: Vec<u8>) -> Option<skeyti.WebSocketError> fails { skeyti.WebSocketError, std.os.Errno, std.Malformed } {
+    let w = opened()?
+    let data: Vec<u8> = []
+    let reply: Vec<u8> = []
+    hear(mut w, bytes, mut data, mut reply)
+}
+
+test "RFC 6455 1.3 the accept value of the specification's own key" {
+    assert skeyti.accept_for("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "RFC 6455 4.1 the request" {
+    let w = new_socket()?
+    let request = std.text.from_utf8(w.hello())?
+    assert request.starts_with("GET /mqtt HTTP/1.1\r\nHost: broker:8080\r\n")
+    assert request.ends_with("\r\n\r\n")
+    assert header(request, "Upgrade") == "websocket"
+    assert header(request, "Connection") == "Upgrade"
+    assert header(request, "Sec-WebSocket-Version") == "13"
+    // MQTT 3.1.1, 6: the client has to offer "mqtt".
+    assert header(request, "Sec-WebSocket-Protocol") == "mqtt"
+    let key = header(request, "Sec-WebSocket-Key")
+    assert key.len() == 24 && key.ends_with("==")
+    // A new key for every connection.
+    assert header(std.text.from_utf8(w.hello())?, "Sec-WebSocket-Key") != key
+}
+
+test "a host or path that could change the request is refused" {
+    provide { std.sys.Random.Fixed } {
+        let bad: [(str, str); 7] = [("", "/"), ("h", ""), ("h", "mqtt"), ("h\r\nX: y", "/"), ("h", "/a b"), ("h", "/\n"), ("h", "/é")]
+        for x in bad {
+            let e: Option<skeyti.WebSocketError> = try { let _ = skeyti.WebSocket.new(x.0, x.1)?; .None } catch {
+                skeyti.WebSocketError.InvalidTarget => .Some(.InvalidTarget),
+                _ => .None,
+            }
+            assert e == .Some(.InvalidTarget)
+        }
+    }
+}
+
+test "RFC 6455 4.1 answers that are no consent" {
+    let cases: [(str, str, skeyti.WebSocketError); 11] = [
+        ("101 Switching Protocols", "404 Not Found", .Refused { status: 404 }),
+        ("101 Switching Protocols", "200", .Refused { status: 200 }),
+        ("HTTP/1.1 101", "HTTP/1.1 1é", .BadResponse),
+        ("HTTP/1.1", "SSH-2.0", .BadResponse),
+        ("Upgrade: WebSocket", "Upgrade: h2c", .BadResponse),
+        ("keep-alive, Upgrade", "close", .BadResponse),
+        ("Accept: ", "Accept: x", .BadResponse),
+        ("Sec-WebSocket-Accept", "X-Accept", .BadResponse),
+        ("Protocol: mqtt", "Protocol: mqttv3.1", .NoMqtt),
+        ("Sec-WebSocket-Protocol: mqtt\r\n", "", .NoMqtt),
+        ("connection:", "Sec-WebSocket-Extensions: permessage-deflate\r\nconnection:", .BadResponse),
+    ]
+    for c in cases {
+        let w = new_socket()?
+        let answer = consent(std.text.from_utf8(w.hello())?).replace(c.0, c.1)
+        let data: Vec<u8> = []
+        let reply: Vec<u8> = []
+        assert hear(mut w, std.bytes.of_str(answer), mut data, mut reply) == .Some(c.2)
+        assert !w.is_open()
+    }
+    // An answer without an end is cut off, not collected.
+    let w = new_socket()?
+    let _ = w.hello()
+    let data: Vec<u8> = []
+    let reply: Vec<u8> = []
+    assert hear(mut w, Vec.filled(9000, 'a'), mut data, mut reply) == .Some(.BadResponse)
+}
+
+test "RFC 6455 5.2 frames that must end the connection" {
+    let bad: [(Vec<u8>, skeyti.WebSocketError); 15] = [
+        ([0xC2u8, 0], .BadFrame),                                        // reserved bit
+        ([0x82u8, 0x81, 1, 2, 3, 4, 5], .BadFrame),                      // masked by the server
+        ([0x81u8, 1, 'a'], .NotBinary),                                  // text
+        ([0x80u8, 0], .BadFrame),                                        // goes on with nothing
+        ([0x02u8, 0, 0x82, 0], .BadFrame),                               // begins inside a message
+        ([0x83u8, 0], .BadFrame),                                        // unknown data opcode
+        ([0x8Bu8, 0], .BadFrame),                                        // unknown control opcode
+        ([0x09u8, 0], .BadFrame),                                        // a ping in parts
+        ([0x89u8, 126, 0, 126], .BadFrame),                              // a long ping
+        ([0x82u8, 126, 0, 125], .BadFrame),                              // not the shortest length
+        ([0x82u8, 127, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF], .BadFrame),
+        ([0x82u8, 127, 0x80, 0, 0, 0, 0, 0, 0, 0], .BadFrame),           // top bit
+        ([0x88u8, 1, 3], .BadFrame),                                     // half a close code
+        ([0x88u8, 0], .Closed { code: 1005 }),
+        ([0x88u8, 4, 0x03, 0xE9, 'b', 'y'], .Closed { code: 1001 }),
+    ]
+    for c in bad { assert ends(c.0)? == .Some(c.1) }
+}
+
+test "RFC 6455 5.2 the largest length costs nothing" {
+    let w = opened()?
+    let data: Vec<u8> = []
+    let reply: Vec<u8> = []
+    assert hear(mut w, [0x82u8, 127, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2], mut data, mut reply) == .None
+    assert data == [1u8, 2]
+}
+
+test "RFC 6455 5.5 a ping is answered with its payload, and a close with its code" {
+    let w = opened()?
+    let data: Vec<u8> = []
+    let reply: Vec<u8> = []
+    assert hear(mut w, [0x89u8, 2, 7, 8, 0x8A, 1, 9], mut data, mut reply) == .None
+    assert unframe(mut reply) == .Some((0x8Au8, [7u8, 8]))
+    assert reply.is_empty()
+    assert hear(mut w, [0x88u8, 2, 3, 0xE8], mut data, mut reply) == .Some(.Closed { code: 1000 })
+    assert unframe(mut reply) == .Some((0x88u8, [3u8, 0xE8]))
+    assert data.is_empty()
+}
+
+test "5.3 what the client sends is whole, binary and masked afresh every time" {
+    let w = opened()?
+    for n in [0u64, 1, 125, 126, 65535, 65536] {
+        let payload: Vec<u8> = Vec.filled(n, 0x5Au8)
+        let one: Vec<u8> = []
+        let two: Vec<u8> = []
+        w.wrap(mut one, payload)
+        w.wrap(mut two, payload)
+        assert one != two
+        assert unframe(mut one) == .Some((0x82u8, payload.clone()))
+        assert one.is_empty()
+    }
+}
+
+test "MQTT 6: packets come out whole however the frames and reads cut them" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        try {
+            let w = opened()?
+            let packets: Vec<skeyti.Packet> = []
+            let stream: Vec<u8> = []
+            for _ in 0..t.pick(5) + 1 {
+                let p = gen_packet(mut t)
+                stream.push_bytes(wire(p))
+                packets.push(move p)
+            }
+            // Frames of any size, messages of any number of frames, pings between them.
+            let bytes: Vec<u8> = []
+            let pings: u64 = 0
+            let at: u64 = 0
+            let inside = false
+            while at < stream.len() || inside {
+                if t.pick(4) == 0 { frame(mut bytes, 0x89, [1u8]); pings = pings + 1 }
+                let n = std.num.min(t.pick(200), stream.len() - at)
+                let last = at + n == stream.len() || t.bool()
+                frame(mut bytes, (if inside { 0u8 } else { 2u8 }) + (if last { 0x80u8 } else { 0u8 }), stream.slice(at, at + n))
+                inside = !last
+                at = at + n
+            }
+            let d = skeyti.Decoder.new(1000000)
+            let got: Vec<skeyti.Packet> = []
+            let reply: Vec<u8> = []
+            let read: u64 = 0
+            while read < bytes.len() {
+                let n = std.num.min(t.pick(300) + 1, bytes.len() - read)
+                let data: Vec<u8> = []
+                w.take(bytes.view_of()[read..read + n], mut data, mut reply)?
+                d.feed(data)
+                loop {
+                    match move d.next()? { .Some(p) => got.push(move p), .None => break }
+                    continue()
+                }
+                read = read + n
+            }
+            while unframe(mut reply) is .Some(_) { pings = pings - 1 }
+            got == packets && pings == 0
+        } catch { _ => false }
+    }
+}
+
+test "random bytes never trap, before and after the upgrade" {
+    verify.property(seed: 12, trials: 1500) { mut t =>
+        try {
+            let w = if t.bool() { opened()? } else { new_socket()? }
+            let data: Vec<u8> = []
+            let reply: Vec<u8> = []
+            let bytes = t.bytes(200)
+            // Often a plausible start, so that more than the first check is reached.
+            if t.bool() && bytes.len() >= 2 {
+                bytes[0] = [0x82u8, 0x02, 0x80, 0x88, 0x89][t.pick(5)]
+                bytes[1] = bytes[1] % 128
+            }
+            let _ = hear(mut w, bytes, mut data, mut reply)
+            data.len() <= 200
+        } catch { _ => false }
+    }
+}
+
+test "a damaged answer to the upgrade never traps" {
+    verify.property(seed: 13, trials: 800) { mut t =>
+        try {
+            let w = new_socket()?
+            let answer = std.bytes.of_str(consent(std.text.from_utf8(w.hello())?))
+            for _ in 0..t.pick(3) + 1 { answer[t.pick(answer.len() - 4)] = t.pick(256).to_u8() }
+            let data: Vec<u8> = []
+            let reply: Vec<u8> = []
+            let _ = hear(mut w, answer, mut data, mut reply)
+            true
+        } catch { _ => false }
+    }
+}

@@ -217,7 +217,7 @@ test "3.8 to 3.11 subscribe and unsubscribe" {
     assert give(mut s, .UnsubAck(1)) == .Some(.Protocol(.WrongAck { id: 1 }))
     assert give(mut s, .UnsubAck(2)) == .None
     assert give(mut s, .SubAck { id: 1, grants: [.Granted(1), .Failed] }) == .None
-    assert events(mut s) == [skeyti.Event.Unsubscribed(b), .Subscribed { ticket: a, grants: [.Granted(1), .Failed] }]
+    assert events(mut s) == [skeyti.Event.Unsubscribed { ticket: b, reasons: [] }, .Subscribed { ticket: a, grants: [.Granted(1), .Failed] }]
 }
 
 test "acknowledgements for identifiers not in use change nothing" {

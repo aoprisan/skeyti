@@ -1,0 +1,447 @@
+/// The host application: known cases, random histories of a node whose messages come late, twice or not
+/// at all, and `HostApp` on the simulated network.
+namespace skeyti.sparkplug
+
+const LATE: u64 = 1000
+
+fn node_id() -> NodeId { NodeId { group: "plant", node: "line 1" } }
+
+fn host_options(reorder_timeout: u64) -> HostOptions {
+    let connect = skeyti.Connect { client_id: "scada", keep_alive: 20 }
+    let backoff = skeyti.Backoff { first: 100 * skeyti.tests.MS, max: 800 * skeyti.tests.MS }
+    let client = skeyti.ClientOptions { session: skeyti.Options { connect: move connect }, backoff, dial_timeout: 2000 * skeyti.tests.MS, max_packet: 10000 }
+    HostOptions { id: "scada", reorder_timeout, rebirth_wait: 5000, client: move client }
+}
+
+fn plant() -> Plant { Plant.new(host_options(LATE)) }
+
+/// What `p` has to say, all at once.
+fn told(mut p: Plant) -> Vec<HostEvent> { let all = p.events.clone(); p.events.clear(); all }
+
+/// The next message of `e`, if any.
+fn say(mut e: Edge, now: u64) -> Option<skeyti.Message> {
+    let .Some(s) = e.step() else { return .None }
+    let m = e.message(s, now)
+    e.sent(s)
+    .Some(m)
+}
+
+fn deliver(mut e: Edge, mut p: Plant, now: u64) { while say(mut e, now) is .Some(m) { p.hear(m, now, now) } }
+
+/// An edge with a device and a host that heard its births.
+fn met(aliases: bool) -> (Edge, Plant) fails { EdgeError } {
+    let pair = started(.None, aliases)?
+    let e = pair.0.clone()
+    e.add_device("pump", metrics(), 11)?
+    let p = plant()
+    deliver(mut e, mut p, 20)
+    (move e, move p)
+}
+
+fn count_to(mut e: Edge, n: i32, now: u64) -> Option<skeyti.Message> {
+    if report_error(mut e, .None, [Reading { name: "count", value: .Int32(n) }]) is .Some(_) { return .None }
+    say(mut e, now)
+}
+
+fn fresh(p: Plant, device: Option<str>, name: str) -> Option<Value> {
+    if p.current(node_id(), device, name) is .Some(c) && c.stale_since.is_none() { .Some(c.value.clone()) } else { .None }
+}
+
+test "Sparkplug host: births, data, commands and deaths" {
+    for aliases in [false, true] {
+        let pair = met(aliases)?
+        let e = pair.0.clone()
+        let p = move pair.1
+        let first = told(mut p)
+        assert first.len() == 2 && (first[0] is .NodeBorn { .. }) && (first[1] is .DeviceBorn { .. })
+        if first[0] is .NodeBorn { node, metrics, skipped } {
+            assert node == node_id() && metrics.len() == 4 && skipped == 0
+            // The value null, and the time it was read.
+            assert metrics.contains(Reading { name: "note", value: .Null(.String), timestamp: .Some(10) }) && metrics.contains(Reading { name: "level", value: .Double(0.5), timestamp: .Some(3) })
+        }
+        e.report(.Some("pump"), [Reading { name: "on", value: .Boolean(true) }], 30)?
+        deliver(mut e, mut p, 31)
+        assert told(mut p) == [HostEvent.Data { node: node_id(), device: .Some("pump"), readings: [Reading { name: "on", value: .Boolean(true), timestamp: .Some(30) }], skipped: 0 }]
+        // The edge reads a command as it was meant.
+        let c = p.command(node_id(), .Some("pump"), [Reading { name: "count", value: .Int32(9) }], 40)?
+        assert c.qos == 0 && !c.retain && c.topic == "spBv1.0/plant/DCMD/line 1/pump"
+        assert e.hear(c) == [EdgeEvent.Command { device: .Some("pump"), writes: [Reading { name: "count", value: .Int32(9), timestamp: .Some(40) }], ignored: 0 }]
+        let raw = read(c.payload, 9) ?? Incoming {}
+        assert raw.seq.is_none() && raw.timestamp == .Some(40) && raw.metrics[0].kind.is_none() && raw.metrics[0].name.is_none() == aliases
+        // The time of a DDEATH is that of the node.
+        e.remove_device("pump")?
+        let last = say(mut e, 50)
+        if last is .Some(m) { p.hear(m, 60, 60) }
+        assert told(mut p) == [HostEvent.DeviceDied { node: node_id(), device: "pump", at: 50 }]
+        assert (p.current(node_id(), .Some("pump"), "on") is .Some(x)) && x.stale_since == .Some(50) && fresh(p, .None, "count").is_some()
+        let will = e.will(1)
+        p.hear(skeyti.Message { topic: will.topic.clone(), payload: will.payload.clone(), qos: 1 }, 70, 70)
+        assert told(mut p) == [HostEvent.NodeDied { node: node_id(), at: 70 }]
+        assert (p.current(node_id(), .None, "count") is .Some(y)) && y.stale_since == .Some(70) && p.rebirths.is_empty()
+    }
+}
+
+test "Sparkplug host: what it refuses to send" {
+    let pair = met(true)?
+    let p = move pair.1
+    let good = Reading { name: "count", value: .Int32(1) }
+    assert command_error(p, .None, good) == .None
+    assert command_error(p, .Some("fan"), good) == .Some(.NotAlive)
+    assert command_error(p, .None, Reading { name: "nope", value: .Int32(1) }) == .Some(.UnknownMetric("nope"))
+    assert command_error(p, .None, Reading { name: "count", value: .Int64(1) }) == .Some(.WrongType { name: "count", declared: .Int32 })
+    assert command_error(p, .None, Reading { name: "Node Control/Rebirth", value: .Boolean(true) }) == .Some(.ReservedName("Node Control/Rebirth"))
+    p.blind(5)
+    assert command_error(p, .None, good) == .Some(.NotAlive)
+    assert command_error(plant(), .None, good) == .Some(.NotAlive)
+}
+
+fn command_error(p: Plant, device: Option<str>, r: Reading) -> Option<HostError> { try { let _ = p.command(node_id(), device, [r.clone()], 1)?; .None } catch { e => .Some(e) } }
+
+test "Sparkplug host: a message that is late, and one that never comes" {
+    let pair = met(false)?
+    let e = pair.0.clone()
+    let p = move pair.1
+    let _ = told(mut p)
+    let ms: Vec<skeyti.Message> = []
+    for n in 1i32..6 { if count_to(mut e, n, 100) is .Some(m) { ms.push(m) } }
+    // 2, 3, then 1: nothing is told before 1, and then all in order.
+    p.hear(ms[1], 100, 100)
+    p.hear(ms[2], 200, 200)
+    assert told(mut p) == [] && p.deadline() == .Some(100 + LATE)
+    p.tick(99 + LATE, 0)
+    p.hear(ms[0], 100 + LATE, 300)
+    assert p.deadline() == .None && fresh(p, .None, "count") == .Some(.Int32(3)) && told(mut p).len() == 3 && p.rebirths.is_empty()
+    // 5 without 4.
+    p.hear(ms[4], 5000, 400)
+    p.tick(5000 + LATE, 500)
+    assert told(mut p) == [HostEvent.NodeStale { node: node_id(), at: 500 }] && p.rebirths == [node_id()] && fresh(p, .None, "count") == .None
+    p.rebirths.clear()
+    // Data is no good until the birth, and one request is enough for a while.
+    if count_to(mut e, 6, 6500) is .Some(m) { p.hear(m, 6500, 6500) }
+    assert told(mut p) == [] && p.rebirths.is_empty() && p.deadline() == .Some(5000 + LATE + 5000)
+    // Even if the node says nothing more.
+    p.tick(5000 + LATE + 5000, 6500)
+    assert p.rebirths == [node_id()] && p.deadline() == .None
+    assert e.hear(rebirth_request(node_id(), 1)) == []
+    deliver(mut e, mut p, 9000)
+    assert fresh(p, .None, "count") == .Some(.Int32(6)) && fresh(p, .Some("pump"), "count") == .Some(.Int32(0))
+}
+
+test "Sparkplug host: a birth that was lost shows in the numbers of two sequences" {
+    let p = plant()
+    let topic: str = "spBv1.0/plant/NDATA/line 1"
+    p.hear(birth_of([wanted("count", .Int32(0))]), 1, 1)
+    let _ = told(mut p)
+    // 3 waits for 1 and 2. Then comes a 1 that was sent later, so it is from after another birth.
+    p.hear(skeyti.Message { topic: topic.clone(), payload: payload(200, .Some(3), [wanted("count", .Int32(3))]) }, 2, 2)
+    p.hear(skeyti.Message { topic: topic.clone(), payload: payload(300, .Some(1), [wanted("count", .Int32(9))]) }, 3, 3)
+    let all = told(mut p)
+    assert all.len() == 2 && all[1] == .NodeStale { node: node_id(), at: 3 }
+    assert p.rebirths == [node_id()] && p.current(node_id(), .None, "count") is .Some(c) && c.value == .Int32(9) && c.stale_since == .Some(3)
+}
+
+test "Sparkplug host: births that overtake each other" {
+    let pair = met(false)?
+    let e = pair.0.clone()
+    let p = move pair.1
+    let _ = told(mut p)
+    let _ = e.hear(rebirth_request(node_id(), 1))
+    let node = say(mut e, 100)
+    let device = say(mut e, 100)
+    if device is .Some(m) { p.hear(m, 100, 100) }
+    if node is .Some(m) { p.hear(m, 101, 101) }
+    assert told(mut p).len() == 2 && p.deadline() == .None && fresh(p, .Some("pump"), "count").is_some()
+}
+
+test "Sparkplug host: the will of an old connection comes after the new birth" {
+    let pair = met(false)?
+    let e = pair.0.clone()
+    let p = move pair.1
+    let old = e.will(1)
+    e.lost(1)
+    e.listening = true
+    deliver(mut e, mut p, 100)
+    let _ = told(mut p)
+    p.hear(skeyti.Message { topic: old.topic.clone(), payload: old.payload.clone(), qos: 1 }, 101, 101)
+    assert told(mut p) == [] && fresh(p, .None, "count").is_some()
+}
+
+test "Sparkplug host: old values are history" {
+    let pair = met(true)?
+    let e = pair.0.clone()
+    let p = move pair.1
+    let _ = told(mut p)
+    let r = Reading { name: "count", value: .Int32(77), timestamp: .Some(2) }
+    let m = e.history(.None, [r.clone()], 30)?
+    e.count()
+    p.hear(m, 30, 30)
+    assert told(mut p) == [HostEvent.History { node: node_id(), device: .None, readings: [r] }] && fresh(p, .None, "count") == .Some(.Int32(0))
+}
+
+test "Sparkplug host: data that a birth overtook, and a clock that went back" {
+    let pair = met(false)?
+    let e = pair.0.clone()
+    let p = move pair.1
+    let _ = told(mut p)
+    e.lost(1)
+    e.listening = true
+    let birth = say(mut e, 100)
+    let old: Option<skeyti.Message> = say(mut e, 100)
+    if old is .Some(m) { p.hear(m, 100, 100) }
+    // As if sent before: number 1 fits after the birth, and is not taken.
+    let late = skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: payload(99, .Some(1), [wanted("count", .Int32(55))]) }
+    if birth is .Some(m) { p.hear(m, 101, 101) }
+    let _ = told(mut p)
+    p.stations[0].next = 1
+    p.hear(late, 102, 102)
+    assert told(mut p) == [] && fresh(p, .None, "count") == .Some(.Int32(0))
+    // Nothing newer comes: the births are asked for, whatever the clock says.
+    p.tick(102 + LATE, 103)
+    assert p.rebirths == [node_id()] && fresh(p, .None, "count") == .None
+}
+
+fn birth_of(move entries: Vec<Entry>) -> skeyti.Message { skeyti.Message { topic: "spBv1.0/plant/NBIRTH/line 1", payload: payload(1, .Some(0), move entries) } }
+
+test "Sparkplug host: limits, types it cannot read, and messages to ignore" {
+    let p = plant()
+    p.max_nodes = 1
+    p.max_devices = 1
+    // A DataSet with an alias: known, but skipped, in the birth and later.
+    let b: Vec<u8> = [0x18u8, 0, 0x12, 9, 0x0A, 1, 'd', 0x10, 7, 0x20, 16, 0x8A, 1]
+    b[3] = 10
+    b.push(0)
+    p.hear(skeyti.Message { topic: "spBv1.0/plant/NBIRTH/line 1", payload: b.clone() }, 1, 1)
+    assert told(mut p) == [HostEvent.NodeBorn { node: node_id(), metrics: [], skipped: 1 }]
+    p.hear(skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: [0x18u8, 1, 0x12, 2, 0x10, 7] }, 1, 1)
+    assert told(mut p) == [HostEvent.Data { node: node_id(), device: .None, readings: [], skipped: 1 }] && p.rebirths.is_empty()
+    // A metric from nowhere: the births must have changed.
+    p.hear(skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: [0x18u8, 2, 0x12, 2, 0x10, 8] }, 1, 1)
+    assert told(mut p).len() == 1 && p.rebirths == [node_id()]
+    let good = birth_of([wanted("on", .Boolean(true))])
+    let ignored: Vec<skeyti.Message> = []
+    for topic in ["spBv1.0/plant/NBIRTH/line 2", "spBv1.0/plant/NBIRTH/line 1/x", "spBv1.0/plant/DBIRTH/line 1", "spBv1.0/plant/NOPE/line 1", "spBv1.0//NBIRTH/line 1", "spAv1.0/plant/NBIRTH/line 1", "x", ""] {
+        ignored.push(skeyti.Message { topic: topic.clone(), payload: good.payload.clone() })
+    }
+    ignored.push(skeyti.Message { topic: good.topic.clone(), payload: good.payload.clone(), retain: true })
+    ignored.push(skeyti.Message { topic: good.topic.clone(), payload: [0xFFu8] })
+    // Without a sequence number, or with one over 255.
+    ignored.push(skeyti.Message { topic: good.topic.clone(), payload: payload(1, .None, []) })
+    ignored.push(skeyti.Message { topic: good.topic.clone(), payload: [0x18u8, 0x80, 2] })
+    for m in ignored { p.hear(m, 2, 2); assert told(mut p) == [HostEvent.Ignored(m.topic.clone())] }
+    p.hear(skeyti.Message { topic: "spBv1.0/plant/DBIRTH/line 1/a", payload: payload(1, .Some(3), []) }, 2, 2)
+    p.hear(skeyti.Message { topic: "spBv1.0/plant/DBIRTH/line 1/b", payload: payload(1, .Some(4), []) }, 2, 2)
+    assert told(mut p) == [HostEvent.DeviceBorn { node: node_id(), device: "a", metrics: [], skipped: 0 }, HostEvent.Ignored("spBv1.0/plant/DBIRTH/line 1/b")]
+}
+
+test "Sparkplug host: random messages never trap, and never hold more than the limits" {
+    verify.property(seed: 44, trials: 300) { mut t =>
+        let p = plant()
+        p.max_nodes = 2
+        p.max_devices = 2
+        for turn in 0..60 {
+            let verb = ["NBIRTH", "NDATA", "NDEATH", "DBIRTH", "DDATA", "DDEATH"][t.pick(6)]
+            let n = t.pick(3)
+            let topic = "spBv1.0/g/$verb/$n"
+            if verb.starts_with("D") { topic.push("/${t.pick(3)}") }
+            let e = entry(["a", "b", "bdSeq"][t.pick(3)], gen_value(mut t))
+            if t.bool() { e.alias = .Some(t.pick(3)) }
+            if t.bool() { e.name = .None }
+            let b = payload(t.pick(50), .Some(t.pick(4).to_u8()), [e])
+            if t.pick(5) == 0 { b[t.pick(b.len())] = t.pick(256).to_u8() }
+            p.hear(skeyti.Message { topic, payload: b }, turn * 300, turn)
+            p.tick(turn * 300, turn)
+        }
+        let ok = p.stations.len() <= 2
+        for s in p.stations { ok = ok && s.devices.len() <= 2 && s.held.len() <= MAX_HELD && (s.held.is_empty() || s.patience.is_some()) }
+        ok
+    }
+}
+
+test "Sparkplug host: whatever the network does, values go forward, and the last one is right" {
+    verify.property(seed: 45, trials: 250) { mut t => pursuit(mut t) == "" }
+}
+
+/// One node counting up, and a network that delays, loses and forgets to say who died. The host may be
+/// behind, but never goes back, never calls a value current that is known to be doubtful, and ends right.
+fn pursuit(mut t: std.Tape) -> str {
+    let made: Option<(Edge, Host)> = try { .Some(started(.None, t.bool())?) } catch { _ => .None }
+    let .Some(pair) = move made else { return "cannot start" }
+    let e = pair.0.clone()
+    let p = plant()
+    let wrong = ""
+    let count: i32 = 0
+    let seen: i32 = 0
+    let connects: u64 = 0
+    let now: u64 = 100
+    // Messages under way, each to the node or to the host.
+    let up: Vec<skeyti.Message> = []
+    let down: Vec<skeyti.Message> = []
+    let asked: u64 = 0
+    let turns = t.pick(300) + 50
+    for turn in 0..turns + 400 {
+        // Then the network is good, and everything has to come right by itself.
+        let calm = turn >= turns
+        now = now + 50
+        if !calm || turn < turns + 300 {
+            count = count + 1
+            if report_error(mut e, .None, [Reading { name: "count", value: .Int32(count) }]).is_some() { wrong.push("report; ") }
+        }
+        if !calm && t.pick(20) == 0 {
+            if e.find_device("pump").is_some() { try { e.remove_device("pump")? } catch { _ => () } } else { try { e.add_device("pump", metrics(), now)? } catch { _ => () } }
+        }
+        if !calm && t.pick(40) == 0 {
+            // The node reconnects, and its will goes out now or later.
+            let w = e.will(now)
+            up.push(skeyti.Message { topic: w.topic.clone(), payload: w.payload.clone(), qos: 1 })
+            connects = connects + 1
+            e.lost(connects)
+            e.listening = true
+        }
+        if !calm && t.pick(60) == 0 { p.blind(now); p.ask_all(now) }
+        while say(mut e, now) is .Some(m) { up.push(m) }
+        while !up.is_empty() && (calm || t.pick(3) > 0) {
+            // Mostly the first, sometimes a later one, sometimes none at all.
+            let i: u64 = if !calm && t.pick(6) == 0 { t.pick(up.len()) } else { 0 }
+            let m = up[i].clone()
+            let _ = up.remove(i) ?? m.clone()
+            if calm || t.pick(25) > 0 { p.hear(m, now, now) }
+        }
+        p.tick(now, now)
+        for id in p.rebirths { asked = asked + 1; down.push(rebirth_request(id, now)) }
+        p.rebirths.clear()
+        for m in down { if calm || t.pick(4) > 0 { let _ = e.hear(m) } }
+        down.clear()
+        for x in told(mut p) {
+            let all: Vec<Reading> = match x { .NodeBorn { metrics, .. } => metrics.clone(), .Data { readings, .. } => readings.clone(), _ => [] }
+            for r in all {
+                if r.name == "count" && r.value is .Int32(n) {
+                    if n < seen { wrong.push("$n after $seen; ") }
+                    seen = std.num.max(seen, n)
+                }
+            }
+        }
+        let doubtful = p.stations.len() > 0 && !p.stations[0].born
+        if doubtful && fresh(p, .None, "count").is_some() { wrong.push("current without a birth; ") }
+    }
+    if fresh(p, .None, "count") != .Some(.Int32(count)) { wrong.push("ends with ${fresh(p, .None, "count")}, not $count; ") }
+    if fresh(p, .Some("pump"), "count").is_some() != e.find_device("pump").is_some() { wrong.push("the pump; ") }
+    // At most one request in 5000 ns, but one more after each time the host was blind.
+    if asked > (turns + 400) * 50 / 5000 + 20 { wrong.push("asked $asked times; ") }
+    wrong
+}
+
+/// The host on the simulated network, with a node behind the server.
+fn watch(seed: u64, faults: std.sim.NetFaults, v5: bool) -> str
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    fails { EdgeError, HostError, skeyti.EncodeError, skeyti.RestoreError, std.os.Errno, std.sys.IoError }
+{
+    std.sim.Env.seed(seed)
+    let v = skeyti.tests.Server.start()?
+    v.listens = true
+    if v5 { v.speak5([]) }
+    let o = host_options(skeyti.SECOND)
+    o.rebirth_wait = 300 * skeyti.tests.MS
+    if v5 { o.client.session.connect.version = .V5 }
+    let h = HostApp.new(std.sys.SocketAddr.localhost(skeyti.tests.PORT), move o)?
+    errdefer { h.close() }
+    std.sim.Env.set_net_faults(faults)
+    let e = Edge.new(options(.Some("scada"), seed % 2 == 0, false), metrics(), 10)?
+    e.add_device("pump", metrics(), 11)?
+    e.listening = true
+    let rng = std.rand.seeded(seed)
+    let wrong = ""
+    let count: i32 = 0
+    let taken: u64 = 0
+    let wills: u64 = 0
+    let last: u64 = 0
+    let online: u64 = 0
+    let offline: u64 = 0
+    let first = false
+    let commands: u64 = 0
+    let connects: u64 = 0
+    for turn in 0u64..4000 {
+        let calm = turn >= 3000
+        if turn == 3000 { std.sim.Env.set_net_faults(std.sim.NetFaults.none()); std.sim.Env.heal_all() }
+        if !calm && rng.below(300) == 0 { v.hang_up() }
+        v.serve()
+        // What the server heard, in order: a CONNECT with its will, then the birth, before anything else.
+        while taken < v.heard.len() || wills < v.wills.len() {
+            if wills < v.wills.len() && v.heard_before[wills] == taken {
+                let w = v.wills[wills].clone()
+                let stamp = stamp_of(w.payload, false)
+                let raw: u8 = w.qos
+                if w.topic != "spBv1.0/STATE/scada" || !w.retain || raw != 1 || stamp.is_none() { wrong.push("will; ") }
+                if (stamp ?? 0) <= last && wills > 0 { wrong.push("will not newer; ") }
+                last = stamp ?? 0
+                wills = wills + 1
+                first = true
+                // The server publishes the old will, and the node leaves.
+                if e.host_online { let _ = e.hear(state(false, std.num.max(last, 1) - 1)) }
+                continue()
+            }
+            if taken >= v.heard.len() { break }
+            let m = v.heard[taken].clone()
+            taken = taken + 1
+            if m.topic == "spBv1.0/STATE/scada" {
+                if stamp_of(m.payload, true) != .Some(last) || !m.retain || !(m.delivery is .AtLeastOnce { .. }) { wrong.push("birth of the host; ") }
+                first = false
+                let _ = e.hear(skeyti.Message { topic: m.topic.clone(), payload: m.payload.clone(), retain: true })
+                continue()
+            }
+            if first { wrong.push("${m.topic} before the birth; ") }
+            for x in e.hear(skeyti.Message { topic: m.topic.clone(), payload: m.payload.clone() }) { if x is .Command { .. } { commands = commands + 1 } }
+        }
+        if e.hang_up { connects = connects + 1; e.lost(connects); e.listening = true }
+        if turn % 9 == 0 && turn < 3500 { count = count + 1; e.report(.None, [Reading { name: "count", value: .Int32(count) }], turn)? }
+        // Sometimes a message gets lost on the way to the host.
+        while say(mut e, turn) is .Some(m) {
+            if v.conn.is_some() && v.subscribes > 0 && (calm || rng.below(30) > 0) { v.say(.Publish(skeyti.Publish { topic: m.topic.clone(), payload: m.payload.clone() })) }
+        }
+        // The server is late with the will of an old connection.
+        if !calm && h.is_online() && rng.below(200) == 0 {
+            let before = v.heard.len()
+            v.say(.Publish(state_packet(false, std.num.max(last, 1) - 1)))
+            for _ in 0..60 { v.serve(); if h.next(10 * skeyti.tests.MS) is .Some(x) && x is .Offline(_) { offline = offline + 1; break } }
+            v.serve()
+            if h.is_online() && offline == 0 && v.heard.len() == before { wrong.push("no answer to its own death; ") }
+        }
+        if turn % 50 == 0 && h.nodes().len() == 1 {
+            // It may have died this moment.
+            try { h.write(node_id(), .None, [Reading { name: "count", value: .Int32(-1) }])? } catch { _ => () }
+        }
+        match h.next(10 * skeyti.tests.MS) {
+            .Some(.Online) => { online = online + 1 },
+            .Some(.Offline(_)) => { offline = offline + 1 },
+            .Some(.CannotListen) | .Some(.CannotSend { .. }) | .Some(.Conflict { .. }) | .Some(.Ignored { .. }) => wrong.push("refused; "),
+            _ => (),
+        }
+    }
+    if online < 2 || offline == 0 || commands == 0 { wrong.push("online $online, offline $offline, commands $commands: this tested nothing; ") }
+    let now = h.current(node_id(), .None, "count")
+    if !(now is .Some(c)) || c.stale_since.is_some() || c.value != .Int32(count) { wrong.push("ends with $now, not $count; ") }
+    if h.current(node_id(), .Some("pump"), "on").is_none() { wrong.push("no pump; ") }
+    let before = v.heard.len()
+    // `close` waits for an answer that this server cannot give meanwhile.
+    h.close()
+    v.serve()
+    v.serve()
+    if v.heard.len() != before + 1 || (stamp_of(v.heard[before].payload, false) ?? 0) < last || !v.heard[before].retain || !(v.heard[before].delivery is .AtLeastOnce { .. }) { wrong.push("no death at the end; ") }
+    if v.farewells.is_empty() { wrong.push("no DISCONNECT; ") }
+    v.stop()
+    wrong
+}
+
+/// The time in a STATE that says `online`.
+fn stamp_of(b: Vec<u8>, online: bool) -> Option<u64> {
+    let read: Option<HostState> = try { .Some(std.json.decode_bytes<HostState>(b)?) } catch { _ => .None }
+    let .Some(s) = move read else { return .None }
+    if s.online == online { .Some(s.timestamp) } else { .None }
+}
+
+test "Sparkplug host: cuts, lost messages and its own death" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+        let faults = std.sim.NetFaults { short_io: true, reset_one_in: 500, base_delay_ns: 2 * skeyti.tests.MS, max_jitter_ns: 20 * skeyti.tests.MS }
+        assert watch(seed, faults, false)? == ""
+        assert watch(seed, faults, true)? == ""
+    }
+}

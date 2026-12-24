@@ -1,0 +1,741 @@
+/// A Sparkplug B host application (Eclipse Sparkplug 3.0): it follows edge nodes and sends them
+/// commands. `Plant` is what it knows of them, pure and with the time as an argument. `HostApp` is that
+/// and a `Client`. `tck-id-...` names requirements of the specification. Decisions are in ADR 0010.
+namespace skeyti.sparkplug
+
+/// An edge node: the two names together are unique.
+@derive(Eq, Hash, Show)
+pub struct NodeId { pub group: str, pub node: str }
+
+pub struct HostOptions {
+    /// The host identifier, which edge nodes name as their `primary_host`. No other host may have it.
+    pub id: str,
+    /// Follows only these groups; every group when empty.
+    pub groups: Vec<str> = [],
+    /// How long a message that is missing in the sequence may be late, in nanoseconds. After that the
+    /// node is asked for its births again. 0 is right for a server that keeps the order of messages.
+    pub reorder_timeout: u64 = 2000000000,
+    /// The least time between two requests for a rebirth to one node, in nanoseconds.
+    pub rebirth_wait: u64 = 5000000000,
+    /// What more there is than this is ignored: nodes, devices of one node, and metrics in one message.
+    pub max_nodes: u64 = 1000,
+    pub max_devices: u64 = 1000,
+    pub max_metrics: u64 = 10000,
+    /// The host sets the will and the clean session in here itself.
+    pub client: skeyti.ClientOptions,
+}
+
+@derive(Eq, Show)
+pub enum HostError {
+    /// Empty, or with a character that cannot stand in a topic level: `+`, `/`, `#`, NUL.
+    BadId { id: str },
+    /// The node or device is not born, as far as this host knows.
+    NotAlive,
+    UnknownMetric { name: str },
+    WrongType { name: str, declared: DataType },
+    /// A string with a NUL inside an array.
+    BadValue { name: str },
+    /// `Node Control/Rebirth` has its own function.
+    ReservedName { name: str },
+    NotSent { error: skeyti.PublishError },
+}
+
+/// What is known of one metric.
+@derive(Eq)
+pub struct Current {
+    pub value: Value,
+    /// When the value was read, in milliseconds since 1970 in UTC, by the clock of the node.
+    pub timestamp: Option<u64>,
+    /// Since when the value can no longer be trusted: the node or device died, its messages have a gap,
+    /// or this host was offline.
+    pub stale_since: Option<u64>,
+}
+
+impl Show for Current {
+    fn show(x: Self, mut s: str) { s.push("Current { ${x.value}, ${x.timestamp}, stale since ${x.stale_since} }") }
+}
+
+/// Times are in milliseconds since 1970. `skipped` counts metrics that this package cannot read, such
+/// as a DataSet.
+@derive(Eq, Show)
+pub enum HostEvent {
+    /// The server has this host's birth. Edge nodes that waited for it start now, and those already
+    /// known are asked for their births if they do not send them.
+    Online,
+    /// The connection is gone, and every value is stale. The host comes back by itself.
+    Offline { why: skeyti.Down },
+    /// The server refused the subscriptions. The host does not say that it is online.
+    CannotListen,
+    /// The server refused the birth of this host. Edge nodes that wait for it stay silent.
+    CannotSend { error: skeyti.PublishError },
+    /// Everything `node` will report, with the values now. Its devices follow in events of their own;
+    /// those known before are gone until then.
+    NodeBorn { node: NodeId, metrics: Vec<Reading>, skipped: u64 },
+    DeviceBorn { node: NodeId, device: str, metrics: Vec<Reading>, skipped: u64 },
+    /// New values, in the order the node sent them.
+    Data { node: NodeId, device: Option<str>, readings: Vec<Reading>, skipped: u64 },
+    /// Old values that a node had kept. They are not the current ones.
+    History { node: NodeId, device: Option<str>, readings: Vec<Reading> },
+    /// The node is offline, and with it all its devices.
+    NodeDied { node: NodeId, at: u64 },
+    DeviceDied { node: NodeId, device: str, at: u64 },
+    /// Messages of the node were lost. Its values, and those of its devices, are stale until it is born
+    /// again, which it was asked for.
+    NodeStale { node: NodeId, at: u64 },
+    /// Somebody said something newer about this host than the host itself: another one has the same
+    /// identifier, or the clock went back. Edge nodes may take no notice of this host.
+    Conflict { timestamp: u64 },
+    /// A message that cannot be read, that was retained, or that is over a limit.
+    Ignored { topic: str },
+}
+
+@derive(Copy, Eq, Show)
+priv enum Verb { NodeBirth, NodeData, NodeDeath, DeviceBirth, DeviceData, DeviceDeath }
+
+/// One metric from a birth.
+@derive(Eq)
+priv struct Tag {
+    name: str,
+    alias: Option<u64>,
+    /// `None` for a type this package does not read.
+    value: Option<Value>,
+    timestamp: Option<u64>,
+}
+
+/// The metrics of a node or device, found by name or alias without a search: a hostile message with
+/// many names must not cost their square.
+priv struct Tags { all: Vec<Tag>, names: Map<str, u64>, aliases: Map<u64, u64> }
+
+priv struct Unit { id: str, alive: bool, stale_since: Option<u64>, tags: Tags }
+
+/// A message that came before one that is missing.
+priv struct Held { seq: u64, verb: Verb, device: str, payload: Incoming }
+
+priv struct Station {
+    id: NodeId,
+    born: bool,
+    stale_since: Option<u64>,
+    bd_seq: Option<u64>,
+    /// When the last message taken was sent, by the clock of the node.
+    since: u64,
+    /// Something older than that came, and nothing newer yet.
+    backwards: bool,
+    /// The `seq` of the next message.
+    next: u64,
+    held: Vec<Held>,
+    /// When the wait for the missing one ends.
+    patience: Option<u64>,
+    /// When it was last asked for its births.
+    asked: Option<u64>,
+    /// When to ask, unless it is born before that.
+    due: Option<u64>,
+    tags: Tags,
+    devices: Vec<Unit>,
+}
+
+/// No more than this waits for one that is missing.
+const MAX_HELD: u64 = 64
+
+struct Plant {
+    reorder_timeout: u64,
+    rebirth_wait: u64,
+    max_nodes: u64,
+    max_devices: u64,
+    max_metrics: u64,
+    stations: Vec<Station>,
+    places: Map<NodeId, u64>,
+    events: Vec<HostEvent>,
+    /// Whom to ask for their births.
+    rebirths: Vec<NodeId>,
+}
+
+fn Plant.new(o: HostOptions) -> Plant {
+    Plant {
+        reorder_timeout: o.reorder_timeout, rebirth_wait: o.rebirth_wait, max_nodes: o.max_nodes, max_devices: o.max_devices,
+        max_metrics: o.max_metrics, stations: [], places: Map.new(), events: [], rebirths: [],
+    }
+}
+
+priv fn no_tags() -> Tags { Tags { all: [], names: Map.new(), aliases: Map.new() } }
+
+priv fn verb_of(text: str) -> Option<Verb> {
+    if text == "NBIRTH" { .Some(.NodeBirth) } else if text == "NDATA" { .Some(.NodeData) } else if text == "NDEATH" { .Some(.NodeDeath) }
+    else if text == "DBIRTH" { .Some(.DeviceBirth) } else if text == "DDATA" { .Some(.DeviceData) } else if text == "DDEATH" { .Some(.DeviceDeath) }
+    else { .None }
+}
+
+/// The parts of a topic: node, verb, and the device or "".
+priv fn parse_topic(topic: str) -> Option<(NodeId, Verb, str)> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let bytes: Vec<u8> = []
+    bytes.push_str(topic)
+    for i in 0..bytes.len() { if bytes[i] == '/' { parts.push(topic[start..i].clone()); start = i + 1 } }
+    parts.push(topic[start..topic.len()].clone())
+    if parts.len() < 4 || parts.len() > 5 || parts[0] != NAMESPACE { return .None }
+    for p in parts { if p.is_empty() { return .None } }
+    let .Some(verb) = verb_of(parts[2]) else { return .None }
+    let of_device = verb is .DeviceBirth || verb is .DeviceData || verb is .DeviceDeath
+    if of_device != (parts.len() == 5) { return .None }
+    let device: str = if of_device { parts[4].clone() } else { "" }
+    .Some((NodeId { group: parts[1].clone(), node: parts[3].clone() }, verb, device))
+}
+
+/// Takes one message from an edge node. `now` is the monotonic clock in nanoseconds, `wall` the time in
+/// milliseconds since 1970.
+fn Plant.hear(mut p: Plant, m: skeyti.Message, now: u64, wall: u64) {
+    let known = parse_topic(m.topic)
+    let .Some(what) = known else { p.events.push(.Ignored(m.topic.clone())); return }
+    // Nothing from an edge node is ever retained. What is may be from last year.
+    let read: Option<Incoming> = if m.retain { .None } else { try { .Some(read_payload(m.payload, p.max_metrics)?) } catch { _ => .None } }
+    let .Some(payload) = move read else { p.events.push(.Ignored(m.topic.clone())); return }
+    let verb = what.1
+    // NDEATH was written before the connection, and has no place in the sequence.
+    if !(verb is .NodeDeath) && (payload.seq ?? 256) > 255 { p.events.push(.Ignored(m.topic.clone())); return }
+    let found = p.places.lookup(what.0)
+    if found.is_none() {
+        if verb is .NodeDeath { return }
+        if p.stations.len() >= p.max_nodes { p.events.push(.Ignored(m.topic.clone())); return }
+        found = .Some(p.stations.len())
+        p.places.insert(what.0.clone(), p.stations.len())
+        p.stations.push(Station {
+            id: what.0.clone(), born: false, stale_since: .None, bd_seq: .None, since: 0, backwards: false, next: 0, held: [], patience: .None, asked: .None, due: .None, tags: no_tags(), devices: [],
+        })
+    }
+    let at = found ?? 0
+    let seq = payload.seq ?? 0
+    // Sent before one that was taken: left over from an earlier birth, with a number that may fit all the
+    // same. Only the time tells. If the clock of the node went back, everything looks like this: hence
+    // the timer, after which any birth will do.
+    if !(verb is .NodeDeath) && (payload.timestamp ?? 18446744073709551615) < p.stations[at].since {
+        p.stations[at].backwards = true
+        if p.stations[at].patience.is_none() { p.stations[at].patience = .Some(later(now, p.reorder_timeout)) }
+        return
+    }
+    match verb {
+        .NodeDeath => p.bury(at, payload, wall),
+        .NodeBirth => p.birth(at, payload, now, wall),
+        _ => {
+            // Born before this host listened, or silent since a gap.
+            if !p.stations[at].born { p.ask(at, now); return }
+            let held = Held { seq, verb, device: what.2.clone(), payload: move payload }
+            if seq == p.stations[at].next {
+                p.apply(at, held, now)
+                p.catch_up(at, now, wall)
+                return
+            }
+            if p.stations[at].held.len() >= MAX_HELD || p.reorder_timeout == 0 { p.give_up(at, now, wall); return }
+            p.stations[at].held.push(move held)
+            // tck-id-operational-behavior-host-reordering-start.
+            if p.stations[at].patience.is_none() { p.stations[at].patience = .Some(later(now, p.reorder_timeout)) }
+        },
+    }
+}
+
+priv fn later(a: u64, b: u64) -> u64 { if a > 18446744073709551615 - b { 18446744073709551615 } else { a + b } }
+
+/// Takes what was held for the message that just came.
+priv fn follow(mut held: Vec<Held>, next: u64) -> Option<Held> {
+    let .Some(i) = held.find_index { h => h.seq == next } else { return .None }
+    try { .Some(held.remove(i)?) } catch { _ => .None }
+}
+
+fn Plant.catch_up(mut p: Plant, at: u64, now: u64, wall: u64) {
+    // One was just taken, so time goes forward again.
+    p.stations[at].backwards = false
+    let moved = true
+    while moved {
+        moved = false
+        let next = p.stations[at].next
+        let since = p.stations[at].since
+        let before = p.stations[at].held.len()
+        p.stations[at].held.retain { h => (h.payload.timestamp ?? 18446744073709551615) >= since }
+        // A higher number and yet older: the one just taken belongs to a birth this host never saw.
+        if p.stations[at].held.len() < before { p.give_up(at, now, wall); return }
+        if move follow(mut p.stations[at].held, next) is .Some(h) { p.apply(at, h, now); moved = true }
+    }
+    // tck-id-operational-behavior-host-reordering-success. What is still held waits for another one.
+    p.stations[at].patience = if p.stations[at].held.is_empty() { .None } else { .Some(later(now, p.reorder_timeout)) }
+}
+
+/// The missing message did not come (tck-id-operational-behavior-host-reordering-rebirth).
+fn Plant.give_up(mut p: Plant, at: u64, now: u64, wall: u64) {
+    let was = p.stations[at].born
+    p.fade(at, wall)
+    // The clock of the node went back.
+    if p.stations[at].backwards { p.stations[at].since = 0; p.stations[at].backwards = false }
+    if was { p.events.push(.NodeStale { node: p.stations[at].id.clone(), at: wall }) }
+    p.ask(at, now)
+}
+
+/// Nothing known of the node holds any more, until it is born again.
+fn Plant.fade(mut p: Plant, at: u64, wall: u64) {
+    p.stations[at].born = false
+    p.stations[at].stale_since = .Some(p.stations[at].stale_since ?? wall)
+    p.stations[at].held.clear()
+    p.stations[at].patience = .None
+    for d in mut p.stations[at].devices { d.alive = false; d.stale_since = .Some(d.stale_since ?? wall) }
+}
+
+/// Asks for the births again, now or when the last request is long enough ago: the node may not say
+/// another word that would remind this host.
+fn Plant.ask(mut p: Plant, at: u64, now: u64) {
+    if p.stations[at].asked is .Some(t) && now < later(t, p.rebirth_wait) { p.stations[at].due = .Some(later(t, p.rebirth_wait)); return }
+    p.stations[at].asked = .Some(now)
+    p.stations[at].due = .None
+    p.rebirths.push(p.stations[at].id.clone())
+}
+
+/// NDEATH counts only for the birth it was written with: the server may send the will of an old
+/// connection after the birth on a new one (tck-id-payloads-nbirth-bdseq-repeat).
+fn Plant.bury(mut p: Plant, at: u64, payload: Incoming, wall: u64) {
+    if !p.stations[at].born { return }
+    if p.stations[at].bd_seq is .Some(bd) && number_of(payload) != .Some(bd) { return }
+    p.fade(at, wall)
+    p.stations[at].due = .None
+    p.events.push(.NodeDied { node: p.stations[at].id.clone(), at: wall })
+}
+
+/// `bdSeq` of a payload. Its type is Int64, but some nodes write another integer.
+priv fn number_of(p: Incoming) -> Option<u64> {
+    for m in p.metrics {
+        if m.name == .Some(BD_SEQ) {
+            return match m.raw { .Long(n) => .Some(n), .Int(n) => .Some(n.to_u64()), _ => .None }
+        }
+    }
+    .None
+}
+
+/// The metrics of a birth, and how many of them cannot be read.
+priv fn tags_of(p: Incoming) -> (Tags, u64) {
+    let t = no_tags()
+    let skipped: u64 = 0
+    for m in p.metrics {
+        let .Some(name) = m.name else { skipped = skipped + 1; continue() }
+        if name == BD_SEQ || name == REBIRTH { continue() }
+        // The first of two with one name or alias counts.
+        if t.names.contains(name) { skipped = skipped + 1; continue() }
+        let kind = type_of(m.kind ?? 0)
+        let value: Option<Value> = if kind is .Some(k) { if m.is_null { .Some(.Null(k)) } else { typed(m.raw, k) } } else { .None }
+        if value.is_none() { skipped = skipped + 1 }
+        t.names.insert(name.clone(), t.all.len())
+        if m.alias is .Some(alias) && !t.aliases.contains(alias) { t.aliases.insert(alias, t.all.len()) }
+        t.all.push(Tag { name: name.clone(), alias: m.alias, value: move value, timestamp: m.timestamp })
+    }
+    (t, skipped)
+}
+
+priv fn readings_of(t: Tags) -> Vec<Reading> {
+    let all: Vec<Reading> = []
+    for x in t.all { if x.value is .Some(v) { all.push(Reading { name: x.name.clone(), value: v.clone(), timestamp: x.timestamp }) } }
+    all
+}
+
+fn Plant.birth(mut p: Plant, at: u64, payload: Incoming, now: u64, wall: u64) {
+    let made = tags_of(payload)
+    let metrics = readings_of(made.0)
+    let skipped = made.1
+    p.stations[at].tags = made.0.clone()
+    p.stations[at].born = true
+    p.stations[at].stale_since = .None
+    p.stations[at].bd_seq = number_of(payload)
+    p.stations[at].due = .None
+    // 0 in chapter 4, anything up to 255 in chapter 6.
+    p.stations[at].next = ((payload.seq ?? 0) + 1) % 256
+    p.stations[at].devices.clear()
+    // What overtook this birth belongs to it; what is older has the numbers of the last one.
+    let since = payload.timestamp ?? 0
+    p.stations[at].since = since
+    p.stations[at].held.retain { h => (h.payload.timestamp ?? 18446744073709551615) >= since }
+    p.events.push(.NodeBorn { node: p.stations[at].id.clone(), metrics, skipped })
+    p.catch_up(at, now, wall)
+}
+
+/// The next message in the sequence.
+fn Plant.apply(mut p: Plant, at: u64, h: Held, now: u64) {
+    p.stations[at].next = (h.seq + 1) % 256
+    p.stations[at].since = h.payload.timestamp ?? p.stations[at].since
+    let node = p.stations[at].id.clone()
+    let unit = p.stations[at].devices.find_index { d => d.id == h.device }
+    match h.verb {
+        .DeviceBirth => {
+            if unit.is_none() && p.stations[at].devices.len() >= p.max_devices { p.events.push(.Ignored("$NAMESPACE/${node.group}/DBIRTH/${node.node}/${h.device}")); return }
+            let made = tags_of(h.payload)
+            let metrics = readings_of(made.0)
+            let skipped = made.1
+            let born = Unit { id: h.device.clone(), alive: true, stale_since: .None, tags: made.0.clone() }
+            if unit is .Some(i) { p.stations[at].devices[i] = move born } else { p.stations[at].devices.push(move born) }
+            p.events.push(.DeviceBorn { node, device: h.device.clone(), metrics, skipped })
+        },
+        .DeviceDeath => {
+            let .Some(i) = unit else { return }
+            if !p.stations[at].devices[i].alive { return }
+            // By the clock of the node (tck-id-operational-behavior-edge-node-termination-host-action-ddeath-devices-offline).
+            let when = h.payload.timestamp ?? 0
+            p.stations[at].devices[i].alive = false
+            p.stations[at].devices[i].stale_since = .Some(when)
+            p.events.push(.DeviceDied { node, device: h.device.clone(), at: when })
+        },
+        .DeviceData => {
+            // A device this host knows nothing of: the births will tell.
+            let .Some(i) = unit else { p.ask(at, now); return }
+            if !p.stations[at].devices[i].alive { p.ask(at, now); return }
+            let got = learn_all(mut p.stations[at].devices[i].tags, h.payload)
+            p.tell(at, .Some(h.device.clone()), got, now)
+        },
+        _ => {
+            let got = learn_all(mut p.stations[at].tags, h.payload)
+            p.tell(at, .None, got, now)
+        },
+    }
+}
+
+/// What a data message said.
+priv struct News { fresh: Vec<Reading>, old: Vec<Reading>, skipped: u64, unknown: bool }
+
+fn Plant.tell(mut p: Plant, at: u64, device: Option<str>, n: News, now: u64) {
+    let node = p.stations[at].id.clone()
+    if !n.old.is_empty() { p.events.push(.History { node: node.clone(), device: device.clone(), readings: n.old.clone() }) }
+    if !n.fresh.is_empty() || n.skipped > 0 { p.events.push(.Data { node, device: device.clone(), readings: n.fresh.clone(), skipped: n.skipped }) }
+    // A metric that was in no birth, or changed its type.
+    if n.unknown { p.ask(at, now) }
+}
+
+priv fn learn_all(mut tags: Tags, p: Incoming) -> News {
+    let n = News { fresh: [], old: [], skipped: 0, unknown: false }
+    for m in p.metrics {
+        if m.name == .Some(BD_SEQ) || m.name == .Some(REBIRTH) { continue() }
+        let at: Option<u64> = .None
+        if m.alias is .Some(alias) { at = tags.aliases.lookup(alias) }
+        if at.is_none() && m.name is .Some(name) { at = tags.names.lookup(name) }
+        let .Some(i) = at else { n.skipped = n.skipped + 1; n.unknown = true; continue() }
+        // A type that cannot be read was skipped in the birth already.
+        let .Some(kind) = kind_of(tags.all[i]) else { n.skipped = n.skipped + 1; continue() }
+        let same = m.kind.is_none() || m.kind == .Some(kind.code())
+        let value: Option<Value> = if !same { .None } else if m.is_null { .Some(.Null(kind)) } else { typed(m.raw, kind) }
+        let .Some(v) = move value else { n.skipped = n.skipped + 1; n.unknown = true; continue() }
+        // Without its own time a metric has that of the message.
+        let timestamp: Option<u64> = if m.timestamp.is_some() { m.timestamp } else { p.timestamp }
+        let r = Reading { name: tags.all[i].name.clone(), value: v.clone(), timestamp }
+        if m.historical { n.old.push(move r); continue() }
+        tags.all[i].value = .Some(move v)
+        tags.all[i].timestamp = timestamp
+        n.fresh.push(move r)
+    }
+    n
+}
+
+priv fn kind_of(t: Tag) -> Option<DataType> { if t.value is .Some(v) { .Some(v.kind()) } else { .None } }
+
+/// Gives up on what is overdue.
+fn Plant.tick(mut p: Plant, now: u64, wall: u64) {
+    for at in 0..p.stations.len() {
+        if p.stations[at].patience is .Some(end) && now >= end { p.give_up(at, now, wall) }
+        if p.stations[at].due is .Some(end) && now >= end { p.ask(at, now) }
+    }
+}
+
+/// When `tick` has something to do.
+fn Plant.deadline(p: Plant) -> Option<u64> {
+    let first: Option<u64> = .None
+    for s in p.stations {
+        if s.patience is .Some(end) { first = .Some(std.num.min(end, first ?? end)) }
+        if s.due is .Some(end) { first = .Some(std.num.min(end, first ?? end)) }
+    }
+    first
+}
+
+/// This host was cut off, so anything may have happened since.
+fn Plant.blind(mut p: Plant, wall: u64) {
+    for at in 0..p.stations.len() { p.fade(at, wall); p.stations[at].asked = .None; p.stations[at].due = .None }
+    p.rebirths.clear()
+}
+
+/// Asks every node known from before, but only soon: those that wait for this host come back by
+/// themselves, and data from the others is a reason to ask at once.
+fn Plant.ask_all(mut p: Plant, now: u64) {
+    for at in 0..p.stations.len() { if !p.stations[at].born { p.stations[at].due = .Some(later(now, p.reorder_timeout)) } }
+}
+
+/// The metrics of a node or device that is alive.
+fn Plant.current(p: Plant, node: NodeId, device: Option<str>, name: str) -> Option<Current> {
+    let .Some(at) = p.places.lookup(node) else { return .None }
+    let tag: Option<Tag> = .None
+    let stale_since: Option<u64> = p.stations[at].stale_since
+    if device is .Some(id) {
+        let .Some(i) = p.stations[at].devices.find_index { d => d.id == id } else { return .None }
+        if p.stations[at].devices[i].tags.names.lookup(name) is .Some(k) { tag = .Some(p.stations[at].devices[i].tags.all[k].clone()) }
+        stale_since = p.stations[at].devices[i].stale_since
+    } else if p.stations[at].tags.names.lookup(name) is .Some(k) { tag = .Some(p.stations[at].tags.all[k].clone()) }
+    let .Some(t) = move tag else { return .None }
+    let .Some(value) = t.value.clone() else { return .None }
+    .Some(Current { value, timestamp: t.timestamp, stale_since })
+}
+
+/// A command (tck-id-topics-ncmd-mqtt, tck-id-payloads-ncmd-seq): QoS 0, not retained, no `seq`.
+fn Plant.command(p: Plant, node: NodeId, device: Option<str>, writes: Vec<Reading>, wall: u64) -> skeyti.Message fails { HostError } {
+    let .Some(at) = p.places.lookup(node) else { fail HostError.NotAlive }
+    if !p.stations[at].born { fail HostError.NotAlive }
+    let topic = "$NAMESPACE/${node.group}/NCMD/${node.node}"
+    if device is .Some(id) {
+        let .Some(i) = p.stations[at].devices.find_index { d => d.id == id && d.alive } else { fail HostError.NotAlive }
+        topic = "$NAMESPACE/${node.group}/DCMD/${node.node}/$id"
+        let entries = orders(p.stations[at].devices[i].tags, writes, wall)?
+        return skeyti.Message { topic, payload: payload(wall, .None, move entries) }
+    }
+    let entries = orders(p.stations[at].tags, writes, wall)?
+    skeyti.Message { topic, payload: payload(wall, .None, move entries) }
+}
+
+/// By alias where the birth gave one (tck-id-payloads-alias-data-cmd-requirement), and without the
+/// type (tck-id-payloads-metric-datatype-not-req).
+priv fn orders(tags: Tags, writes: Vec<Reading>, wall: u64) -> Vec<Entry> fails { HostError } {
+    let out: Vec<Entry> = []
+    for w in writes {
+        if w.name == REBIRTH || w.name == BD_SEQ { fail HostError.ReservedName { name: w.name.clone() } }
+        let .Some(i) = tags.names.lookup(w.name) else { fail HostError.UnknownMetric { name: w.name.clone() } }
+        let .Some(kind) = kind_of(tags.all[i]) else { fail HostError.UnknownMetric { name: w.name.clone() } }
+        if w.value.kind() != kind { fail HostError.WrongType { name: w.name.clone(), declared: kind } }
+        if !is_writable(w.value) { fail HostError.BadValue { name: w.name.clone() } }
+        // An alias that an earlier metric has too would write to that one.
+        let mine = if tags.all[i].alias is .Some(a) { tags.aliases.lookup(a) == .Some(i) } else { false }
+        let alias: Option<u64> = if mine { tags.all[i].alias } else { .None }
+        let name: Option<str> = if mine { .None } else { .Some(w.name.clone()) }
+        out.push(Entry { name, alias, timestamp: w.timestamp ?? wall, typed: false, historical: false, transient: false, value: w.value.clone() })
+    }
+    out
+}
+
+/// tck-id-operational-behavior-data-commands-ncmd-rebirth-name, -value and -verb. With its type, unlike
+/// other commands: the node may never have told this host what it is.
+priv fn rebirth_request(node: NodeId, wall: u64) -> skeyti.Message {
+    let e = Entry { name: .Some(REBIRTH), alias: .None, timestamp: wall, typed: true, historical: false, transient: false, value: .Boolean(true) }
+    skeyti.Message { topic: "$NAMESPACE/${node.group}/NCMD/${node.node}", payload: payload(wall, .None, [e]) }
+}
+
+// ---- what the host says about itself ----
+
+/// tck-id-host-topic-phid-birth-payload and -death-payload.
+priv fn state_message(id: str, online: bool, timestamp: u64) -> skeyti.Message {
+    skeyti.Message { topic: "$NAMESPACE/STATE/$id", payload: std.bytes.of_str("{\"online\":$online,\"timestamp\":$timestamp}"), qos: 1, retain: true }
+}
+
+priv fn state_will(id: str, timestamp: u64) -> skeyti.Will {
+    let m = state_message(id, false, timestamp)
+    skeyti.Will { topic: m.topic.clone(), payload: m.payload.clone(), qos: 1, retain: true }
+}
+
+// ---- the shell ----
+
+/// How often the will gets the time while there is no connection, in nanoseconds.
+const REFRESH: u64 = 200000000
+
+/// A host application that keeps itself connected. Linear: end it with `close`.
+pub linear struct HostApp {
+    priv client: skeyti.Client,
+    priv plant: Plant,
+    priv id: str,
+    priv groups: Vec<str>,
+    /// The subscriptions under way.
+    priv asked: Option<skeyti.Ticket>,
+    /// The birth of this host under way, and whether another one is due.
+    priv birth: Option<skeyti.Ticket>,
+    priv again: bool,
+    /// The server has the birth.
+    priv online: bool,
+    /// The time in the will, which the birth has to repeat, and how many CONNECT packets had gone out
+    /// when this connection was still to be made.
+    priv stamp: u64,
+    priv connects: u64,
+    /// The newest STATE somebody else sent.
+    priv rival: u64,
+}
+
+/// A host for the server at `address`. It connects on the first `next`. The client identifier has to
+/// be unique, like `options.id`.
+pub fn HostApp.new(address: std.sys.SocketAddr, move options: HostOptions) -> HostApp
+    needs { std.sys.Poll, std.sys.Clock, skeyti.Store }
+    fails { HostError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
+{
+    good_id(options.id)?
+    for g in options.groups { good_id(g)? }
+    let plant = Plant.new(options)
+    let stamp = wall_ms()
+    let HostOptions { id, groups, client: with, .. } = move options
+    with.session.connect.clean_session = true
+    with.session.connect.properties.retain { p => !(p is .SessionExpiry(_)) }
+    with.session.connect.will = .Some(state_will(id, stamp))
+    // `close` says goodbye itself, with the time of the goodbye.
+    with.session.will_on_leaving = false
+    let client = skeyti.Client.new(address, move with)?
+    HostApp { client, plant, id, groups, asked: .None, birth: .None, again: false, online: false, stamp, connects: 0, rival: 0 }
+}
+
+priv fn good_id(id: str) fails { HostError } { try { check_id(id)? } catch { _ => fail HostError.BadId { id: id.clone() } } }
+
+/// Whether the server has this host's birth.
+pub fn HostApp.is_online(h: HostApp) -> bool { h.online }
+
+/// See `skeyti.Client.is_stopped`.
+pub fn HostApp.is_stopped(h: HostApp) -> bool { h.client.is_stopped() }
+
+/// The nodes that are alive.
+pub fn HostApp.nodes(h: HostApp) -> Vec<NodeId> {
+    let all: Vec<NodeId> = []
+    for s in h.plant.stations { if s.born { all.push(s.id.clone()) } }
+    all
+}
+
+/// The last value of a metric, stale or not. `None` when no birth had it, or its type cannot be read.
+pub fn HostApp.current(h: HostApp, node: NodeId, device: Option<str>, name: str) -> Option<Current> { h.plant.current(node, device, name) }
+
+/// Asks a node or device to take new values. They go out at QoS 0, and nothing tells whether they
+/// arrived: wait until the node reports them back as `Data`.
+pub fn HostApp.write(mut h: HostApp, node: NodeId, device: Option<str>, writes: Vec<Reading>) needs { std.sys.Clock } fails { HostError } {
+    let m = h.plant.command(node, device, writes, wall_ms())?
+    try { let _ = h.client.publish(m)?; () } catch { error => fail HostError.NotSent { error } }
+}
+
+/// Asks a node for all its births. The host does this by itself when it missed something.
+pub fn HostApp.request_rebirth(mut h: HostApp, node: NodeId) needs { std.sys.Clock } fails { HostError } {
+    good_id(node.group)?
+    good_id(node.node)?
+    try { let _ = h.client.publish(rebirth_request(node, wall_ms()))?; () } catch { error => fail HostError.NotSent { error } }
+}
+
+/// Runs the host until something happened or `timeout` nanoseconds passed. Call it again and again: see
+/// `skeyti.Client.next`.
+pub fn HostApp.next(mut h: HostApp, timeout: u64) -> Option<HostEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+    let start = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        h.plant.tick(now, wall_ms())
+        h.send_rebirths()
+        if !h.plant.events.is_empty() {
+            let first = h.plant.events[0].clone()
+            h.plant.events.drop_front(1)
+            return .Some(first)
+        }
+        let wait = if now - start >= timeout { 0 } else { timeout - (now - start) }
+        if h.plant.deadline() is .Some(end) { wait = std.num.min(wait, if end > now { end - now } else { 0 }) }
+        if !h.plant.rebirths.is_empty() { wait = std.num.min(wait, skeyti.SECOND / 100) }
+        if h.client.connects() == h.connects {
+            // The will has the time of its CONNECT (tck-id-host-topic-phid-death-payload-connect), which
+            // is still to come. Later than all before, or edge nodes would not listen.
+            h.stamp = std.num.max(wall_ms(), h.stamp)
+            // As long as the will before it, or a digit more in the year 2286.
+            h.client.set_will(.Some(state_will(h.id, h.stamp))) ?? ()
+            wait = std.num.min(wait, REFRESH)
+        }
+        let got = h.client.next(wait)
+        match move got {
+            .Some(e) => h.handle(move e),
+            .None => if std.sys.Clock.now() - start >= timeout && h.plant.events.is_empty() { return .None },
+        }
+        continue()
+    }
+}
+
+priv fn HostApp.send_rebirths(mut h: HostApp) needs { std.sys.Clock } {
+    if !h.online { return }
+    while !h.plant.rebirths.is_empty() {
+        let m = rebirth_request(h.plant.rebirths[0], wall_ms())
+        let e: Option<skeyti.PublishError> = try { let _ = h.client.publish(m)?; .None } catch { e => .Some(e) }
+        if e == .Some(.QueueFull) || e == .Some(.Offline) { return }
+        // Anything else would fail again. The next data from the node asks again.
+        h.plant.rebirths.drop_front(1)
+    }
+}
+
+/// `spBv1.0/+/NBIRTH/+` and so on, but no commands, and this host's own STATE
+/// (tck-id-host-topic-phid-birth-sub-required).
+priv fn subscriptions(id: str, groups: Vec<str>) -> Vec<skeyti.Subscription> {
+    let all: Vec<skeyti.Subscription> = [skeyti.Subscription { filter: "$NAMESPACE/STATE/$id", qos: 1 }]
+    let any: Vec<str> = ["+"]
+    let of = if groups.is_empty() { any } else { groups.clone() }
+    for g in of {
+        for verb in ["NBIRTH", "NDATA", "NDEATH"] { all.push(skeyti.Subscription { filter: "$NAMESPACE/$g/$verb/+", qos: 1 }) }
+        for verb in ["DBIRTH", "DDATA", "DDEATH"] { all.push(skeyti.Subscription { filter: "$NAMESPACE/$g/$verb/+/+", qos: 1 }) }
+    }
+    all
+}
+
+/// Says that this host is online, with the time of the will (tck-id-host-topic-phid-birth-payload-timestamp).
+/// One at a time: a publish that waited in a queue could go out on the next connection, with the wrong time.
+priv fn HostApp.announce(mut h: HostApp) {
+    if h.birth.is_some() { h.again = true; return }
+    h.again = false
+    try { h.birth = .Some(h.client.publish(state_message(h.id, true, h.stamp))?) } catch { error => h.plant.events.push(.CannotSend { error }) }
+}
+
+priv fn HostApp.handle(mut h: HostApp, move e: skeyti.Event) needs { std.sys.Clock } {
+    match move e {
+        .Connected(_) => {
+            h.asked = try { .Some(h.client.subscribe(subscriptions(h.id, h.groups))?) } catch { _ => .None }
+            if h.asked.is_none() { h.plant.events.push(.CannotListen) }
+        },
+        .Subscribed { ticket, grants } => if h.asked == .Some(ticket) {
+            let refused = grants.find_index { g => !(g is .Granted(_)) }
+            if refused.is_none() { h.announce() } else { h.plant.events.push(.CannotListen) }
+        },
+        .Published { ticket, outcome } => if h.birth == .Some(ticket) {
+            h.birth = .None
+            match outcome {
+                .Acknowledged => if !h.online {
+                    h.online = true
+                    h.plant.events.push(.Online)
+                    h.plant.ask_all(std.sys.Clock.now())
+                },
+                .Refused(reason) => h.plant.events.push(.CannotSend { error: .Refused(reason) }),
+                // The connection is gone too.
+                _ => (),
+            }
+            if h.again { h.announce() }
+        },
+        .Disconnected(why) => {
+            h.asked = .None
+            h.birth = .None
+            h.again = false
+            h.online = false
+            h.connects = h.client.connects()
+            // A will of the last connection has to be older than the birth on the next.
+            h.stamp = later(h.stamp, 1)
+            h.plant.blind(wall_ms())
+            h.plant.events.push(.Offline(why))
+        },
+        .Received { message, .. } => {
+            if message.topic == "$NAMESPACE/STATE/${h.id}" { h.hear_state(message) } else { h.plant.hear(message, std.sys.Clock.now(), wall_ms()) }
+        },
+        _ => (),
+    }
+}
+
+/// Somebody says that this host is offline: the server, with the will of an old connection. It is
+/// retained, so without an answer edge nodes would believe it (Sparkplug 5.4).
+priv fn HostApp.hear_state(mut h: HostApp, m: skeyti.Message) {
+    let read: Option<HostState> = try { .Some(std.json.decode_bytes<HostState>(m.payload)?) } catch { _ => .None }
+    let .Some(s) = move read else { h.plant.events.push(.Ignored(m.topic.clone())); return }
+    if s.timestamp > h.stamp && s.timestamp != h.rival {
+        h.rival = s.timestamp
+        h.plant.events.push(.Conflict { timestamp: s.timestamp })
+    }
+    // Before the subscriptions are granted the birth is still to come.
+    if !s.online && (h.online || h.birth.is_some()) { h.announce() }
+}
+
+/// Says that this host is offline (tck-id-host-topic-phid-death-payload-disconnect-clean), waits for the
+/// server to have that, and closes the connection. Takes at most about two seconds.
+pub fn HostApp.close(move h: HostApp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+    let start = std.sys.Clock.now()
+    let last: Option<skeyti.Ticket> = .None
+    if h.client.is_online() { last = try { .Some(h.client.publish(state_message(h.id, false, std.num.max(wall_ms(), h.stamp)))?) } catch { _ => .None } }
+    while last.is_some() && std.sys.Clock.now() - start < skeyti.SECOND {
+        match move h.client.next(skeyti.SECOND / 10) {
+            .Some(.Published { ticket, .. }) => if last == .Some(ticket) { last = .None },
+            .Some(.Disconnected(_)) => { last = .None },
+            _ => (),
+        }
+    }
+    let HostApp { client, .. } = move h
+    let _ = client.close()
+}

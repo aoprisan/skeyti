@@ -1,4 +1,4 @@
-/// The 14 control packets of MQTT 3.1.1 as values. A state the specification forbids is left
+/// The control packets of MQTT 3.1.1 as values, and what MQTT 5 adds to them (ADR 0008). A state the specification forbids is left
 /// unrepresentable where a type can do it, and is a typed error in `encode` and `decode` elsewhere.
 /// Section numbers refer to the OASIS MQTT 3.1.1 standard.
 namespace skeyti
@@ -47,6 +47,8 @@ pub struct Will {
     pub payload: Vec<u8>,
     pub qos: Qos = 0,
     pub retain: bool = false,
+    /// MQTT 5 only.
+    pub properties: Vec<Property> = [],
 }
 
 @derive(Eq, Hash)
@@ -58,6 +60,9 @@ pub struct Connect {
     pub will: Option<Will> = .None,
     pub username: Option<str> = .None,
     pub password: Option<Vec<u8>> = .None,
+    pub version: Version = .V311,
+    /// MQTT 5 only.
+    pub properties: Vec<Property> = [],
 }
 
 /// Why a server refused a connection: return codes 1 to 5 (3.2.2.3).
@@ -68,6 +73,8 @@ pub enum Refusal {
     ServerUnavailable,
     BadCredentials,
     NotAuthorized,
+    /// Any other reason an MQTT 5 server gives.
+    Code { reason: Reason },
 }
 
 /// A refusal never carries session-present (3.2.2.2).
@@ -79,10 +86,22 @@ pub enum ConnAck {
 
 @derive(Eq, Hash)
 pub struct Publish {
+    /// Empty only in MQTT 5, where a `TopicAlias` can stand for it (3.3.2.3.4).
     pub topic: str,
     pub payload: Vec<u8>,
     pub delivery: Delivery = .AtMostOnce,
     pub retain: bool = false,
+    /// MQTT 5 only.
+    pub properties: Vec<Property> = [],
+}
+
+/// Whether subscribing makes the server send the messages it retained (MQTT 5, 3.8.3.1).
+@derive(Copy, Eq, Hash, Show)
+pub enum Retained {
+    Send,
+    /// Only when there was no such subscription yet.
+    SendIfNew,
+    Skip,
 }
 
 /// One topic filter and the highest QoS wanted for it (3.8.3).
@@ -90,6 +109,12 @@ pub struct Publish {
 pub struct Subscription {
     pub filter: str,
     pub qos: Qos,
+    /// MQTT 5 only: leaves out what this client published itself.
+    pub no_local: bool = false,
+    /// MQTT 5 only: keeps the retain flag as the publisher set it.
+    pub as_published: bool = false,
+    /// MQTT 5 only, unless it is `Send`.
+    pub retained: Retained = .Send,
 }
 
 /// The server's answer for one filter (3.9.3).
@@ -97,6 +122,8 @@ pub struct Subscription {
 pub enum Grant {
     Granted { qos: Qos },
     Failed,
+    /// MQTT 5 gives a reason, except for `Failed`, which there is reason 0x80.
+    Refused { reason: Reason },
 }
 
 @derive(Eq, Hash)
@@ -115,6 +142,18 @@ pub enum Packet {
     PingReq,
     PingResp,
     Disconnect,
+    // MQTT 5 only, where a packet says more than its 3.1.1 counterpart above can.
+    /// SUBSCRIBE with properties, never with none.
+    SubscribeWith { id: PacketId, filters: Vec<Subscription>, properties: Vec<Property> },
+    /// CONNACK that accepts.
+    Welcome { session_present: bool, properties: Vec<Property> },
+    /// PUBACK that refuses the message.
+    PubAckFailed { id: PacketId, reason: Reason },
+    /// PUBREC that refuses the message. No PUBREL follows (4.3.3).
+    PubRecFailed { id: PacketId, reason: Reason },
+    /// UNSUBACK, with one reason for each filter.
+    UnsubAckCodes { id: PacketId, reasons: Vec<Reason> },
+    DisconnectWith { reason: Reason },
 }
 
 // Payloads, user names and passwords must never reach a log, so the types that hold them print
@@ -122,20 +161,20 @@ pub enum Packet {
 
 impl Show for Will {
     fn show(x: Self, mut s: str) {
-        s.push("Will { topic: ${x.topic}, payload: ${x.payload.len()} bytes, qos: ${x.qos}, retain: ${x.retain} }")
+        s.push("Will { topic: ${x.topic}, payload: ${x.payload.len()} bytes, qos: ${x.qos}, retain: ${x.retain}, properties: ${x.properties} }")
     }
 }
 
 impl Show for Connect {
     fn show(x: Self, mut s: str) {
         s.push("Connect { client_id: ${x.client_id}, clean_session: ${x.clean_session}, keep_alive: ${x.keep_alive}, will: ${x.will}")
-        s.push(", username: ${x.username.is_some()}, password: ${x.password.is_some()} }")
+        s.push(", username: ${x.username.is_some()}, password: ${x.password.is_some()}, version: ${x.version}, properties: ${x.properties} }")
     }
 }
 
 impl Show for Publish {
     fn show(x: Self, mut s: str) {
-        s.push("Publish { topic: ${x.topic}, payload: ${x.payload.len()} bytes, delivery: ${x.delivery}, retain: ${x.retain} }")
+        s.push("Publish { topic: ${x.topic}, payload: ${x.payload.len()} bytes, delivery: ${x.delivery}, retain: ${x.retain}, properties: ${x.properties} }")
     }
 }
 
@@ -150,12 +189,18 @@ impl Show for Packet {
             .PubRel(id) => s.push("PubRel { $id }"),
             .PubComp(id) => s.push("PubComp { $id }"),
             .Subscribe { id, filters } => s.push("Subscribe { $id, $filters }"),
+            .SubscribeWith { id, filters, properties } => s.push("SubscribeWith { $id, $filters, $properties }"),
             .SubAck { id, grants } => s.push("SubAck { $id, $grants }"),
             .Unsubscribe { id, filters } => s.push("Unsubscribe { $id, $filters }"),
             .UnsubAck(id) => s.push("UnsubAck { $id }"),
             .PingReq => s.push("PingReq"),
             .PingResp => s.push("PingResp"),
             .Disconnect => s.push("Disconnect"),
+            .Welcome { session_present, properties } => s.push("Welcome { $session_present, $properties }"),
+            .PubAckFailed { id, reason } => s.push("PubAckFailed { $id, $reason }"),
+            .PubRecFailed { id, reason } => s.push("PubRecFailed { $id, $reason }"),
+            .UnsubAckCodes { id, reasons } => s.push("UnsubAckCodes { $id, $reasons }"),
+            .DisconnectWith(reason) => s.push("DisconnectWith { $reason }"),
         }
     }
 }

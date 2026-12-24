@@ -1,0 +1,547 @@
+/// The edge node, seen by a host that only knows the specification: it follows topics and payloads,
+/// and notes every rule that is broken. `tck-id-...` are its requirements.
+namespace skeyti.sparkplug
+
+/// What a host believes about one metric.
+struct Belief { name: str, alias: Option<u64>, kind: u32, value: Value }
+
+struct Party { id: str, alive: bool, metrics: Vec<Belief> }
+
+/// A host application.
+struct Host {
+    /// The will of the connection, as `bdSeq`, which every birth has to repeat.
+    will: Option<u64>,
+    alive: bool,
+    seq: u64,
+    node: Vec<Belief>,
+    devices: Vec<Party>,
+    births: u64,
+    data: u64,
+    deaths: u64,
+    history: u64,
+    broken: str,
+}
+
+fn Host.new() -> Host { Host { will: .None, alive: false, seq: 0, node: [], devices: [], births: 0, data: 0, deaths: 0, history: 0, broken: "" } }
+
+fn Host.expect(mut h: Host, ok: bool, rule: str) { if !ok && h.broken.len() < 400 { h.broken.push("$rule; ") } }
+
+fn bd_of(p: Incoming) -> Option<u64> {
+    for m in p.metrics { if m.name == .Some("bdSeq") && m.kind == .Some(4) && m.raw is .Long(n) { return .Some(n) } }
+    .None
+}
+
+/// A new connection with this will. Up to `lost` CONNECT packets before it never got here.
+fn Host.connected(mut h: Host, w: skeyti.Will, lost: u64) {
+    let raw: u8 = w.qos
+    h.expect(w.topic == "spBv1.0/plant/NDEATH/line 1" && raw == 1 && !w.retain, "will: topic, QoS or retain")
+    let p = read(w.payload, 10) ?? Incoming {}
+    h.expect(p.timestamp.is_some() && p.seq.is_none() && p.metrics.len() == 1, "will: payload")
+    let bd = bd_of(p)
+    let next: u64 = if h.will is .Some(last) { (last + 1) % 256 } else { 0 }
+    let missed = ((bd ?? 1000) + 256 - next) % 256
+    h.expect(bd.is_some() && (bd ?? 0) < 256 && missed <= lost, "bdSeq $bd after ${h.will}")
+    h.will = bd
+    h.bury()
+}
+
+fn Host.bury(mut h: Host) {
+    h.alive = false
+    for d in mut h.devices { d.alive = false }
+}
+
+fn Host.party(h: Host, id: str) -> Option<u64> { h.devices.find_index { d => d.id == id } }
+
+fn Host.born(mut h: Host, p: Incoming, node: bool) -> Vec<Belief> {
+    let all: Vec<Belief> = []
+    let last: u64 = 0
+    for m in p.metrics {
+        h.expect(m.name.is_some() && m.kind.is_some() && m.timestamp.is_some(), "birth: a metric without name, type or timestamp")
+        h.expect((m.timestamp ?? 0) >= last, "birth: not in the order of time")
+        last = m.timestamp ?? 0
+        let name = m.name.clone() ?? ""
+        if name == "bdSeq" { h.expect(node && m.alias.is_none(), "bdSeq in the wrong place"); continue() }
+        if name == "Node Control/Rebirth" { h.expect(node && m.alias.is_none() && m.raw == .Boolean(false), "Rebirth"); continue() }
+        let kind = m.kind ?? 0
+        let value: Value = .Null(.Int8)
+        for t in KINDS { if t.code() == kind { value = if m.is_null { .Null(t) } else { typed(m.raw, t) ?? .Text("?") } } }
+        h.expect(value.kind().code() == kind, "birth: value of $name")
+        if m.alias.is_some() {
+            h.expect((h.node.find_index { x => x.alias == m.alias }).is_none() || node, "alias twice")
+            for d in h.devices { h.expect(!d.alive || (d.metrics.find_index { x => x.alias == m.alias }).is_none(), "alias twice") }
+            h.expect((all.find_index { x => x.alias == m.alias }).is_none(), "alias twice")
+        }
+        all.push(Belief { name, alias: m.alias, kind, value: move value })
+    }
+    all
+}
+
+/// The types these tests use.
+const KINDS: [DataType; 4] = [.Int32, .Double, .String, .Boolean]
+
+/// The new belief from data, or a broken rule.
+fn learn(mut known: Vec<Belief>, m: RawMetric) -> Option<str> {
+    if m.kind.is_some() || m.timestamp.is_none() { return .Some("data: a type or no timestamp") }
+    if m.alias.is_some() && m.name.is_some() { return .Some("data: alias and name") }
+    let at: Option<u64> = .None
+    if m.alias.is_some() { at = known.find_index { k => k.alias == m.alias } }
+    if m.name is .Some(name) { at = known.find_index { k => k.name == name } }
+    let .Some(i) = at else { return .Some("data: unknown metric") }
+    if m.name.is_some() && known[i].alias.is_some() { return .Some("data: the name in place of the alias") }
+    for t in KINDS {
+        if t.code() == known[i].kind { known[i].value = if m.is_null { .Null(t) } else { typed(m.raw, t) ?? .Text("?") } }
+    }
+    if known[i].value.kind().code() != known[i].kind { return .Some("data: value") }
+    .None
+}
+
+fn is_history(b: [u8]) -> bool {
+    // Field 5 of the first metric: `read_metric` passes over it.
+    let r = std.bytes.Reader.new(b)
+    while r.remaining() > 0 {
+        let .Some(f) = field(mut r) else { return false }
+        if f.0 == 2 && f.1 is .Block(x) {
+            let m = std.bytes.Reader.new(x)
+            while m.remaining() > 0 {
+                let .Some(g) = field(mut m) else { return false }
+                if g.0 == 5 { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+fn field(mut r: std.bytes.Reader) -> Option<(u64, Field)> { try { .Some(take_field(mut r)?) } catch { _ => .None } }
+
+fn Host.take(mut h: Host, topic: str, payload: Vec<u8>, qos: u8, retain: bool) {
+    h.expect(qos == 0 && !retain, "QoS or retain of $topic")
+    let .Some(p) = read(payload, 100) else { h.expect(false, "payload of $topic"); return }
+    let node_topic: str = "/line 1"
+    let front: str = "spBv1.0/plant/"
+    if !topic.starts_with(front) { h.expect(false, "topic $topic"); return }
+    let rest = topic[front.len()..topic.len()].clone()
+    let slash = rest.find("/") ?? 0
+    let verb = rest[0..slash].clone()
+    let tail = rest[slash..rest.len()].clone()
+    let is_node = tail == node_topic
+    h.expect(tail.starts_with(node_topic), "topic $topic")
+    let id: str = if is_node { "" } else { tail[node_topic.len() + 1..tail.len()].clone() }
+    h.expect(p.timestamp.is_some(), "$verb without a timestamp")
+    if verb == "NDEATH" {
+        h.expect(p.seq.is_none() && bd_of(p) == h.will, "NDEATH: seq or bdSeq")
+        h.deaths = h.deaths + 1
+        h.bury()
+        return
+    }
+    let next: u64 = if verb == "NBIRTH" { 0 } else { (h.seq + 1) % 256 }
+    h.expect(p.seq == .Some(next), "$verb with seq ${p.seq}, not $next")
+    h.seq = next
+    h.expect(verb == "NBIRTH" || h.alive, "$verb before the birth of the node")
+    if verb == "NBIRTH" {
+        h.expect(is_node && bd_of(p) == h.will, "NBIRTH: bdSeq")
+        h.bury()
+        h.node = h.born(p, true)
+        h.alive = true
+        h.births = h.births + 1
+        return
+    }
+    let at = h.party(id)
+    if verb == "DBIRTH" {
+        let metrics = h.born(p, false)
+        match at {
+            .Some(i) => { h.devices[i].metrics = move metrics; h.devices[i].alive = true },
+            .None => h.devices.push(Party { id, alive: true, metrics }),
+        }
+        return
+    }
+    let alive = is_node || (at is .Some(i) && h.devices[i].alive)
+    h.expect(alive, "$verb for a device that was not born")
+    if !alive { return }
+    if verb == "DDEATH" { h.devices[at ?? 0].alive = false; h.expect(p.metrics.is_empty(), "DDEATH with metrics"); return }
+    h.expect(verb == (if is_node { "NDATA" } else { "DDATA" }), "verb $verb")
+    h.expect(!p.metrics.is_empty(), "no metrics")
+    h.data = h.data + 1
+    if is_history(payload) { h.history = h.history + 1; return }
+    for m in p.metrics {
+        let wrong = if at is .Some(i) { learn(mut h.devices[i].metrics, m) } else { learn(mut h.node, m) }
+        if wrong is .Some(why) { h.expect(false, why) }
+    }
+}
+
+fn believed(all: Vec<Belief>, name: str) -> Option<Value> {
+    for b in all { if b.name == name { return .Some(b.value.clone()) } }
+    .None
+}
+
+fn metrics() -> Vec<Metric> {
+    [
+        Metric { name: "count", value: .Int32(0) }, Metric { name: "level", value: .Double(0.5), timestamp: .Some(3) },
+        Metric { name: "note", value: .Null(.String), transient: true }, Metric { name: "on", value: .Boolean(false) },
+    ]
+}
+
+fn options(host: Option<str>, aliases: bool, v5: bool) -> EdgeOptions {
+    let connect = skeyti.Connect { client_id: "line 1", keep_alive: 20, version: if v5 { .V5 } else { .V311 } }
+    let backoff = skeyti.Backoff { first: 100 * skeyti.tests.MS, max: 800 * skeyti.tests.MS }
+    let client = skeyti.ClientOptions { session: skeyti.Options { connect: move connect }, backoff, dial_timeout: 2000 * skeyti.tests.MS, max_packet: 10000 }
+    EdgeOptions { group: "plant", node: "line 1", primary_host: host.clone(), aliases, client: move client }
+}
+
+fn command(topic: str, move entries: Vec<Entry>) -> skeyti.Message {
+    skeyti.Message { topic: topic.clone(), payload: payload(1, .None, move entries), qos: 1 }
+}
+
+fn wanted(name: str, move value: Value) -> Entry {
+    Entry { name: .Some(name.clone()), alias: .None, timestamp: 1, typed: true, historical: false, transient: false, value }
+}
+
+fn bytes(s: str) -> Vec<u8> { let v: Vec<u8> = []; v.push_str(s); v }
+
+fn state(online: bool, at: u64) -> skeyti.Message {
+    skeyti.Message { topic: "spBv1.0/STATE/scada", payload: bytes("{\"online\":$online,\"timestamp\":$at}"), qos: 1, retain: true }
+}
+
+/// An edge that can speak, and a host that saw its will.
+fn started(host: Option<str>, aliases: bool) -> (Edge, Host) fails { EdgeError } {
+    let e = Edge.new(options(host, aliases, false), metrics(), 10)?
+    let h = Host.new()
+    h.connected(e.will(10), 0)
+    e.listening = true
+    (e, h)
+}
+
+/// Sends everything that is due.
+fn flow(mut e: Edge, mut h: Host, now: u64) -> u64 {
+    let n: u64 = 0
+    while e.step() is .Some(s) {
+        if s is .NodeData || s is .DeviceData(_) { h.expect((e.devices.find_index { d => d.due }).is_none(), "data before the births") }
+        let m = e.message(s, now)
+        h.take(m.topic, m.payload, m.qos, m.retain)
+        e.sent(s)
+        n = n + 1
+    }
+    n
+}
+
+test "Sparkplug: births, data by alias, a device, its death, and a rebirth" {
+    for aliases in [false, true] {
+        let pair = started(.None, aliases)?
+        let e = pair.0.clone()
+        let h = Host.new()
+        h.connected(e.will(10), 0)
+        e.add_device("pump", metrics(), 11)?
+        assert flow(mut e, mut h, 12) == 2 && e.is_newborn() && !e.is_newborn()
+        e.report(.None, [Reading { name: "count", value: .Int32(-5) }, Reading { name: "note", value: .String("hi") }], 20)?
+        e.report(.Some("pump"), [Reading { name: "on", value: .Boolean(true), timestamp: .Some(19) }], 20)?
+        assert flow(mut e, mut h, 21) == 2
+        assert believed(h.node, "count") == .Some(.Int32(-5)) && believed(h.devices[0].metrics, "on") == .Some(.Boolean(true))
+        // Only the last value of a metric is current.
+        for i in 0i32..5 { e.report(.None, [Reading { name: "count", value: .Int32(i) }], 22)? }
+        assert flow(mut e, mut h, 23) == 1 && believed(h.node, "count") == .Some(.Int32(4))
+        let rebirth = command("spBv1.0/plant/NCMD/line 1", [wanted("Node Control/Rebirth", .Boolean(true))])
+        assert e.hear(rebirth) == [] && flow(mut e, mut h, 24) == 2 && h.births == 2
+        assert believed(h.node, "count") == .Some(.Int32(4))
+        e.remove_device("pump")?
+        assert flow(mut e, mut h, 25) == 1 && !h.devices[0].alive
+        assert h.broken == ""
+    }
+}
+
+test "Sparkplug: what the application says wrongly" {
+    for id in ["", "a/b", "a+", "#"] {
+        let o = options(.None, false, false)
+        o.node = id.clone()
+        assert refusal_of(o, metrics()) == .Some(.BadId(id.clone()))
+    }
+    let twice = metrics()
+    twice.push(Metric { name: "on", value: .Int8(1) })
+    assert refusal_of(options(.None, false, false), twice) == .Some(.DuplicateMetric("on"))
+    assert refusal_of(options(.None, false, false), [Metric { name: "bdSeq", value: .Int64(1) }]) == .Some(.ReservedName("bdSeq"))
+    assert refusal_of(options(.None, false, false), [Metric { name: "s", value: .StringArray(["a\0b"]) }]) == .Some(.BadValue("s"))
+    let e = started(.None, false)?.0.clone()
+    let before = e.clone()
+    let good = Reading { name: "count", value: .Int32(1) }
+    assert report_error(mut e, .None, [good.clone(), Reading { name: "nope", value: .Int32(1) }]) == .Some(.UnknownMetric("nope"))
+    assert report_error(mut e, .None, [good.clone(), Reading { name: "on", value: .Int32(1) }]) == .Some(.WrongType { name: "on", declared: .Boolean })
+    assert report_error(mut e, .Some("pump"), [good]) == .Some(.UnknownDevice("pump"))
+    // All or nothing.
+    assert e == before
+}
+
+fn refusal_of(o: EdgeOptions, m: Vec<Metric>) -> Option<EdgeError> { try { let _ = Edge.new(o, m, 1)?; .None } catch { e => .Some(e) } }
+
+fn report_error(mut e: Edge, device: Option<str>, r: Vec<Reading>) -> Option<EdgeError> { try { e.report(device, r, 5)?; .None } catch { x => .Some(x) } }
+
+test "Sparkplug: commands by name and by alias, and those to ignore" {
+    let pair = started(.None, true)?
+    let e = pair.0.clone()
+    let h = pair.1.clone()
+    e.add_device("pump", metrics(), 11)?
+    let _ = flow(mut e, mut h, 12)
+    let topic: str = "spBv1.0/plant/DCMD/line 1/pump"
+    let by_alias = Entry { name: .None, alias: e.devices[0].metrics[0].alias, timestamp: 1, typed: false, historical: false, transient: false, value: .Int32(7) }
+    let got = e.hear(command(topic, [by_alias, wanted("on", .Boolean(true)), wanted("on", .Int32(1)), wanted("nope", .Int32(1))]))
+    assert got == [EdgeEvent.Command {
+        device: .Some("pump"),
+        writes: [Reading { name: "count", value: .Int32(7), timestamp: .Some(1) }, Reading { name: "on", value: .Boolean(true), timestamp: .Some(1) }],
+        ignored: 2,
+    }]
+    // The node's alias is not the device's.
+    let foreign = Entry { name: .None, alias: e.metrics[0].alias, timestamp: 1, typed: false, historical: false, transient: false, value: .Int32(7) }
+    assert e.hear(command(topic, [foreign])) == [EdgeEvent.Command { device: .Some("pump"), writes: [], ignored: 1 }]
+    // Rebirth is for the node, and only when true.
+    assert e.hear(command("spBv1.0/plant/NCMD/line 1", [wanted("Node Control/Rebirth", .Boolean(false))])) == [EdgeEvent.Command { device: .None, writes: [], ignored: 1 }]
+    assert e.hear(command("spBv1.0/plant/DCMD/line 1/other", [wanted("on", .Boolean(true))])) == [EdgeEvent.Ignored("spBv1.0/plant/DCMD/line 1/other")]
+    let junk = skeyti.Message { topic: "spBv1.0/plant/NCMD/line 1", payload: [0xFFu8], qos: 1 }
+    assert e.hear(junk) == [EdgeEvent.Ignored("spBv1.0/plant/NCMD/line 1")]
+    let old = command("spBv1.0/plant/NCMD/line 1", [wanted("on", .Boolean(true))])
+    old.retain = true
+    assert e.hear(old) == [EdgeEvent.Ignored("spBv1.0/plant/NCMD/line 1")]
+    assert e.step() == .None && h.broken == ""
+}
+
+test "Sparkplug: the primary host, and news that is older than it" {
+    let pair = started(.Some("scada"), false)?
+    let e = pair.0.clone()
+    let h = pair.1.clone()
+    assert e.step() == .None
+    assert e.hear(state(false, 100)) == [] && e.step() == .None
+    assert e.hear(state(true, 99)) == [] && e.step() == .None
+    assert e.hear(state(true, 100)) == [EdgeEvent.HostOnline] && flow(mut e, mut h, 5) == 1
+    // The death of a session before this one.
+    assert e.hear(state(false, 99)) == [] && !e.hang_up
+    assert e.hear(state(true, 105)) == []
+    assert e.hear(state(false, 104)) == [] && !e.hang_up
+    let junk = state(true, 200)
+    junk.payload = bytes("OFFLINE")
+    assert e.hear(junk) == [EdgeEvent.Ignored("spBv1.0/STATE/scada")]
+    assert e.hear(state(false, 105)) == [EdgeEvent.HostOffline] && e.hang_up && e.step() == .None
+    e.lost(1)
+    e.listening = true
+    assert e.hear(state(true, 104)) == [] && e.step() == .None
+    assert e.hear(state(true, 106)) == [EdgeEvent.HostOnline] && e.step() == .Some(.NodeBirth)
+}
+
+test "Sparkplug: seq and bdSeq go from 255 to 0" {
+    let pair = started(.None, false)?
+    let e = pair.0.clone()
+    let h = pair.1.clone()
+    let _ = flow(mut e, mut h, 12)
+    for i in 0i32..600 {
+        e.report(.None, [Reading { name: "count", value: .Int32(i) }], 20)?
+        assert flow(mut e, mut h, 21) == 1
+    }
+    for connects in 1u64..600 {
+        e.lost(connects)
+        h.connected(e.will(30), 0)
+        e.listening = true
+        assert flow(mut e, mut h, 31) == 1
+    }
+    assert h.broken == ""
+}
+
+test "Sparkplug: old values, only while the births are out" {
+    let pair = started(.None, true)?
+    let e = pair.0.clone()
+    let h = pair.1.clone()
+    let old: Vec<Reading> = [Reading { name: "count", value: .Int32(1), timestamp: .Some(2) }, Reading { name: "count", value: .Int32(2), timestamp: .Some(3) }]
+    assert (try { let _ = e.history(.None, old, 5)?; false } catch { x => x == .NotLive })
+    let _ = flow(mut e, mut h, 12)
+    let m = e.history(.None, old, 5)?
+    e.count()
+    h.take(m.topic, m.payload, m.qos, m.retain)
+    e.report(.None, [Reading { name: "on", value: .Boolean(true) }], 20)?
+    assert flow(mut e, mut h, 21) == 1
+    assert h.history == 1 && believed(h.node, "count") == .Some(.Int32(0)) && h.broken == ""
+}
+
+test "Sparkplug: whatever happens, in any order, a host can follow" {
+    verify.property(seed: 43, trials: 250) { mut t => story(mut t) == "" }
+}
+
+/// A random life of one node, and what a host found wrong with it.
+fn story(mut t: std.Tape) -> str {
+    let with_host = t.bool()
+    let host: Option<str> = if with_host { .Some("scada") } else { .None }
+    let made: Option<(Edge, Host)> = try { .Some(started(host, t.bool())?) } catch { _ => .None }
+    let .Some(pair) = move made else { return "cannot start" }
+    let e = pair.0.clone()
+    let h = pair.1.clone()
+    let ids: [str; 2] = ["pump", "fan"]
+    // What the application last said, by owner and metric.
+    let truth: Map<str, i32> = Map.new()
+    let clock: u64 = 100
+    let connects: u64 = 0
+    for _ in 0..t.pick(400) + 20 {
+        clock = clock + 1
+        let id = ids[t.pick(2)]
+        match t.pick(12) {
+            0 | 1 | 2 | 3 => {
+                let n = t.pick(1000).to_i32()
+                let device: Option<str> = if t.bool() { .Some(id.clone()) } else { .None }
+                let key = device.clone() ?? ""
+                if report_error(mut e, device, [Reading { name: "count", value: .Int32(n) }]) is .None { truth.insert(key, n) }
+            },
+            4 => if (try { e.add_device(id, metrics(), clock)?; true } catch { _ => false }) { truth.insert(id.clone(), 0) },
+            5 => { let _ = truth.remove(id); try { e.remove_device(id)? } catch { _ => () } },
+            6 => { let _ = e.hear(command("spBv1.0/plant/NCMD/line 1", [wanted("Node Control/Rebirth", .Boolean(true))])); () },
+            7 => if with_host { let _ = e.hear(state(t.bool(), clock)); () },
+            8 => if t.pick(3) == 0 || e.hang_up {
+                connects = connects + 1
+                e.lost(connects)
+                h.connected(e.will(clock), 0)
+            },
+            9 => { e.listening = true },
+            _ => for _ in 0..t.pick(4) {
+                if e.step() is .Some(s) {
+                    let m = e.message(s, clock)
+                    h.take(m.topic, m.payload, m.qos, m.retain)
+                    e.sent(s)
+                }
+            },
+        }
+    }
+    // Let it settle: then the host believes what the application said.
+    if e.hang_up { e.lost(connects + 1); h.connected(e.will(clock), 0) }
+    e.listening = true
+    if with_host { let _ = e.hear(state(true, clock + 1)) }
+    let _ = flow(mut e, mut h, clock + 2)
+    h.expect(believed(h.node, "count") == .Some(.Int32(truth.lookup("") ?? 0)), "a stale value of the node")
+    for id in ids {
+        let at = h.party(id)
+        let alive = at is .Some(i) && h.devices[i].alive
+        h.expect(alive == truth.lookup(id).is_some(), "$id alive: $alive")
+        if at is .Some(i) && alive { h.expect(believed(h.devices[i].metrics, "count") == .Some(.Int32(truth.lookup(id) ?? 0)), "a stale value of $id") }
+    }
+    h.broken.clone()
+}
+
+/// The node on the simulated network. The host sees what the server got: on a cut connection that is
+/// the beginning of what was sent, and then the will.
+struct Watch { host: Host, read: u64, wills: u64 }
+
+fn Watch.look(mut w: Watch, v: skeyti.tests.Server) {
+    while w.wills < v.wills.len() && w.read == v.heard_before[w.wills] {
+        w.host.connected(v.wills[w.wills], 5)
+        w.wills = w.wills + 1
+    }
+    while w.read < v.heard.len() {
+        let m = v.heard[w.read].clone()
+        w.host.take(m.topic, m.payload, 0, m.retain)
+        w.read = w.read + 1
+        while w.wills < v.wills.len() && w.read == v.heard_before[w.wills] {
+            w.host.connected(v.wills[w.wills], 5)
+            w.wills = w.wills + 1
+        }
+    }
+}
+
+/// Runs a node for a while, with values, rebirths, devices, cuts and a host that comes and goes.
+/// Then lets it settle and compares.
+fn shift(seed: u64, faults: std.sim.NetFaults, v5: bool, with_host: bool) -> str
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    fails { EdgeError, skeyti.EncodeError, skeyti.RestoreError, std.os.Errno, std.sys.IoError }
+{
+    std.sim.Env.seed(seed)
+    let v = skeyti.tests.Server.start()?
+    v.listens = true
+    if v5 { v.speak5([]) }
+    let host: Option<str> = if with_host { .Some("scada") } else { .None }
+    let n = EdgeNode.new(std.sys.SocketAddr.localhost(skeyti.tests.PORT), options(host, seed % 2 == 0, v5), metrics())?
+    errdefer { n.close() }
+    n.add_device("pump", metrics())?
+    std.sim.Env.set_net_faults(faults)
+    let w = Watch { host: Host.new(), read: 0, wills: 0 }
+    let rng = std.rand.seeded(seed)
+    let last: i32 = 0
+    let born: u64 = 0
+    let offline: u64 = 0
+    let online = false
+    let at: u64 = 1000
+    let subscribed: u64 = 0
+    for turn in 0u64..5000 {
+        if turn == 4000 { std.sim.Env.set_net_faults(std.sim.NetFaults.none()); std.sim.Env.heal_all() }
+        let calm = turn >= 4000
+        if turn % 7 == 0 && turn < 4500 {
+            last = turn.to_i32()
+            n.report(.None, [Reading { name: "count", value: .Int32(last) }])?
+            n.report(.Some("pump"), [Reading { name: "level", value: .Double(last.to_f64()) }])?
+        }
+        if !calm && rng.below(400) == 0 { v.hang_up() }
+        if !calm && v.conn.is_some() && rng.below(200) == 0 { v.say(.Publish(ncmd())) }
+        // The state is retained: every subscription gets it, and every change.
+        if with_host && v.subscribes > subscribed { subscribed = v.subscribes; v.say(.Publish(state_packet(online, at))) }
+        if with_host && ((!calm && rng.below(300) == 0) || (turn == 4000 && !online)) {
+            online = !online
+            at = at + 1
+            if v.conn.is_some() { v.say(.Publish(state_packet(online, at))) }
+        }
+        v.serve()
+        w.look(v)
+        match n.next(10 * skeyti.tests.MS) {
+            .Some(.Born) => { born = born + 1 },
+            .Some(.Offline(_)) => { offline = offline + 1 },
+            .Some(.CannotListen) => w.host.expect(false, "cannot listen"),
+            .Some(.CannotSend { .. }) => w.host.expect(false, "cannot send"),
+            _ => (),
+        }
+    }
+    if born < 2 || offline == 0 { w.host.expect(false, "born $born times, offline $offline times: this tested nothing") }
+    w.host.expect(n.is_live(), "not live at the end")
+    w.host.expect(believed(w.host.node, "count") == .Some(.Int32(last)), "a stale value of the node")
+    w.host.expect(w.host.party("pump").is_some() && believed(w.host.devices[0].metrics, "level") == .Some(.Double(last.to_f64())), "a stale value of the device")
+    let deaths = w.host.deaths
+    n.close()
+    v.serve()
+    v.serve()
+    w.look(v)
+    w.host.expect(w.host.deaths == deaths + 1 && !w.host.alive, "no NDEATH at the end")
+    let bye: Option<skeyti.Packet> = if v.farewells.is_empty() { .None } else { .Some(v.farewells[v.farewells.len() - 1].clone()) }
+    w.host.expect(if v5 { bye == .Some(.DisconnectWith(skeyti.Reason { code: 4 })) } else { bye == .Some(.Disconnect) }, "how it left")
+    v.stop()
+    w.host.broken.clone()
+}
+
+fn ncmd() -> skeyti.Publish {
+    let m = command("spBv1.0/plant/NCMD/line 1", [wanted("Node Control/Rebirth", .Boolean(true))])
+    skeyti.Publish { topic: m.topic.clone(), payload: m.payload.clone() }
+}
+
+fn state_packet(online: bool, at: u64) -> skeyti.Publish {
+    let m = state(online, at)
+    skeyti.Publish { topic: m.topic.clone(), payload: m.payload.clone(), retain: true }
+}
+
+test "Sparkplug: cuts, resets, rebirths and a host that comes and goes" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+        let faults = std.sim.NetFaults { short_io: true, reset_one_in: 400, base_delay_ns: 2 * skeyti.tests.MS, max_jitter_ns: 30 * skeyti.tests.MS }
+        assert shift(seed, faults, false, false)? == ""
+        assert shift(seed, faults, true, false)? == ""
+        assert shift(seed, faults, false, true)? == ""
+        assert shift(seed, faults, true, true)? == ""
+    }
+}
+
+test "Sparkplug: a message the server does not take" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+        let v = skeyti.tests.Server.start()?
+        v.listens = true
+        v.speak5([.MaximumPacketSize(400)])
+        let n = EdgeNode.new(std.sys.SocketAddr.localhost(skeyti.tests.PORT), options(.None, false, true), [Metric { name: "note", value: .String("") }])?
+        errdefer { n.close() }
+        n.add_device("big", [Metric { name: "text", value: .String("x".repeat(500)) }])?
+        n.add_device("small", metrics())?
+        let got: Vec<EdgeEvent> = []
+        for _ in 0..200 {
+            v.serve()
+            if n.next(10 * skeyti.tests.MS) is .Some(e) { got.push(e) }
+        }
+        assert got == [EdgeEvent.CannotSend { what: .DeviceBirth, error: .Refused(skeyti.Reason { code: 0x95 }) }, EdgeEvent.Born]
+        let w = Watch { host: Host.new(), read: 0, wills: 0 }
+        w.look(v)
+        assert w.host.broken == "" && w.host.devices.len() == 1 && w.host.devices[0].id == "small"
+        n.close()
+        v.stop()
+    }
+}

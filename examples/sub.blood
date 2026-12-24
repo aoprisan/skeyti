@@ -4,11 +4,11 @@
 /// default, means never). Reconnects by itself and subscribes again when the server forgot it.
 namespace examples.sub_cli
 
-fn subscribe(at: std.sys.SocketAddr, filter: str, qos: skeyti.Qos, count: u64) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
+fn subscribe(to: examples.Target, filter: str, qos: skeyti.Qos, count: u64) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
 {
-    let c = examples.connect(at, "", true)?
+    let c = examples.connect(to, "", true)?
     let seen: u64 = 0
     let status: u8 = 0
     loop {
@@ -22,7 +22,7 @@ fn subscribe(at: std.sys.SocketAddr, filter: str, qos: skeyti.Qos, count: u64) -
                 if why is .Some(e) { examples.complain("sub: $e"); status = 1; break }
             },
             .Some(.Subscribed { grants, .. }) => {
-                if grants[0] is .Failed { examples.complain("sub: the server refused the filter"); status = 1; break }
+                if !(grants[0] is .Granted(_)) { examples.complain("sub: the server refused the filter"); status = 1; break }
                 examples.complain("sub: subscribed")
             },
             .Some(.Received { message, .. }) => {
@@ -39,14 +39,14 @@ fn subscribe(at: std.sys.SocketAddr, filter: str, qos: skeyti.Qos, count: u64) -
     status
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, skeyti.Store } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store } {
     let a = std.os.args()
     if a.len() >= 2 && a.len() <= 4 {
         let level = if a.len() > 2 { a[2].clone() } else { "0" }
         let count: Option<u64> = if a.len() > 3 { try { .Some(std.num.parse_u64(a[3])?) } catch { _ => .None } } else { .Some(0) }
-        if examples.address(a[0]) is .Some(at) && examples.qos(level) is .Some(qos) && count is .Some(n) {
+        if examples.target(a[0]) is .Some(to) && examples.qos(level) is .Some(qos) && count is .Some(n) {
             return try {
-                subscribe(at, a[1], qos, n)?
+                subscribe(to, a[1], qos, n)?
             } catch {
                 std.sys.IoError { kind, .. } => { examples.complain("sub: ${kind.message()}"); 1 },
                 skeyti.RestoreError.Damaged | skeyti.RestoreError.OtherClient | skeyti.RestoreError.OtherVersion { .. } => { examples.complain("sub: the saved session cannot be used"); 1 },
@@ -54,6 +54,6 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.En
             }
         }
     }
-    examples.complain("usage: sub ADDRESS FILTER [QOS] [COUNT]   (ADDRESS like 127.0.0.1:1883, QOS 0, 1 or 2)")
+    examples.complain("usage: sub ADDRESS FILTER [QOS] [COUNT]   (ADDRESS like 127.0.0.1:1883 or ws://127.0.0.1:8080/mqtt, with 5: in front for MQTT 5, QOS 0, 1 or 2)")
     2
 }

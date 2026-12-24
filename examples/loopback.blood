@@ -2,8 +2,10 @@
 ///
 /// The interop check. Subscribes to its own topic with a persistent session, publishes COUNT numbered
 /// messages at QoS 1 and 2 in turn, and exits 0 when every one was acknowledged and came back: QoS 2
-/// exactly once, QoS 1 at least once. Every tenth payload is 20 kB. The connection may be cut at any time,
-/// as `interop/run.sh` does.
+/// exactly once, QoS 1 at least once, unless the outcome was `Unknown`, when it may not come back. Exits 3 when the
+/// only thing wrong is that QoS 2 messages came twice, and names the client and how many. Every tenth payload is 20 kB. The connection may be cut at any time,
+/// as `interop/run.sh` does. The messages take turns on five topics; over MQTT 5 up to three of them go as
+/// aliases each way, and every message has to name the subscription it came for.
 namespace examples.loopback_cli
 
 fn payload(n: u64) -> Vec<u8> {
@@ -12,15 +14,35 @@ fn payload(n: u64) -> Vec<u8> {
     b
 }
 
-fn check(at: std.sys.SocketAddr, count: u64) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
+/// What travels with message `n` over MQTT 5.
+fn marks(n: u64) -> Vec<skeyti.Property> { [.CorrelationData(payload(n % 10 + 1)), .User { name: "n", value: "$n" }] }
+
+const SUBSCRIPTION: u32 = 300
+
+fn is_marked(m: skeyti.Message, n: u64) -> bool {
+    let rest = m.properties.clone()
+    // mochi-mqtt gives every message a day to live.
+    rest.retain { p => !(p is .SubscriptionId(_) || p is .MessageExpiry(_)) }
+    m.subscriptions() == [SUBSCRIPTION] && rest == marks(n)
+}
+
+fn topic(name: str, n: u64) -> str { "skeyti/$name/${n % 5}" }
+
+fn check(to: examples.Target, count: u64) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
 {
-    let topic = "skeyti/loopback"
-    let connect = skeyti.Connect { client_id: "skeyti-loopback", clean_session: false, keep_alive: 5 }
+    // A session of its own for every run. Without a store, a second run in the session of the first would
+    // get what that one left unfinished (ADR 0003), under the same numbers.
+    let name = "loopback-${std.sys.Clock.now()}"
+    let connect = skeyti.Connect { client_id: name.clone(), clean_session: false, keep_alive: 5, version: to.version }
     let backoff = skeyti.Backoff { first: skeyti.SECOND / 50, max: skeyti.SECOND / 5 }
-    let c = skeyti.Client.new(at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect }, backoff })?
+    let c = skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: to.aliases(), aliases_out: to.aliases() }, backoff, websocket: to.websocket()? })?
     let received: Vec<u64> = Vec.filled(count, 0u64)
+    // By number, and the tickets in the same order.
+    let tickets: Vec<skeyti.Ticket> = []
+    let lost: Vec<bool> = Vec.filled(count, false)
+    // Neither come back nor ended as Unknown.
     let missing = count
     let sent: u64 = 0
     let acknowledged: u64 = 0
@@ -31,30 +53,40 @@ fn check(at: std.sys.SocketAddr, count: u64) -> u8
     while std.sys.Clock.now() < end && !c.is_stopped() && (sent < count || c.unfinished() > 0 || missing > 0) {
         // A few at a time, so that cuts fall between and inside handshakes.
         while ready && sent < count && c.unfinished() < 30 {
-            let m = skeyti.Message { topic: topic.clone(), payload: payload(sent), qos: if sent % 2 == 0 { 1 } else { 2 } }
-            let ok = try { let _ = c.publish(m)?; true } catch { _ => false }
+            let m = skeyti.Message { topic: topic(name, sent), payload: payload(sent), qos: if sent % 2 == 0 { 1 } else { 2 } }
+            if to.version is .V5 { m.properties = marks(sent) }
+            let ok = try { tickets.push(c.publish(m)?); true } catch { _ => false }
             if !ok { break }
             sent = sent + 1
         }
         match move c.next(skeyti.SECOND / 10) {
             .Some(.Connected(_)) => if !ready {
-                try { let _ = c.subscribe([skeyti.Subscription { filter: topic.clone(), qos: 2 }])?; () } catch { _ => () }
+                let all: Vec<skeyti.Subscription> = [skeyti.Subscription { filter: "skeyti/$name/+", qos: 2 }]
+                try {
+                    let _ = if to.version is .V5 { c.subscribe_as(all, SUBSCRIPTION)? } else { c.subscribe(all)? }
+                    ()
+                } catch { _ => () }
             },
             .Some(.Subscribed { .. }) => { ready = true },
             .Some(.Disconnected(_)) => { drops = drops + 1 },
-            .Some(.Published { outcome, .. }) => match outcome {
-                .Acknowledged => { acknowledged = acknowledged + 1 },
-                _ => { unknown = unknown + 1 },
+            .Some(.Published { ticket, outcome }) => if outcome is .Acknowledged { acknowledged = acknowledged + 1 } else {
+                unknown = unknown + 1
+                for n in 0..tickets.len() {
+                    if tickets[n] == ticket {
+                        lost[n] = true
+                        if received[n] == 0 { missing = missing - 1 }
+                    }
+                }
             },
             .Some(.Received { message, .. }) => {
                 let r = std.bytes.Reader.new(message.payload)
                 let n = r.u64_be() ?? count
-                if n >= count || message.payload != payload(n) {
-                    examples.complain("loopback: a payload came back changed")
+                if n >= count || message.topic != topic(name, n) || message.payload != payload(n) || (to.version is .V5 && !is_marked(message, n)) {
+                    examples.complain("loopback: a message came back changed")
                     let _ = c.close()
                     return 1
                 }
-                if received[n] == 0 { missing = missing - 1 }
+                if received[n] == 0 && !lost[n] { missing = missing - 1 }
                 received[n] = received[n] + 1
             },
             _ => (),
@@ -64,16 +96,20 @@ fn check(at: std.sys.SocketAddr, count: u64) -> u8
     for n in 0..count { if n % 2 == 1 && received[n] > 1 { twice = twice + 1 } }
     let _ = c.close()
     examples.say("loopback: $count sent, $acknowledged acknowledged, $unknown unknown, $missing missing, $twice at QoS 2 received twice, $drops connections lost")
-    // A cut between CONNECT and CONNACK makes a QoS 2 outcome Unknown (ADR 0004). It may not be missing.
-    if acknowledged + unknown == count && missing == 0 && twice == 0 { 0 } else { 1 }
+    // A cut between CONNECT and CONNACK makes a QoS 2 outcome Unknown (ADR 0004). Such a message may never
+    // have left this machine, so it need not come back. If it does, once is still the limit.
+    if acknowledged + unknown != count || missing > 0 { return 1 }
+    if twice == 0 { return 0 }
+    examples.say("twice $name $twice")
+    3
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, skeyti.Store } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store } {
     let a = std.os.args()
     if a.len() == 2 {
         let count: u64 = try { std.num.parse_u64(a[1])? } catch { _ => 0 }
-        if examples.address(a[0]) is .Some(at) && count > 0 {
-            return try { check(at, count)? } catch {
+        if examples.target(a[0]) is .Some(to) && count > 0 {
+            return try { check(to, count)? } catch {
                 std.sys.IoError { kind, .. } => { examples.complain("loopback: ${kind.message()}"); 1 },
                 skeyti.RestoreError.Damaged | skeyti.RestoreError.OtherClient | skeyti.RestoreError.OtherVersion { .. } => { examples.complain("loopback: the saved session cannot be used"); 1 },
                 _ => { examples.complain("loopback: these options cannot be sent"); 1 },

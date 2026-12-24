@@ -21,3 +21,11 @@ lint:
 # Against a local Mosquitto on 127.0.0.1
 interop:
     interop/run.sh
+
+# Against a mochi-mqtt broker built here, which sends topic aliases; needs go
+interop-mochi:
+    interop/mochi.sh
+
+# The Sparkplug edge node and host; needs `pip install paho-mqtt pysparkplug`
+interop-sparkplug:
+    interop/sparkplug.sh

@@ -6,7 +6,10 @@
 /// everything before it ends the file.
 namespace skeyti
 
-priv const SAVED_VERSION: u8 = 1
+priv const SAVED_VERSION: u8 = 2
+
+/// The form before MQTT 5: messages without properties, and no refused outcomes. Still read.
+priv const FIRST_VERSION: u8 = 1
 
 /// Why saved bytes cannot be used.
 @derive(Copy, Eq, Show)
@@ -17,6 +20,8 @@ pub enum RestoreError {
     OtherVersion { found: u8 },
     /// Saved under another client identifier.
     OtherClient,
+    /// Holds publishes with properties, which only MQTT 5 can send, and MQTT 3.1.1 was asked for.
+    NeedsMqtt5,
 }
 
 /// Whether `e` has to outlive the process: a message the server was told we have, or an outcome.
@@ -37,6 +42,8 @@ priv fn put_message(mut out: Vec<u8>, m: Message) {
     put_text(mut out, m.topic)
     out.push_u32_be(m.payload.len().to_u32())
     out.push_bytes(m.payload)
+    // They were checked when the message was taken in, or came from the decoder.
+    put_properties(mut out, 3, m.properties) ?? ()
 }
 
 /// Everything a later process needs to go on: unfinished publishes, the QoS 2 identifiers held, and
@@ -77,8 +84,9 @@ pub fn Session.save(s: Session) -> Vec<u8> {
         let .Some(e) = s.events.items.get(i) else { break }
         match e {
             .Published { ticket, outcome } => {
-                out.push(match outcome { .Acknowledged => 1, .Unknown => 2, .NotSent => 3 })
+                out.push(match outcome { .Acknowledged => 1, .Unknown => 2, .NotSent => 3, .Refused(_) => 4 })
                 out.push_u64_be(ticket.n)
+                if outcome is .Refused(reason) { out.push(reason.code) }
             },
             .Received { message, .. } => if message.qos > 0 {
                 out.push(0)
@@ -90,11 +98,6 @@ pub fn Session.save(s: Session) -> Vec<u8> {
     let sum = std.hash.crc32(out)
     out.push_u32_be(sum)
     out
-}
-
-priv fn get_u32(mut r: std.bytes.Reader) -> u32 fails { DecodeError } {
-    let .Some(n) = r.u32_be() else { fail DecodeError.Truncated }
-    n
 }
 
 priv fn get_bool(mut r: std.bytes.Reader) -> bool fails { DecodeError } {
@@ -109,7 +112,7 @@ priv fn get_ticket(mut r: std.bytes.Reader, next: u64) -> Ticket fails { DecodeE
 }
 
 /// A message at QoS 1 or 2: nothing else is ever saved.
-priv fn get_message(mut r: std.bytes.Reader) -> Message fails { DecodeError } {
+priv fn get_message(mut r: std.bytes.Reader, form: u8) -> Message fails { DecodeError } {
     let qos = get_qos(get_u8(mut r)?)?
     if qos == 0 { fail DecodeError.BadQos }
     let retain = get_bool(mut r)?
@@ -117,11 +120,15 @@ priv fn get_message(mut r: std.bytes.Reader) -> Message fails { DecodeError } {
     let n = get_u32(mut r)?
     if topic.len() + 4 + n.to_u64() > MAX_REMAINING { fail DecodeError.BadLength }
     let .Some(b) = r.take(n.to_u64()) else { fail DecodeError.Truncated }
-    Message { topic, payload: b.to_vec(), qos, retain }
+    let payload = b.to_vec()
+    let properties: Vec<Property> = if form == FIRST_VERSION { [] } else { get_properties(mut r, 3)? }
+    // Never saved: it means nothing outside its connection.
+    if (properties.find_index { p => p is .TopicAlias(_) }).is_some() { fail DecodeError.BadLength }
+    Message { topic, payload, qos, retain, properties }
 }
 
 /// Reads the lists into `s`. No count is trusted: each item has to be there to be stored.
-priv fn read_lists(mut s: Session, mut r: std.bytes.Reader) fails { DecodeError } {
+priv fn read_lists(mut s: Session, mut r: std.bytes.Reader, form: u8) fails { DecodeError } {
     let .Some(next) = r.u64_be() else { fail DecodeError.Truncated }
     if next == 0 { fail DecodeError.BadLength }
     s.next_ticket = next
@@ -133,7 +140,7 @@ priv fn read_lists(mut s: Session, mut r: std.bytes.Reader) fails { DecodeError 
         let ticket = get_ticket(mut r, next)?
         let id = get_id(mut r)?
         let released = get_bool(mut r)?
-        let message = get_message(mut r)?
+        let message = get_message(mut r, form)?
         let used = s.outgoing.find_index { o => o.id == id }.is_some()
         if used || (released && message.qos != 2) { fail DecodeError.BadLength }
         s.outgoing.push(Outgoing { ticket, id, stage: if released { .Released } else { .Sent }, message })
@@ -141,7 +148,7 @@ priv fn read_lists(mut s: Session, mut r: std.bytes.Reader) fails { DecodeError 
     let waiting = get_u32(mut r)?
     for _ in 0..waiting {
         let ticket = get_ticket(mut r, next)?
-        s.queue.items.push_back(Queued { ticket, message: get_message(mut r)? })
+        s.queue.items.push_back(Queued { ticket, message: get_message(mut r, form)? })
     }
     let held = get_u32(mut r)?
     if held > 65535 { fail DecodeError.BadLength }
@@ -155,10 +162,16 @@ priv fn read_lists(mut s: Session, mut r: std.bytes.Reader) fails { DecodeError 
         let kind = get_u8(mut r)?
         if kind == 0 {
             // The last process may have shown it to the application and not lived to save that.
-            s.events.items.push_back(.Received { message: get_message(mut r)?, dup: true })
+            s.events.items.push_back(.Received { message: get_message(mut r, form)?, dup: true })
         } else {
-            let outcome: Outcome = match kind { 1 => .Acknowledged, 2 => .Unknown, 3 => .NotSent, _ => fail DecodeError.BadLength }
-            s.events.items.push_back(.Published { ticket: get_ticket(mut r, next)?, outcome })
+            let outcome: Outcome = match kind { 1 => .Acknowledged, 2 => .Unknown, 3 => .NotSent, 4 => .Refused(Reason { code: 0x80 }), _ => fail DecodeError.BadLength }
+            let ticket = get_ticket(mut r, next)?
+            if kind == 4 {
+                let reason = Reason { code: get_u8(mut r)? }
+                if form == FIRST_VERSION || !reason.is_failure() { fail DecodeError.BadLength }
+                outcome = .Refused(reason)
+            }
+            s.events.items.push_back(.Published { ticket, outcome })
             s.open = s.open + 1
         }
     }
@@ -176,7 +189,7 @@ pub fn Session.restore(move options: Options, saved: Vec<u8>) -> Session fails {
     let named = if r.take(6) is .Some(name) { name == std.bytes.of_str("SKEYTI").view_of() } else { false }
     if !named { fail RestoreError.Damaged }
     let version = r.u8() ?? 0
-    if version != SAVED_VERSION { fail RestoreError.OtherVersion { found: version } }
+    if version != SAVED_VERSION && version != FIRST_VERSION { fail RestoreError.OtherVersion { found: version } }
     let end = saved.len() - 4
     let tail = std.bytes.Reader.new(saved.view_of()[end..saved.len()])
     if tail.u32_be() != .Some(std.hash.crc32(saved.view_of()[0..end])) { fail RestoreError.Damaged }
@@ -188,10 +201,15 @@ pub fn Session.restore(move options: Options, saved: Vec<u8>) -> Session fails {
         if flags > 3 { fail DecodeError.BadLength }
         clean = clean || flags % 2 == 1
         s.in_doubt = flags >= 2
-        read_lists(mut s, mut body)?
+        read_lists(mut s, mut body, version)?
         id == s.options.connect.client_id
     } catch { _ => fail RestoreError.Damaged }
     if !same { fail RestoreError.OtherClient }
+    if s.options.connect.version is .V311 {
+        let needs = s.outgoing.find_index { o => !o.message.properties.is_empty() }.is_some()
+        for i in 0..s.queue.items.len() { if s.queue.items.get(i) is .Some(q) && !q.message.properties.is_empty() { needs = true } }
+        if needs { fail RestoreError.NeedsMqtt5 }
+    }
     if clean { end_session(mut s) }
     s
 }

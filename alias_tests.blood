@@ -1,0 +1,206 @@
+/// Topic aliases and subscription identifiers. Section numbers are those of the OASIS MQTT 5.0 standard.
+namespace skeyti.tests
+
+fn alias_options(aliases_in: u16, aliases_out: u16) -> skeyti.Options {
+    let o = options5(false, [])
+    o.aliases_in = aliases_in
+    o.aliases_out = aliases_out
+    o
+}
+
+/// What `p` says about its topic: the topic itself, and the alias or 0.
+fn naming(p: skeyti.Packet) -> (str, u16) {
+    let alias: u16 = 0
+    if p is .Publish(m) {
+        for x in m.properties { if x is .TopicAlias(a) { alias = a } }
+        return (m.topic.clone(), alias)
+    }
+    ("not a publish", 0)
+}
+
+fn namings(mut s: skeyti.Session) -> Vec<(str, u16)> {
+    let all: Vec<(str, u16)> = []
+    for p in sent(mut s) { all.push(naming(p)) }
+    all
+}
+
+/// Hands `s` a message as a server would name it.
+fn named(mut s: skeyti.Session, topic: str, alias: u16) -> Option<skeyti.Down> {
+    give(mut s, .Publish(skeyti.Publish { topic: topic.clone(), payload: [], properties: [.ContentType("x"), .TopicAlias(alias), .SubscriptionId(3)] }))
+}
+
+test "MQTT 5 3.3.2.3.4: the topic goes once, then its alias, and all over again on the next connection" {
+    let s = skeyti.Session.new(alias_options(0, 2))?
+    greet(mut s, false, [.TopicAliasMaximum(9)])
+    for topic in ["one/a", "two/b", "one/a", "three", "two/b", "abc"] { let _ = s.publish(msg(topic, 1))? }
+    // The third topic is one more than the caller wants, and the last is as short as an alias.
+    assert namings(mut s) == [("one/a", 1u16), ("two/b", 2), ("", 1), ("three", 0), ("", 2), ("abc", 0)]
+    s.disconnected(.ServerClosed)
+    greet(mut s, true, [.TopicAliasMaximum(1)])
+    // Sent again, now to a server that takes one.
+    assert namings(mut s) == [("one/a", 1u16), ("two/b", 0), ("", 1), ("three", 0), ("two/b", 0), ("abc", 0)]
+    s.disconnected(.ServerClosed)
+    greet(mut s, true, [])
+    assert namings(mut s) == [("one/a", 0u16), ("two/b", 0), ("one/a", 0), ("three", 0), ("two/b", 0), ("abc", 0)]
+}
+
+test "MQTT 5 3.1.2.11.4: an alias does not push a packet over the server's limit" {
+    let s = skeyti.Session.new(alias_options(0, 5))?
+    // "topic" and nothing else is 10 bytes, and 13 with an alias.
+    greet(mut s, false, [.TopicAliasMaximum(5), .MaximumPacketSize(12)])
+    let _ = s.publish(msg("topic", 0))?
+    let out = sent(mut s)
+    assert wire5(out[0]).len() <= 12 && naming(out[0]) == ("topic", 0u16)
+}
+
+test "MQTT 5 3.1.2.11.5: the server's aliases become topics" {
+    let s = skeyti.Session.new(alias_options(2, 0))?
+    s.connected(0)
+    let first = sent(mut s)
+    assert first[0] is .Connect(c) && c.properties.contains(.TopicAliasMaximum(2))
+    let _ = give(mut s, welcome(false, []))
+    let _ = events(mut s)
+    assert named(mut s, "b/b", 2) == .None && named(mut s, "", 2) == .None
+    assert named(mut s, "c/c", 2) == .None && named(mut s, "", 2) == .None
+    let topics: Vec<str> = []
+    for e in events(mut s) {
+        if e is .Received { message, .. } {
+            topics.push(message.topic.clone())
+            assert message.properties == [skeyti.Property.ContentType("x"), .SubscriptionId(3)] && message.subscriptions() == [3u32]
+        }
+    }
+    assert topics == ["b/b", "b/b", "c/c", "c/c"]
+    // 1 was never set, 3 is over the limit.
+    assert named(mut s, "", 1) == .Some(.Protocol(.TopicAlias))
+    assert named(mut s, "d", 3) == .Some(.Protocol(.TopicAlias))
+    // Nothing is left of them on the next connection.
+    s.disconnected(.ServerClosed)
+    greet(mut s, true, [])
+    assert named(mut s, "", 2) == .Some(.Protocol(.TopicAlias))
+}
+
+test "MQTT 5: a message that is dropped as a duplicate still sets its alias" {
+    let s = skeyti.Session.new(alias_options(1, 0))?
+    greet(mut s, false, [])
+    let _ = events(mut s)
+    let p = skeyti.Publish { topic: "a/b", payload: [], delivery: .ExactlyOnce { id: 1, dup: false } }
+    assert give(mut s, .Publish(p.clone())) == .None
+    p.delivery = .ExactlyOnce { id: 1, dup: true }
+    p.properties = [.TopicAlias(1)]
+    assert give(mut s, .Publish(p)) == .None && events(mut s).len() == 1
+    assert named(mut s, "", 1) == .None
+    let got = events(mut s)
+    assert got[0] is .Received { message, .. } && message.topic == "a/b"
+}
+
+test "MQTT 5 3.8.2.1.2: a subscription with an identifier" {
+    let s = online5([])?
+    let f = skeyti.Subscription { filter: "a/#", qos: 1 }
+    let ticket = s.subscribe_as([f.clone()], 7)?
+    assert sent(mut s) == [skeyti.Packet.SubscribeWith { id: 1, filters: [f.clone()], properties: [.SubscriptionId(7)] }]
+    assert give(mut s, .SubAck { id: 1, grants: [.Granted(1)] }) == .None
+    assert events(mut s) == [skeyti.Event.Subscribed { ticket, grants: [.Granted(1)] }]
+    // A message that two subscriptions asked for (3.3.4).
+    let _ = give(mut s, .Publish(skeyti.Publish { topic: "a/b", payload: [], properties: [.SubscriptionId(7), .SubscriptionId(9)] }))
+    let got = events(mut s)
+    assert got[0] is .Received { message, .. } && message.subscriptions() == [7u32, 9]
+    // The other limits hold here too.
+    let few = online5([.SubscriptionIdsAvailable(false)])?
+    assert wrong_id(mut few, 7) == .Some(.Refused(reason(0xA1)))
+    let plain = online5([.WildcardsAvailable(false)])?
+    assert wrong_id(mut plain, 7) == .Some(.Refused(reason(0xA2)))
+    assert wrong_id(mut s, 0) == .Some(.Invalid(.BadProperty(0x0B)))
+    let old = online(false)?
+    assert wrong_id(mut old, 7) == .Some(.Invalid(.NotInVersion))
+}
+
+fn wrong_id(mut s: skeyti.Session, id: u32) -> Option<skeyti.RequestError> {
+    try { let _ = s.subscribe_as([skeyti.Subscription { filter: "a/#", qos: 1 }], id)?; .None } catch { e => .Some(e) }
+}
+
+test "MQTT 3.1.1 has no aliases" {
+    for n in [1u16, 2] {
+        let o = options(true)
+        if n == 1 { o.aliases_in = 5 } else { o.aliases_out = 5 }
+        let e: Option<skeyti.EncodeError> = try { let _ = skeyti.Session.new(o)?; .None } catch { e => .Some(e) }
+        assert e == .Some(.NotInVersion)
+    }
+}
+
+/// A server that keeps strictly to the rules for aliases. The payload of every message is its topic.
+struct Strict { most: u16, room: u64, seen: Vec<str> }
+
+/// The topic of `p`, as the server understands it.
+fn Strict.reads(mut v: Strict, p: skeyti.Publish) -> Option<str> {
+    let (topic, alias) = naming(.Publish(p.clone()))
+    if alias == 0 { return if topic.is_empty() { .None } else { .Some(topic) } }
+    if alias > v.most { return .None }
+    let at = alias.to_u64() - 1
+    while v.seen.len() <= at { v.seen.push("") }
+    if !topic.is_empty() { v.seen[at] = topic }
+    if v.seen[at].is_empty() { .None } else { .Some(v.seen[at].clone()) }
+}
+
+fn some_topic(mut t: std.Tape) -> str { ["a", "ab/c", "long/topic/1", "long/topic/2", "long/topic/3", "x/y/z"][t.pick(6)].clone() }
+
+test "MQTT 5: with aliases both ways, every message keeps its topic" {
+    verify.property(seed: 51, trials: 1500) { mut t =>
+        let ours = t.pick(4).to_u16()
+        let s = try { skeyti.Session.new(alias_options(ours, t.pick(5).to_u16()))? } catch { _ => return false }
+        let v = Strict { most: 0, room: 0, seen: [] }
+        // The server's aliases, by number.
+        let set: Vec<str> = []
+        let next: u16 = 1
+        for step in 0..t.pick(60) + 1 {
+            match if step == 0 { 9 } else { t.pick(10) } {
+                9 => {
+                    s.disconnected(.ServerClosed)
+                    v = Strict { most: t.pick(5).to_u16(), room: if t.bool() { 1000 } else { 20 + t.pick(30) }, seen: [] }
+                    set.clear()
+                    s.connected(0)
+                    let _ = sent(mut s)
+                    let said: Vec<skeyti.Property> = [.MaximumPacketSize(v.room.to_u32()), .ReceiveMaximum((t.pick(4) + 1).to_u16())]
+                    if v.most > 0 { said.push(.TopicAliasMaximum(v.most)) }
+                    if give(mut s, welcome(t.pick(4) > 0, move said)) != .None { return false }
+                },
+                0 | 1 | 2 | 3 => {
+                    let topic = some_topic(mut t)
+                    let m = skeyti.Message { topic: topic.clone(), payload: std.bytes.of_str(topic), qos: gen_qos(mut t) }
+                    let _: Option<skeyti.Ticket> = try { .Some(s.publish(m)?) } catch { _ => .None }
+                },
+                4 => { let _ = give(mut s, .PubAck(gen_id_below(mut t, 30))); () },
+                _ => {
+                    // From the server: a topic, with an alias or not, or an alias alone.
+                    let m = skeyti.Publish { topic: some_topic(mut t), payload: [] }
+                    m.payload = std.bytes.of_str(m.topic)
+                    if t.bool() { m.delivery = .ExactlyOnce { id: skeyti.PacketId(next), dup: false }; next = next + 1 }
+                    if ours > 0 && t.bool() {
+                        let at = t.pick(ours.to_u64())
+                        while set.len() <= at { set.push("") }
+                        if set[at].is_empty() || t.bool() {
+                            set[at] = m.topic.clone()
+                        } else {
+                            m.payload = std.bytes.of_str(set[at])
+                            m.topic = ""
+                        }
+                        m.properties = [.TopicAlias((at + 1).to_u16())]
+                    }
+                    if give(mut s, .Publish(m)) != .None { return false }
+                },
+            }
+            for p in sent(mut s) {
+                if wire5(p).len() > v.room { return false }
+                if p is .Publish(m) {
+                    let read = v.reads(m)
+                    if !(read is .Some(topic) && std.bytes.of_str(topic) == m.payload) { return false }
+                }
+            }
+            for e in events(mut s) {
+                if e is .Received { message, .. } && (std.bytes.of_str(message.topic) != message.payload || !message.properties.is_empty()) { return false }
+            }
+        }
+        true
+    }
+}
+
+fn gen_id_below(mut t: std.Tape, n: u64) -> skeyti.PacketId { skeyti.PacketId((t.pick(n) + 1).to_u16()) }
