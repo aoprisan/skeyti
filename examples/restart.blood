@@ -31,7 +31,7 @@ fn go_on(to: examples.Target, count: u64, dir: str) -> u8
     let name = if to.version is .V5 { "skeyti-restart-5" } else { "skeyti-restart" }
     let connect = skeyti.Connect { client_id: name.clone(), clean_session: false, keep_alive: 5, version: to.version }
     let backoff = skeyti.Backoff { first: skeyti.SECOND / 100, max: skeyti.SECOND / 10 }
-    let c = skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect }, backoff })?
+    let c = skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: to.aliases(), aliases_out: to.aliases() }, backoff })?
     errdefer { let _ = c.close() }
     std.sys.Fs.write_all(log, "start $next\n")?
     // Published, and not known to be saved yet: number and ticket.

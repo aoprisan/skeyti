@@ -86,6 +86,7 @@ pub enum ConnAck {
 
 @derive(Eq, Hash)
 pub struct Publish {
+    /// Empty only in MQTT 5, where a `TopicAlias` can stand for it (3.3.2.3.4).
     pub topic: str,
     pub payload: Vec<u8>,
     pub delivery: Delivery = .AtMostOnce,
@@ -141,7 +142,9 @@ pub enum Packet {
     PingReq,
     PingResp,
     Disconnect,
-    // MQTT 5 only, where an answer says more than its 3.1.1 counterpart above can.
+    // MQTT 5 only, where a packet says more than its 3.1.1 counterpart above can.
+    /// SUBSCRIBE with properties, never with none.
+    SubscribeWith { id: PacketId, filters: Vec<Subscription>, properties: Vec<Property> },
     /// CONNACK that accepts.
     Welcome { session_present: bool, properties: Vec<Property> },
     /// PUBACK that refuses the message.
@@ -186,6 +189,7 @@ impl Show for Packet {
             .PubRel(id) => s.push("PubRel { $id }"),
             .PubComp(id) => s.push("PubComp { $id }"),
             .Subscribe { id, filters } => s.push("Subscribe { $id, $filters }"),
+            .SubscribeWith { id, filters, properties } => s.push("SubscribeWith { $id, $filters, $properties }"),
             .SubAck { id, grants } => s.push("SubAck { $id, $grants }"),
             .Unsubscribe { id, filters } => s.push("Unsubscribe { $id, $filters }"),
             .UnsubAck(id) => s.push("UnsubAck { $id }"),

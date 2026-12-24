@@ -31,13 +31,17 @@ The name: Icelandic for "message" or "telegram".
   kept alive between calls.
 - **WebSocket is `ws://` only.** There is no `wss://`, for the same reason as no TLS. The masks in a
   WebSocket hide nothing.
-- **MQTT 5 without topic aliases, enhanced authentication and subscription identifiers.** A `MessageExpiry`
+- **MQTT 5 without enhanced authentication.** A `MessageExpiry`
   does not count the time a message waited in the client's own queue.
 - **Sparkplug without DataSet, Template and property sets,** and with one server only.
   The official test kit was not run. Values that change while the node is offline are lost, except the last
   of each metric, unless you keep them yourself.
 - No name lookup: `Client.new` takes an IP address and a port.
-- Tested on Linux, against the simulated network and Mosquitto 2.0.18. No other server was tried.
+- Tested on Linux, against the simulated network and Mosquitto 2.0.18. mochi-mqtt 2.7.9 was tried with MQTT 5
+  and an uncut connection only. It answers QoS 1 publishes with a reason code that MQTT 5 does not allow there, and
+  this client hangs up on that; the test corrects it in the broker.
+- **Mosquitto 2.0.18 can itself send a QoS 2 message twice** when the connection drops twice in a row at a bad
+  moment. No client can tell. `interop/stepped_back.py` says how.
 
 ## Use
 
@@ -118,7 +122,12 @@ MQTT 3.1.1 stays the default. With `version: .V5`:
 - There is no falling back to 3.1.1 with a server that does not know MQTT 5: the client stops with
   `Refused(.ProtocolVersion)`.
 
-The decisions are in [ADR 0008](docs/adr/0008-mqtt-5.md).
+- `subscribe_as(filters, 7)` makes the server say with every message which subscription it came for:
+  `message.subscriptions()` then has 7 in it.
+- Long topics can go over the wire once and then as a number. Set `aliases_out` in `skeyti.Options` to how many
+  topics that is worth, and `aliases_in` to how many the server may shorten. Your code only ever sees topics.
+
+The decisions are in [ADR 0008](docs/adr/0008-mqtt-5.md) and [ADR 0011](docs/adr/0011-topic-aliases.md).
 
 ## Sparkplug
 
@@ -211,5 +220,6 @@ session code against a reference broker, crashes of the client included. The dec
 just setup     # install Blood 0.0.22
 just ci        # check and test
 just interop   # against a local Mosquitto on 127.0.0.1; needs mosquitto, its clients and python3
+just interop-mochi   # against a mochi-mqtt broker that it builds; needs go and python3
 just interop-sparkplug   # also needs paho-mqtt and pysparkplug for python3
 ```

@@ -69,6 +69,9 @@ test "MQTT 5 3.3, 3.4, 3.8, 3.14: the other shapes, byte by byte" {
     assert wire5(.PubAckFailed { id: 5, reason: skeyti.Reason { code: 0x87 } }) == [0x40u8, 3, 0, 5, 0x87]
     let s = skeyti.Subscription { filter: "f", qos: 2, no_local: true, as_published: true, retained: .Skip }
     assert wire5(.Subscribe { id: 5, filters: [s] }) == [0x82u8, 7, 0, 5, 0, 0, 1, 'f', 0x2E]
+    assert wire5(.SubscribeWith { id: 5, filters: [skeyti.Subscription { filter: "f", qos: 0 }], properties: [.SubscriptionId(200)] })
+        == [0x82u8, 10, 0, 5, 3, 0x0B, 0xC8, 0x01, 0, 1, 'f', 0]
+    assert wire5(.Publish(skeyti.Publish { topic: "", payload: [7], properties: [.TopicAlias(1)] })) == [0x30u8, 7, 0, 0, 3, 0x23, 0, 1, 7]
     assert wire5(.Disconnect) == [0xE0u8, 0]
 }
 
@@ -93,7 +96,7 @@ test "MQTT 5: answers say more or less, and mean the same" {
 }
 
 test "MQTT 5: what is malformed is named" {
-    let cases: [(Vec<u8>, skeyti.DecodeError); 20] = [
+    let cases: [(Vec<u8>, skeyti.DecodeError); 22] = [
         ([0xF0u8, 0], .BadType { kind: 15 }),                                   // AUTH, unasked for
         ([0x30u8, 5, 0, 1, 't', 1, 0x7F], .BadProperty { id: 0x7F }),           // unknown
         ([0x30u8, 9, 0, 1, 't', 5, 0x11, 0, 0, 0, 1], .BadProperty { id: 0x11 }),   // belongs elsewhere
@@ -101,7 +104,9 @@ test "MQTT 5: what is malformed is named" {
         ([0x30u8, 6, 0, 1, 't', 2, 1, 2], .BadProperty { id: 1 }),              // neither 0 nor 1
         ([0x30u8, 7, 0, 1, 't', 3, 0x23, 0, 0], .BadProperty { id: 0x23 }),     // topic alias 0
         ([0x30u8, 6, 0, 1, 't', 2, 0x0B, 0], .BadProperty { id: 0x0B }),
-        ([0x30u8, 6, 0, 0, 3, 0x23, 0, 1], .BadTopic),                          // an alias alone
+        ([0x30u8, 3, 0, 0, 0], .BadTopic),                                      // neither topic nor alias
+        ([0x30u8, 8, 0, 2, 'a', '#', 3, 0x23, 0, 1], .BadTopic),
+        ([0x82u8, 9, 0, 1, 2, 0x0B, 0, 0, 1, 'a', 0], .BadProperty { id: 0x0B }),
         ([0x30u8, 4, 0, 1, 't', 9], .Truncated),                                // longer than the packet
         ([0x30u8, 5, 0, 1, 't', 0x80, 0], .BadLength),                          // not the shortest form
         ([0x30u8, 3, 0, 1, 't'], .Truncated),                                   // no property length
@@ -130,6 +135,15 @@ test "MQTT 5: what may not be sent is refused" {
     assert unencodable5(.Publish(p.clone())) == .Some(.InvalidTopic)
     p.properties = [.TopicAlias(0)]
     assert unencodable5(.Publish(p.clone())) == .Some(.BadProperty { id: 0x23 })
+    p.properties = [.TopicAlias(1)]
+    p.topic = "a/+"
+    assert unencodable5(.Publish(p.clone())) == .Some(.InvalidTopic)
+    p.properties = []
+    p.topic = ""
+    assert unencodable5(.Publish(p.clone())) == .Some(.InvalidTopic)
+    let f = skeyti.Subscription { filter: "f", qos: 1 }
+    assert unencodable5(.SubscribeWith { id: 1, filters: [f.clone()], properties: [.SubscriptionId(268435456)] }) == .Some(.BadProperty { id: 0x0B })
+    assert unencodable5(.SubscribeWith { id: 1, filters: [f], properties: [.SubscriptionId(1), .SubscriptionId(2)] }) == .Some(.BadProperty { id: 0x0B })
     assert unencodable5(.ConnAck(.Accepted(true))) == .Some(.NotInVersion)
     assert unencodable5(.UnsubAck(1)) == .Some(.NotInVersion)
     assert unencodable5(.PubAckFailed { id: 1, reason: skeyti.Reason { code: 0 } }) == .Some(.BadReason { code: 0 })
@@ -141,7 +155,8 @@ test "MQTT 3.1.1 refuses everything it does not have" {
     let reason = skeyti.Reason { code: 0x87 }
     let c = options(true).connect
     c.properties = [.SessionExpiry(1)]
-    let packets: [skeyti.Packet; 9] = [
+    let packets: [skeyti.Packet; 10] = [
+        .SubscribeWith { id: 1, filters: [skeyti.Subscription { filter: "f", qos: 1 }], properties: [.SubscriptionId(1)] },
         .Connect(c),
         .Connect(skeyti.Connect { client_id: "c", version: .V5 }),
         .Publish(skeyti.Publish { topic: "t", payload: [], properties: [.MessageExpiry(1)] }),

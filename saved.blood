@@ -122,6 +122,8 @@ priv fn get_message(mut r: std.bytes.Reader, form: u8) -> Message fails { Decode
     let .Some(b) = r.take(n.to_u64()) else { fail DecodeError.Truncated }
     let payload = b.to_vec()
     let properties: Vec<Property> = if form == FIRST_VERSION { [] } else { get_properties(mut r, 3)? }
+    // Never saved: it means nothing outside its connection.
+    if (properties.find_index { p => p is .TopicAlias(_) }).is_some() { fail DecodeError.BadLength }
     Message { topic, payload, qos, retain, properties }
 }
 

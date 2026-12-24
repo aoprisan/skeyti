@@ -29,6 +29,12 @@ pub struct Options {
     /// Publishes the will also when the client leaves on purpose: at QoS 0, right before DISCONNECT.
     /// With MQTT 5 the server is asked to publish it as well (reason 0x04). Sparkplug wants both.
     pub will_on_leaving: bool = false,
+    /// MQTT 5 only: how many topic aliases the server may use, 0 for none (3.1.2.11.5). Each can make the
+    /// session keep a topic, of up to 65535 bytes, for as long as the connection lasts.
+    pub aliases_in: u16 = 0,
+    /// MQTT 5 only: how many topics may be sent as an alias, if the server allows as many. The first ones
+    /// published on a connection get them, so this pays off for a client with few topics that are long.
+    pub aliases_out: u16 = 0,
 }
 
 @derive(Eq, Hash)
@@ -37,8 +43,17 @@ pub struct Message {
     pub payload: Vec<u8>,
     pub qos: Qos = 0,
     pub retain: bool = false,
-    /// MQTT 5 only. A publish cannot have a `TopicAlias` or a `SubscriptionId`.
+    /// MQTT 5 only. A publish cannot have a `TopicAlias` or a `SubscriptionId`. A message from the server
+    /// can have the second, and never has the first: the session puts the topic in.
     pub properties: Vec<Property> = [],
+}
+
+/// The identifiers of the subscriptions that `m` came for, as given to `subscribe_as`. None of them is
+/// from a subscription made without one.
+pub fn Message.subscriptions(m: Message) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for p in m.properties { if p is .SubscriptionId(id) { all.push(id) } }
+    all
 }
 
 impl Show for Message {
@@ -174,7 +189,7 @@ pub enum ProtocolError {
     WrongAck { id: PacketId },
     /// A SUBACK, or in MQTT 5 an UNSUBACK, with fewer or more codes than filters asked for (3.8.4).
     WrongGrantCount { id: PacketId },
-    /// MQTT 5: a topic alias, though this client allows none (3.3.2.3.4).
+    /// MQTT 5: a topic alias over `aliases_in`, or one that no topic was given for (3.3.2.3.4).
     TopicAlias,
 }
 
@@ -210,6 +225,9 @@ priv struct Limits {
     packet: u64 = 268435460,
     wildcards: bool = true,
     shared: bool = true,
+    subscription_ids: bool = true,
+    /// Topic aliases this client uses. Without a word from the server there are none (3.2.2.3.8).
+    aliases: u16 = 0,
     keep_alive: u16,
 }
 
@@ -223,6 +241,8 @@ priv fn limits_of(keep_alive: u16, said: Vec<Property>) -> Limits {
             .MaximumPacketSize(bytes) => { l.packet = bytes.to_u64() },
             .WildcardsAvailable(yes) => { l.wildcards = yes },
             .SharedAvailable(yes) => { l.shared = yes },
+            .SubscriptionIdsAvailable(yes) => { l.subscription_ids = yes },
+            .TopicAliasMaximum(count) => { l.aliases = count },
             .ServerKeepAlive(seconds) => { l.keep_alive = seconds },
             _ => (),
         }
@@ -290,6 +310,10 @@ pub struct Session {
     /// What the last MQTT 5 CONNACK said, and what follows from it.
     priv said: Vec<Property>,
     priv limits: Limits,
+    /// The topics behind the server's aliases 1, 2, ... on this connection, empty where it set none, and
+    /// those behind ours. At most `options.aliases_in` and `limits.aliases`.
+    priv names_in: Vec<str>,
+    priv names_out: Vec<str>,
     /// Something `save` writes has changed since `mark_saved`.
     priv unsaved: bool,
 }
@@ -298,7 +322,7 @@ pub struct Session {
 priv fn unsupported(all: Vec<Property>) -> Option<EncodeError> {
     for p in all {
         match p {
-            // Aliases in either direction, enhanced authentication, and what only a server may send.
+            // Aliases have options of their own. The others: enhanced authentication, and what only a server may send.
             .TopicAlias(_) | .TopicAliasMaximum(_) | .AuthMethod(_) | .AuthData(_) | .SubscriptionId(_) => return .Some(.NotSupported(p.id())),
             _ => (),
         }
@@ -317,13 +341,15 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
         if !set { options.connect.properties.push(.SessionExpiry(4294967295)) }
     }
     if unsupported(options.connect.properties) is .Some(e) { fail e }
+    if options.connect.version is .V311 && (options.aliases_in > 0 || options.aliases_out > 0) { fail EncodeError.NotInVersion }
+    if options.aliases_in > 0 { options.connect.properties.push(.TopicAliasMaximum(options.aliases_in)) }
     let connect = Packet.Connect(options.connect.clone())
     let _ = checked_size(options.connect.version, connect)?
     let limits = Limits { keep_alive: options.connect.keep_alive }
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
         outgoing: [], queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
-        last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, unsaved: false,
+        last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, names_in: [], names_out: [], unsaved: false,
     }
 }
 
@@ -352,7 +378,31 @@ pub fn Session.take_packet(mut s: Session, now: u64) -> Option<Packet> {
     if s.outbox.is_empty() { return .None }
     if s.phase is .Connecting { since, asked: false } { s.phase = .Connecting { since, asked: true } }
     s.last_sent = now
-    s.outbox.pop()
+    if s.limits.aliases == 0 { return s.outbox.pop() }
+    let .Some(next) = s.outbox.pop() else { return .None }
+    match move next {
+        .Publish(p) => .Some(.Publish(s.shorten(move p))),
+        other => .Some(other),
+    }
+}
+
+/// `p` with an alias for its topic, if it is worth it. Only here, where packets leave in their final
+/// order: the server has to see the topic before the alias alone.
+priv fn Session.shorten(mut s: Session, move p: Publish) -> Publish {
+    // An alias takes three bytes itself.
+    if p.topic.len() <= 3 { return p }
+    if s.names_out.find_index({ t => t == p.topic }) is .Some(at) {
+        p.topic = ""
+        p.properties.push(.TopicAlias((at + 1).to_u16()))
+        return p
+    }
+    if s.names_out.len() >= s.limits.aliases.to_u64() { return p }
+    // The first time it makes the packet longer, by one more byte if the length of the properties grows.
+    let size = (body_size5(p) ?? MAX_REMAINING) + 4
+    if size > MAX_REMAINING || packet_size(size) > s.limits.packet { return p }
+    s.names_out.push(p.topic.clone())
+    p.properties.push(.TopicAlias(s.names_out.len().to_u16()))
+    p
 }
 
 /// Whether `take_event` has something to give.
@@ -460,12 +510,14 @@ priv fn Session.check_request(s: Session, p: Packet) fails { RequestError } {
     if s.requests.len() >= MAX_REQUESTS { fail RequestError.TooManyRequests }
     let size = try { checked_size(s.options.connect.version, p)? } catch { error => fail RequestError.Invalid { error } }
     if size > s.limits.packet { fail RequestError.Refused { reason: Reason { code: 0x95 } } }
-    if p is .Subscribe { filters, .. } {
-        for f in filters {
+    if p is .SubscribeWith { .. } && !s.limits.subscription_ids { fail RequestError.Refused { reason: Reason { code: 0xA1 } } }
+    match p {
+        .Subscribe { filters, .. } | .SubscribeWith { filters, .. } => for f in filters {
             let wild = f.filter.contains("+") || f.filter.contains("#")
             if wild && !s.limits.wildcards { fail RequestError.Refused { reason: Reason { code: 0xA2 } } }
             if f.filter.starts_with("$$share/") && !s.limits.shared { fail RequestError.Refused { reason: Reason { code: 0x9E } } }
-        }
+        },
+        _ => (),
     }
 }
 
@@ -474,9 +526,25 @@ pub fn Session.subscribe(mut s: Session, filters: Vec<Subscription>) -> Ticket f
     let probe = Packet.Subscribe { id: 1, filters: filters.clone() }
     s.check_request(probe)?
     let id = s.new_id()
-    let ticket = s.new_ticket()
-    s.requests.push(Request { ticket, id, asked: .Subscribe(filters.len()) })
     s.outbox.push(.Subscribe { id, filters: filters.clone() })
+    s.asked(id, .Subscribe(filters.len()))
+}
+
+/// MQTT 5 only: as `subscribe`, and the server puts `id` (1 to 268435455) into every message that comes
+/// for one of `filters`. See `Message.subscriptions`. Subscribing to a filter again replaces its `id`.
+pub fn Session.subscribe_as(mut s: Session, filters: Vec<Subscription>, id: u32) -> Ticket fails { RequestError } {
+    let properties: Vec<Property> = [.SubscriptionId(id)]
+    let probe = Packet.SubscribeWith { id: 1, filters: filters.clone(), properties: properties.clone() }
+    s.check_request(probe)?
+    let packet = s.new_id()
+    s.outbox.push(.SubscribeWith { id: packet, filters: filters.clone(), properties })
+    s.asked(packet, .Subscribe(filters.len()))
+}
+
+/// Waits for the answer to request `id`.
+priv fn Session.asked(mut s: Session, id: PacketId, asked: Asked) -> Ticket {
+    let ticket = s.new_ticket()
+    s.requests.push(Request { ticket, id, asked })
     ticket
 }
 
@@ -485,10 +553,8 @@ pub fn Session.unsubscribe(mut s: Session, filters: Vec<str>) -> Ticket fails { 
     let probe = Packet.Unsubscribe { id: 1, filters: filters.clone() }
     s.check_request(probe)?
     let id = s.new_id()
-    let ticket = s.new_ticket()
-    s.requests.push(Request { ticket, id, asked: .Unsubscribe(filters.len()) })
     s.outbox.push(.Unsubscribe { id, filters: filters.clone() })
-    ticket
+    s.asked(id, .Unsubscribe(filters.len()))
 }
 
 /// A new transport connection is open: CONNECT goes first (3.1), and nothing else until CONNACK.
@@ -584,6 +650,10 @@ priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<P
     if session_present && s.options.connect.clean_session { fail ProtocolError.UnexpectedSession }
     s.phase = .Online
     s.limits = limits_of(s.options.connect.keep_alive, said)
+    s.limits.aliases = std.num.min(s.limits.aliases, s.options.aliases_out)
+    // Both ends start afresh with every connection (3.3.2.3.4).
+    s.names_in.clear()
+    s.names_out.clear()
     s.said = move said
     s.events.push(.Connected(session_present))
     if s.has_exchanges() { s.unsaved = true }
@@ -662,7 +732,21 @@ priv fn Session.answered(mut s: Session, id: PacketId, answer: Answer) fails { P
 
 priv fn Session.delivered(mut s: Session, move p: Publish) fails { ProtocolError } {
     let Publish { topic, payload, delivery, retain, properties } = move p
-    if (properties.find_index { x => x is .TopicAlias(_) }).is_some() { fail ProtocolError.TopicAlias }
+    // Before anything else: an alias also counts when the message was seen before.
+    let alias: Option<u64> = .None
+    for x in properties { if x is .TopicAlias(a) { alias = .Some(a.to_u64()) } }
+    if alias is .Some(n) {
+        properties.retain { x => !(x is .TopicAlias(_)) }
+        if n == 0 || n > s.options.aliases_in.to_u64() { fail ProtocolError.TopicAlias }
+        if topic.is_empty() {
+            if n > s.names_in.len() { fail ProtocolError.TopicAlias }
+            topic = s.names_in[n - 1].clone()
+        } else {
+            while s.names_in.len() < n { s.names_in.push("") }
+            s.names_in[n - 1] = topic.clone()
+        }
+    }
+    if topic.is_empty() { fail ProtocolError.TopicAlias }
     if delivery.qos() > 0 { s.unsaved = true }
     let dup = match delivery {
         .AtMostOnce => false,
@@ -746,7 +830,7 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
         .SubAck { id, grants } => s.answered(id, .Grants(move grants))?,
         .UnsubAck(id) => s.answered(id, .Dropped)?,
         .PingResp => { s.ping_since = .None },
-        .Connect(_) | .ConnAck(_) | .Subscribe { .. } | .Unsubscribe { .. } | .PingReq | .Disconnect => fail ProtocolError.Unexpected,
+        .Connect(_) | .ConnAck(_) | .Subscribe { .. } | .SubscribeWith { .. } | .Unsubscribe { .. } | .PingReq | .Disconnect => fail ProtocolError.Unexpected,
         .Welcome { .. } | .DisconnectWith(_) => fail ProtocolError.Unexpected,
     }
 }

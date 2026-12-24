@@ -72,7 +72,7 @@ pub enum EncodeError {
     BadProperty { id: u8 },
     /// MQTT 5: a reason code that the packet may not carry.
     BadReason { code: u8 },
-    /// MQTT 5: a part of it that this client does not have: topic aliases, enhanced authentication.
+    /// MQTT 5: a part of it that this client does not have, such as enhanced authentication, or does by itself, such as topic aliases.
     NotSupported { id: u8 },
 }
 
@@ -183,7 +183,7 @@ priv fn body_size(p: Packet) -> u64 fails { EncodeError } {
             2 + grants.len()
         },
         .ConnAck(.Refused(.Code(_))) => fail EncodeError.NotInVersion,
-        .Welcome { .. } | .PubAckFailed { .. } | .PubRecFailed { .. } | .UnsubAckCodes { .. } | .DisconnectWith(_) => fail EncodeError.NotInVersion,
+        .SubscribeWith { .. } | .Welcome { .. } | .PubAckFailed { .. } | .PubRecFailed { .. } | .UnsubAckCodes { .. } | .DisconnectWith(_) => fail EncodeError.NotInVersion,
         .ConnAck(_) | .PubAck(_) | .PubRec(_) | .PubRel(_) | .PubComp(_) | .UnsubAck(_) => 2,
         .PingReq | .PingResp | .Disconnect => 0,
     }
@@ -310,7 +310,7 @@ pub fn encode(mut out: Vec<u8>, p: Packet) fails { EncodeError } {
         .PingReq => { out.push(0xC0); out.push(0) },
         .PingResp => { out.push(0xD0); out.push(0) },
         .Disconnect => { out.push(0xE0); out.push(0) },
-        .Welcome { .. } | .PubAckFailed { .. } | .PubRecFailed { .. } | .UnsubAckCodes { .. } | .DisconnectWith(_) => fail EncodeError.NotInVersion,
+        .SubscribeWith { .. } | .Welcome { .. } | .PubAckFailed { .. } | .PubRecFailed { .. } | .UnsubAckCodes { .. } | .DisconnectWith(_) => fail EncodeError.NotInVersion,
     }
 }
 

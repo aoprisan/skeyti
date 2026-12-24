@@ -157,6 +157,7 @@ fn gen_failure(mut t: std.Tape) -> skeyti.Reason { skeyti.Reason { code: (0x80 +
 fn gen_publish5(mut t: std.Tape) -> skeyti.Publish {
     let p = gen_publish(mut t)
     p.properties = gen_properties(mut t, [1u8, 2, 3, 8, 9, 0x0B, 0x23])
+    if t.pick(3) == 0 && (p.properties.find_index { x => x is .TopicAlias(_) }).is_some() { p.topic = "" }
     p
 }
 
@@ -193,7 +194,8 @@ fn gen_packet5(mut t: std.Tape) -> skeyti.Packet {
                 let retained: skeyti.Retained = match t.pick(3) { 0 => .Send, 1 => .SendIfNew, _ => .Skip }
                 filters.push(skeyti.Subscription { filter: gen_filter(mut t), qos: gen_qos(mut t), no_local: t.bool(), as_published: t.bool(), retained })
             }
-            .Subscribe { id: gen_id(mut t), filters }
+            let properties = gen_properties(mut t, [0x0Bu8])
+            if properties.is_empty() { .Subscribe { id: gen_id(mut t), filters } } else { .SubscribeWith { id: gen_id(mut t), filters, properties } }
         },
         8 | 9 => .Publish(gen_publish5(mut t)),
         _ => loop {

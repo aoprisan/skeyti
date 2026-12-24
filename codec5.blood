@@ -58,6 +58,13 @@ priv fn publish_size(version: Version, m: Message) -> u64 fails { EncodeError } 
     size + properties.len()
 }
 
+/// The remaining length of `p` in MQTT 5, without copying the payload.
+priv fn body_size5(p: Publish) -> u64 fails { EncodeError } {
+    let properties: Vec<u8> = []
+    put_properties(mut properties, 3, p.properties)?
+    p.topic.len() + 2 + (if p.delivery is .AtMostOnce { 0u64 } else { 2u64 }) + properties.len() + p.payload.len()
+}
+
 priv fn put_connect5(mut out: Vec<u8>, c: Connect) fails { EncodeError } {
     // The server would name the client itself. Coming back to a session needs a name we know.
     if c.client_id.is_empty() && !c.clean_session { fail EncodeError.NoClientId }
@@ -104,6 +111,21 @@ priv fn put_failure(mut out: Vec<u8>, id: PacketId, reason: Reason) fails { Enco
     out.push(reason.code)
 }
 
+priv fn put_subscribe5(mut out: Vec<u8>, id: PacketId, filters: Vec<Subscription>, properties: Vec<Property>) fails { EncodeError } {
+    if filters.is_empty() { fail EncodeError.NothingListed }
+    out.push_u16_be(id)
+    put_properties(mut out, 8, properties)?
+    for f in filters {
+        let _ = filter_size(f.filter)?
+        // Not together (3.8.3.1).
+        if f.no_local && f.filter.starts_with("$$share/") { fail EncodeError.InvalidFilter }
+        put_text(mut out, f.filter)
+        let qos: u8 = f.qos
+        let retained: u8 = match f.retained { .Send => 0, .SendIfNew => 16, .Skip => 32 }
+        out.push(qos + (if f.no_local { 4u8 } else { 0u8 }) + (if f.as_published { 8u8 } else { 0u8 }) + retained)
+    }
+}
+
 /// The first byte of `p` and everything after its length.
 priv fn body5(p: Packet) -> (u8, Vec<u8>) fails { EncodeError } {
     let b: Vec<u8> = []
@@ -126,7 +148,8 @@ priv fn body5(p: Packet) -> (u8, Vec<u8>) fails { EncodeError } {
             0x20
         },
         .Publish(m) => {
-            let _ = topic_size(m.topic)?
+            let named = m.properties.find_index { p => p is .TopicAlias(_) }.is_some()
+            if !(named && m.topic.is_empty()) { let _ = topic_size(m.topic)? }
             put_text(mut b, m.topic)
             let flags: u8 = match m.delivery {
                 .AtMostOnce => 0,
@@ -144,21 +167,8 @@ priv fn body5(p: Packet) -> (u8, Vec<u8>) fails { EncodeError } {
         .PubComp(id) => { b.push_u16_be(id); 0x70 },
         .PubAckFailed { id, reason } => { put_failure(mut b, id, reason)?; 0x40 },
         .PubRecFailed { id, reason } => { put_failure(mut b, id, reason)?; 0x50 },
-        .Subscribe { id, filters } => {
-            if filters.is_empty() { fail EncodeError.NothingListed }
-            b.push_u16_be(id)
-            b.push(0)
-            for f in filters {
-                let _ = filter_size(f.filter)?
-                // Not together (3.8.3.1).
-                if f.no_local && f.filter.starts_with("$$share/") { fail EncodeError.InvalidFilter }
-                put_text(mut b, f.filter)
-                let qos: u8 = f.qos
-                let retained: u8 = match f.retained { .Send => 0, .SendIfNew => 16, .Skip => 32 }
-                b.push(qos + (if f.no_local { 4u8 } else { 0u8 }) + (if f.as_published { 8u8 } else { 0u8 }) + retained)
-            }
-            0x82
-        },
+        .Subscribe { id, filters } => { put_subscribe5(mut b, id, filters, [])?; 0x82 },
+        .SubscribeWith { id, filters, properties } => { put_subscribe5(mut b, id, filters, properties)?; 0x82 },
         .SubAck { id, grants } => {
             if grants.is_empty() { fail EncodeError.NothingListed }
             b.push_u16_be(id)
@@ -284,8 +294,8 @@ priv fn get_publish5(mut r: std.bytes.Reader, first: u8) -> Publish fails { Deco
     let qos = first / 2 % 4
     if qos == 3 { fail DecodeError.BadQos }
     if qos == 0 && dup { fail DecodeError.DupOnQos0 }
-    // Only a topic alias could stand for a missing topic, and we never offer any (3.3.2.3.4).
-    let topic = get_topic(mut r)?
+    let topic = get_text(mut r)?
+    if !topic.is_empty() && !valid_topic(topic) { fail DecodeError.BadTopic }
     let delivery: Delivery = if qos == 0 {
         .AtMostOnce
     } else {
@@ -293,6 +303,8 @@ priv fn get_publish5(mut r: std.bytes.Reader, first: u8) -> Publish fails { Deco
         if qos == 1 { .AtLeastOnce { id, dup } } else { .ExactlyOnce { id, dup } }
     }
     let properties = get_properties(mut r, 3)?
+    // Only an alias can stand for a missing topic. Whether it does is for the session to say (3.3.2.3.4).
+    if topic.is_empty() && properties.find_index({ p => p is .TopicAlias(_) }).is_none() { fail DecodeError.BadTopic }
     let .Some(rest) = r.take(r.remaining()) else { fail DecodeError.Truncated }
     Publish { topic, payload: rest.to_vec(), delivery, retain: first & 1 != 0, properties }
 }
@@ -322,11 +334,11 @@ priv fn packet5(first: u8, body: [u8]) -> Packet fails { DecodeError } {
         4 | 5 | 6 | 7 => get_ack5(mut r, kind)?,
         8 => {
             let id = get_id(mut r)?
-            let _ = get_properties(mut r, 8)?
+            let properties = get_properties(mut r, 8)?
             let filters: Vec<Subscription> = []
             while r.remaining() > 0 { filters.push(get_subscription5(mut r)?) }
             if filters.is_empty() { fail DecodeError.EmptyList }
-            .Subscribe { id, filters }
+            if properties.is_empty() { .Subscribe { id, filters } } else { .SubscribeWith { id, filters, properties } }
         },
         9 => {
             let id = get_id(mut r)?

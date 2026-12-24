@@ -92,7 +92,7 @@ test "MQTT 5: properties travel both ways" {
     assert give(mut s, .Publish(skeyti.Publish { topic: "t", payload: [], properties: [.ContentType("x")] })) == .None
     let got = events(mut s)
     assert got[0] is .Received { message, .. } && message.properties == [skeyti.Property.ContentType("x")]
-    // No alias was allowed (3.3.2.3.4).
+    // No alias was allowed (3.1.2.11.5).
     assert give(mut s, .Publish(skeyti.Publish { topic: "t", payload: [], properties: [.TopicAlias(1)] })) == .Some(.Protocol(.TopicAlias))
 }
 

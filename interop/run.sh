@@ -90,7 +90,14 @@ until_in "$work/err" "QoS not supported"
 echo "interop: pub and sub over MQTT 5 against Mosquitto's clients, and a limit of the server's"
 
 "$work/loopback" $at 2000 || fail "loopback"
-"$work/loopback" 5:$at 2000 || fail "loopback over MQTT 5"
+# Every publish with only an alias from us is counted. Mosquitto 2.0.18 sends none itself.
+python3 interop/aliases.py $((port + 6)) "$port" "$work/aliases" &
+pids="$pids $!"
+until_in "$work/aliases" 0
+"$work/loopback" 5:127.0.0.1:$((port + 6)) 2000 || fail "loopback over MQTT 5"
+read -r ours _ < "$work/aliases"
+echo "interop: $ours publishes with only an alias"
+[ "$ours" -gt 500 ] || fail "too few aliases"
 
 # Every loopback has a session and a topic of its own, so those of one seed run side by side.
 for seed in 1 2 3; do
@@ -104,11 +111,18 @@ for seed in 1 2 3; do
         cutters="$cutters $!"
         pids="$pids $!"
         sleep 0.3
-        "$work/loopback" "$(echo "$3" | sed "s/HOST/127.0.0.1:$listen/")" 1500 &
-        running="$running $!"
+        "$work/loopback" "$(echo "$3" | sed "s/HOST/127.0.0.1:$listen/")" 1500 > "$work/loop-$listen" &
+        running="$running $!:$listen"
         listen=$((listen + 1))
     done
-    for p in $running; do wait "$p" || fail "loopback with cuts, seed $seed"; done
+    for r in $running; do
+        code=0
+        wait "${r%:*}" || code=$?
+        grep -v ^twice "$work/loop-${r#*:}" || :
+        # Mosquitto can send a QoS 2 message twice by itself. That only counts when its log shows it.
+        if [ $code = 3 ] && set -- $(grep ^twice "$work/loop-${r#*:}") && python3 interop/stepped_back.py "$work/broker.log" "$2" "$3"; then code=0; fi
+        [ $code = 0 ] || fail "loopback with cuts, seed $seed"
+    done
     for p in $cutters; do kill "$p"; wait "$p" 2>/dev/null || :; done
 done
 for seed in 1 2 3; do

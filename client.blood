@@ -134,6 +134,9 @@ pub fn Client.publish(mut c: Client, m: Message) -> Ticket fails { PublishError 
 /// See `Session.subscribe`.
 pub fn Client.subscribe(mut c: Client, filters: Vec<Subscription>) -> Ticket fails { RequestError } { c.session.subscribe(filters)? }
 
+/// See `Session.subscribe_as`.
+pub fn Client.subscribe_as(mut c: Client, filters: Vec<Subscription>, id: u32) -> Ticket fails { RequestError } { c.session.subscribe_as(filters, id)? }
+
 /// See `Session.unsubscribe`.
 pub fn Client.unsubscribe(mut c: Client, filters: Vec<str>) -> Ticket fails { RequestError } { c.session.unsubscribe(filters)? }
 
