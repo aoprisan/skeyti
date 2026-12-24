@@ -57,8 +57,10 @@ struct Server {
     farewells: Vec<skeyti.Packet>,
 }
 
-fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {})?
+fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } { Server.start_at(PORT)? }
+
+fn Server.start_at(port: u16) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     Server {
         listener: std.os.into_raw(move listener), conn: .None, manner: .Normal, decoder: skeyti.Decoder.new(100000), out: std.bytes.Bytes.new(),

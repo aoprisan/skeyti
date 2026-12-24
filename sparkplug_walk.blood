@@ -1,0 +1,40 @@
+/// Which of several servers an edge node tries next. Pure; decisions are in ADR 0013.
+namespace skeyti.sparkplug
+
+/// A server for `EdgeOptions.others`.
+pub struct Server {
+    pub address: std.sys.SocketAddr,
+    /// As `skeyti.ClientOptions.websocket`. Every server needs one of its own.
+    pub websocket: Option<skeyti.WebSocket> = .None,
+}
+
+/// A round trip through the servers, in order and over again.
+@derive(Eq)
+struct Walk {
+    /// Those that refused the node for a reason that trying again won't change.
+    refused: Vec<bool>,
+    /// The one in use, or tried next.
+    at: u64,
+    /// How many were left in this round.
+    tried: u64,
+}
+
+fn Walk.new(servers: u64) -> Walk { Walk { refused: Vec.filled(servers, false), at: 0, tried: 0 } }
+
+/// Leaves the server for the next one. Answers whether to go there soon: only after a whole round the
+/// node has to wait, longer each time. `None` when all of them refused.
+fn Walk.leave(mut w: Walk, refused: bool) -> Option<bool> {
+    if refused { w.refused[w.at] = true }
+    let usable: u64 = 0
+    for r in w.refused { if !r { usable = usable + 1 } }
+    if usable == 0 { return .None }
+    loop {
+        w.at = (w.at + 1) % w.refused.len()
+        if !w.refused[w.at] { break }
+        continue()
+    }
+    w.tried = w.tried + 1
+    let soon = w.tried < usable
+    if !soon { w.tried = 0 }
+    .Some(soon)
+}

@@ -33,7 +33,7 @@ The name: Icelandic for "message" or "telegram".
   WebSocket hide nothing.
 - **MQTT 5 without enhanced authentication.** A `MessageExpiry`
   does not count the time a message waited in the client's own queue.
-- **Sparkplug with one server only,** and without metadata and extensions.
+- **Sparkplug without metadata and extensions.** An edge node can have several servers, a `HostApp` has one.
   The official test kit was not run. Values that change while the node is offline are lost, except the last
   of each metric, unless you keep them yourself.
 - No name lookup: `Client.new` takes an IP address and a port.
@@ -157,6 +157,8 @@ births and deaths, the sequence numbers and requests for a rebirth.
 - `report` sends at once while the node is live. Offline, the last value of each metric waits for the next
   birth. Send older values with `report_history` after `Born`.
 - With `primary_host` the node is silent until that host is online.
+- `others` in `EdgeOptions` are more servers. The node is on one at a time and goes on to the next when its server
+  is gone, refuses it, or has no primary host. A host can send it on with `Node Control/Next Server`.
 - Sparkplug has no acknowledgements: values go at QoS 0, and nobody tells you whether they arrived.
 - Anyone who may publish to the server can send commands. Check every value before it moves something.
 
@@ -209,10 +211,12 @@ fn control_room(at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.s
 - The host asks for a rebirth by itself when it missed something. A node that was there before the host, does
   not wait for it and says nothing stays unknown until it speaks.
 - Edge nodes name the host's `id` as their `primary_host`. No two hosts may share one.
+- With several servers a host has to be on all of them: make one `HostApp` for each, with the same `id`, and
+  call `next` on each in turn. A node is alive on one of them. Hosts keep no session, so give them `NoStore`.
 
 `examples/edge.blood` and `examples/host.blood` are whole programs. The decisions are in
-[ADR 0009](docs/adr/0009-sparkplug.md), [ADR 0010](docs/adr/0010-sparkplug-host.md) and
-[ADR 0012](docs/adr/0012-sparkplug-compound-values.md).
+[ADR 0009](docs/adr/0009-sparkplug.md), [ADR 0010](docs/adr/0010-sparkplug-host.md),
+[ADR 0012](docs/adr/0012-sparkplug-compound-values.md) and [ADR 0013](docs/adr/0013-sparkplug-servers.md).
 
 ## Command line
 
@@ -234,7 +238,7 @@ Instead of `127.0.0.1:1883` both take `ws://127.0.0.1:8080/mqtt`. Put `5:` in fr
 | `websocket.blood` | MQTT bytes into a WebSocket and out of it | `Random`, once, in `WebSocket.new` |
 | `store.blood` | where the session is kept | `NoStore` nothing, `FileStore` `Fs` |
 | `client.blood` | the socket, timers, reconnecting | `Net`, `Poll`, `Clock`, `Store` |
-| `sparkplug_types.blood`, `sparkplug_payload.blood`, `sparkplug.blood`, `sparkplug_host.blood` | the Sparkplug payload, and edge node and host on top of the client | the payload and the rules nothing, `EdgeNode` and `HostApp` as the client |
+| `sparkplug_types.blood`, `sparkplug_payload.blood`, `sparkplug_walk.blood`, `sparkplug.blood`, `sparkplug_host.blood` | the Sparkplug payload, and edge node and host on top of the client | the payload and the rules nothing, `EdgeNode` and `HostApp` as the client |
 
 `model_tests.blood` checks the QoS promises over every interleaving of a small bounded world, with the real
 session code against a reference broker, crashes of the client included. The decisions are in `docs/adr`.

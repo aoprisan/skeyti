@@ -40,6 +40,11 @@ pub struct EdgeOptions {
     pub node: str,
     /// Waits for this host application: births go out only while it is online.
     pub primary_host: Option<str> = .None,
+    /// More servers, for when the one given to `EdgeNode.new` is gone or without the primary host. The
+    /// node is on one at a time and takes them in order, with the same user name, password and version of MQTT.
+    pub others: Vec<Server> = [],
+    /// With `others`: how long a server may say nothing about the primary host, in nanoseconds.
+    pub host_patience: u64 = 10000000000,
     /// Gives every metric a number and sends that instead of the name after the birth.
     pub aliases: bool = false,
     /// The most metrics to accept in one command.
@@ -55,7 +60,8 @@ pub enum EdgeError {
     /// Empty, or with a character that cannot stand in a topic level: `+`, `/`, `#`, NUL.
     BadId { id: str },
     DuplicateMetric { name: str },
-    /// `bdSeq` and `Node Control/Rebirth` belong to the node itself.
+    /// `bdSeq` and `Node Control/Rebirth` belong to the node itself, and with `others` so does
+    /// `Node Control/Next Server`.
     ReservedName { name: str },
     UnknownMetric { name: str },
     WrongType { name: str, declared: DataType },
@@ -80,7 +86,8 @@ pub enum EdgeEvent {
     /// Every birth is out, at first, after a reconnect, or because a host asked.
     Born,
     HostOnline,
-    /// The primary host is gone. The node says goodbye and connects again, to wait for it.
+    /// The primary host is gone. The node says goodbye and connects again, to the next server if there are
+    /// `others`, to wait for it.
     HostOffline,
     /// The connection is gone; see `skeyti.Down`. The node comes back by itself.
     Offline { why: skeyti.Down },
@@ -98,6 +105,7 @@ pub enum EdgeEvent {
 
 priv const NAMESPACE: str = "spBv1.0"
 priv const REBIRTH: str = "Node Control/Rebirth"
+priv const NEXT_SERVER: str = "Node Control/Next Server"
 priv const BD_SEQ: str = "bdSeq"
 
 @derive(Eq)
@@ -127,6 +135,10 @@ struct Device {
 /// What a host says about itself on its STATE topic (tck-id-host-topic-phid-birth-payload).
 @derive(std.Json, Copy)
 priv struct HostState { online: bool, timestamp: u64 }
+
+/// The latest STATE on one server that counted, and the latest that said online.
+@derive(Copy, Eq)
+struct HostTimes { seen: Option<u64>, since: Option<u64> }
 
 /// The next message to send.
 @derive(Copy, Eq, Show)
@@ -163,10 +175,11 @@ struct Edge {
     /// The number in the will of this connection.
     bd_seq: u64,
     host_online: bool,
-    /// The latest STATE that counted, and the latest that said online.
-    host_seen: Option<u64>,
-    host_since: Option<u64>,
-    /// The primary host went away while the node was alive.
+    /// For every server: the host has a session with each, and they begin at different times.
+    host_times: Vec<HostTimes>,
+    /// The server in use, or tried next.
+    server: u64,
+    /// The primary host went away while the node was alive, or there is a better server to look for.
     hang_up: bool,
 }
 
@@ -181,7 +194,8 @@ fn Edge.new(options: EdgeOptions, metrics: Vec<Metric>, now: u64) -> Edge fails 
     let e = Edge {
         group: options.group.clone(), node: options.node.clone(), host: options.primary_host.clone(), aliases: options.aliases,
         max_metrics: options.max_metrics, max_values: options.max_values, next_alias: 1, metrics: [], devices: [], listening: false, due: true, alive: false, birthing: false,
-        leaving: [], seq: 0, bd_seq: 0, host_online: false, host_seen: .None, host_since: .None, hang_up: false,
+        leaving: [], seq: 0, bd_seq: 0, host_online: false,
+        host_times: Vec.filled(options.others.len() + 1, HostTimes { seen: .None, since: .None }), server: 0, hang_up: false,
     }
     let definitions: Map<str, Template> = Map.new()
     for m in metrics { if m.value is .Template(t) && t.of.is_none() { definitions.insert(m.name.clone(), t.clone()) } }
@@ -195,7 +209,7 @@ fn Edge.declared(mut e: Edge, metrics: Vec<Metric>, definitions: Map<str, Templa
     let known: Vec<Known> = []
     let names: Map<str, bool> = Map.new()
     for m in metrics {
-        if m.name == REBIRTH || m.name == BD_SEQ { fail EdgeError.ReservedName { name: m.name.clone() } }
+        if m.name == REBIRTH || m.name == BD_SEQ || (e.may_walk() && m.name == NEXT_SERVER) { fail EdgeError.ReservedName { name: m.name.clone() } }
         if names.contains(m.name) { fail EdgeError.DuplicateMetric { name: m.name.clone() } }
         if !is_writable(m.value) || !are_proper(m.properties, 0) { fail EdgeError.BadValue { name: m.name.clone() } }
         let right = if m.value is .Template(t) && t.of.is_none() { node && is_sound(t, definitions) } else { is_complete(m.value, definitions) }
@@ -271,6 +285,9 @@ fn Edge.report(mut e: Edge, device: Option<str>, readings: Vec<Reading>, now: u6
     }
 }
 
+/// Whether there is another server.
+fn Edge.may_walk(e: Edge) -> bool { e.host_times.len() > 1 }
+
 /// Whether births may go out: the subscriptions stand, and so does the primary host
 /// (tck-id-message-flow-edge-node-birth-publish-phid-wait).
 fn Edge.may_speak(e: Edge) -> bool { e.listening && (e.host.is_none() || e.host_online) }
@@ -334,7 +351,10 @@ fn Edge.message(e: Edge, step: Step, now: u64) -> skeyti.Message {
             let all = births(e.metrics)
             all.push(e.bd_entry(now))
             // Never with an alias (tck-id-operational-behavior-data-commands-rebirth-name-aliases).
-            all.push(Entry { name: .Some(REBIRTH), alias: .None, timestamp: now, typed: true, historical: false, transient: false, value: .Boolean(false) })
+            for name in [REBIRTH, NEXT_SERVER] {
+                if name == NEXT_SERVER && !e.may_walk() { continue() }
+                all.push(Entry { name: .Some(name.clone()), alias: .None, timestamp: now, typed: true, historical: false, transient: false, value: .Boolean(false) })
+            }
             skeyti.Message { topic: e.topic("NBIRTH", .None), payload: payload(now, .Some(0), move all) }
         },
         .DeviceDeath => skeyti.Message { topic: e.topic("DDEATH", .Some(e.leaving[0].clone())), payload: payload(now, .Some(e.seq), []) },
@@ -462,9 +482,14 @@ fn Edge.hear(mut e: Edge, m: skeyti.Message) -> Vec<EdgeEvent> {
     let writes: Vec<Reading> = []
     let ignored: u64 = 0
     let asked = false
+    let walk = false
     for r in p.metrics {
         if owner.is_none() && r.name == .Some(REBIRTH) {
             if r.raw is .Boolean(true) { asked = true } else { ignored = ignored + 1 }
+            continue()
+        }
+        if owner.is_none() && e.may_walk() && r.name == .Some(NEXT_SERVER) {
+            if r.raw is .Boolean(true) { walk = true } else { ignored = ignored + 1 }
             continue()
         }
         let one = if owner is .Some(at) { resolve(e.devices[at].metrics, r) } else { resolve(e.metrics, r) }
@@ -472,6 +497,7 @@ fn Edge.hear(mut e: Edge, m: skeyti.Message) -> Vec<EdgeEvent> {
     }
     // The whole sequence again, with the same bdSeq (tck-id-operational-behavior-data-commands-rebirth-action-2, -3).
     if asked && e.alive { e.due = true }
+    if walk { e.hang_up = true }
     if writes.is_empty() && ignored == 0 { return [] }
     [.Command { device, writes, ignored }]
 }
@@ -499,16 +525,19 @@ fn Edge.hear_host(mut e: Edge, m: skeyti.Message) -> Vec<EdgeEvent> {
     // Older news is about a session the host no longer has: "online" has to be as new as anything
     // before (tck-id-message-flow-edge-node-birth-publish-phid-wait-timestamp), "offline" as new as the
     // last "online" (tck-id-operational-behavior-edge-node-termination-host-offline-timestamp).
-    let bar = if s.online { e.host_seen } else { e.host_since }
+    let times = e.host_times[e.server]
+    let bar = if s.online { times.seen } else { times.since }
     if bar is .Some(t) && s.timestamp < t { return [] }
-    e.host_seen = .Some(std.num.max(s.timestamp, e.host_seen ?? 0))
-    if s.online { e.host_since = .Some(s.timestamp) }
+    times.seen = .Some(std.num.max(s.timestamp, times.seen ?? 0))
+    if s.online { times.since = .Some(s.timestamp) }
+    e.host_times[e.server] = times
     let was = e.host_online
     e.host_online = s.online
     if s.online { return if was { [] } else { [.HostOnline] } }
     // Alive: say goodbye and start over (tck-id-message-flow-edge-node-birth-publish-phid-offline).
-    // Otherwise there is nothing to take back, and no second server to try, so just wait.
-    if e.alive { e.hang_up = true }
+    // Otherwise there is nothing to take back. Without a second server to try, just wait
+    // (tck-id-operational-behavior-primary-application-state-with-multiple-servers-walk).
+    if e.alive || e.may_walk() { e.hang_up = true }
     if was { [.HostOffline] } else { [] }
 }
 
@@ -521,7 +550,16 @@ pub linear struct EdgeNode {
     priv events: Vec<EdgeEvent>,
     /// The subscriptions under way.
     priv asked: Option<skeyti.Ticket>,
+    priv servers: Vec<KnownServer>,
+    priv walk: Walk,
+    priv host_patience: u64,
+    /// When this server had its chance to say that the primary host is online.
+    priv patience: Option<u64>,
 }
+
+/// The WebSocket is with the client while the node is at this server. It is moved, never copied: a copy
+/// would use its masks again.
+struct KnownServer { address: std.sys.SocketAddr, websocket: Vec<skeyti.WebSocket> }
 
 /// The wall clock in milliseconds since 1970, in UTC as every Sparkplug timestamp.
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1000000 }
@@ -534,20 +572,32 @@ pub fn EdgeNode.new(address: std.sys.SocketAddr, move options: EdgeOptions, metr
 {
     let now = wall_ms()
     let edge = Edge.new(options, metrics, now)?
-    let EdgeOptions { client: with, .. } = move options
+    let EdgeOptions { client: with, others, host_patience, .. } = move options
+    let servers: Vec<KnownServer> = [KnownServer { address, websocket: [] }]
+    for s in move others {
+        let Server { address: next, websocket } = move s
+        let place = KnownServer { address: next, websocket: [] }
+        if move websocket is .Some(w) { place.websocket.push(move w) }
+        servers.push(move place)
+    }
+    let walk = Walk.new(servers.len())
     // A node keeps no session (tck-id-principles-persistence-clean-session-311 and -50).
     with.session.connect.clean_session = true
     with.session.connect.properties.retain { p => !(p is .SessionExpiry(_)) }
     with.session.connect.will = .Some(edge.will(now))
     with.session.will_on_leaving = true
     let client = skeyti.Client.new(address, move with)?
-    EdgeNode { client, edge, events: [], asked: .None }
+    EdgeNode { client, edge, events: [], asked: .None, servers, walk, host_patience, patience: .None }
 }
 
 /// Whether the births are out and values go straight to the server.
 pub fn EdgeNode.is_live(n: EdgeNode) -> bool { n.edge.alive && !n.edge.due && !n.edge.birthing }
 
-/// See `skeyti.Client.is_stopped`.
+/// The server the node is connected to, or tries next.
+pub fn EdgeNode.server(n: EdgeNode) -> std.sys.SocketAddr { n.servers[n.walk.at].address }
+
+/// See `skeyti.Client.is_stopped`. With `others`, when all of them refused, or when another client with the same
+/// identifier took over: that is a second node with this name, and it would be there on the next server too.
 pub fn EdgeNode.is_stopped(n: EdgeNode) -> bool { n.client.is_stopped() }
 
 /// Reports new values of the node itself, or of a device. While the node is live they are sent at
@@ -604,6 +654,7 @@ priv fn EdgeNode.speak(mut n: EdgeNode, now: u64) {
 pub fn EdgeNode.next(mut n: EdgeNode, timeout: u64) -> Option<EdgeEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
     let start = std.sys.Clock.now()
     loop {
+        if n.patience is .Some(end) && std.sys.Clock.now() >= end { n.patience = .None; n.edge.hang_up = true }
         if n.edge.hang_up {
             n.edge.hang_up = false
             n.client.reconnect()
@@ -618,6 +669,7 @@ pub fn EdgeNode.next(mut n: EdgeNode, timeout: u64) -> Option<EdgeEvent> needs {
         let wait = if spent >= timeout { 0 } else { timeout - spent }
         // More is due than the client takes at once: come back soon.
         if n.edge.step().is_some() { wait = std.num.min(wait, skeyti.SECOND / 100) }
+        if n.patience is .Some(end) { let now = std.sys.Clock.now(); wait = std.num.min(wait, if end > now { end - now } else { 0 }) }
         let got = n.client.next(wait)
         match move got {
             .Some(e) => n.handle(move e),
@@ -632,22 +684,50 @@ priv fn EdgeNode.handle(mut n: EdgeNode, move e: skeyti.Event) needs { std.sys.C
         .Connected(_) => {
             let filters = n.edge.filters()
             n.asked = try { .Some(n.client.subscribe(filters)?) } catch { _ => .None }
-            if n.asked.is_none() { n.events.push(.CannotListen) }
+            if n.asked.is_none() { n.is_deaf() }
         },
         .Subscribed { ticket, grants } => if n.asked == .Some(ticket) {
             let refused = grants.find_index { g => !(g is .Granted(_)) }
-            if refused.is_none() { n.edge.listening = true } else { n.events.push(.CannotListen) }
+            if refused.is_some() { n.is_deaf(); return }
+            n.edge.listening = true
+            if n.edge.may_walk() && n.edge.host.is_some() && !n.edge.host_online {
+                let now = std.sys.Clock.now()
+                n.patience = .Some(if now > 18446744073709551615 - n.host_patience { 18446744073709551615 } else { now + n.host_patience })
+            }
         },
         .Disconnected(why) => {
             n.asked = .None
+            n.patience = .None
             n.edge.lost(n.client.connects())
+            // Session taken over: see `is_stopped`.
+            let rival = if why is .Told(reason) { reason.code == 0x8E } else { false }
+            if n.edge.may_walk() && !rival { n.move_on() }
             // Cannot fail: the topic is that of the first will, and the payload has a few dozen bytes.
             n.client.set_will(.Some(n.edge.will(wall_ms()))) ?? ()
             n.events.push(.Offline(why))
         },
-        .Received { message, .. } => for x in n.edge.hear(message) { n.events.push(x.clone()) },
+        .Received { message, .. } => {
+            for x in n.edge.hear(message) { n.events.push(x.clone()) }
+            if n.edge.host_online { n.patience = .None }
+        },
         _ => (),
     }
+}
+
+/// Without commands there may be no birth here, but perhaps on another server.
+priv fn EdgeNode.is_deaf(mut n: EdgeNode) {
+    n.events.push(.CannotListen)
+    if n.edge.may_walk() { n.edge.hang_up = true }
+}
+
+/// To the next server, now that the connection is gone (tck-id-operational-behavior-edge-node-termination-host-offline-reconnect).
+priv fn EdgeNode.move_on(mut n: EdgeNode) needs { std.sys.Clock } {
+    let last = n.walk.at
+    let .Some(soon) = n.walk.leave(n.client.is_stopped()) else { return }
+    if n.walk.at == last { return }
+    n.edge.server = n.walk.at
+    let websocket = std.mem.replace(mut n.servers[n.walk.at].websocket, [])
+    n.servers[last].websocket = n.client.aim(n.servers[n.walk.at].address, move websocket, soon)
 }
 
 /// Sends what is due, tells the hosts goodbye with NDEATH, and closes the connection. Takes at most

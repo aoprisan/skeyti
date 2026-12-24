@@ -17,7 +17,8 @@ Milestones 1 to 6 are done. Of 7, the README and the examples are done; the tag 
 12. **Sparkplug B host application.** Done, waits for a review: `sparkplug_host.blood`, ADR 0010.
 13. **Topic aliases and subscription identifiers.** Done, waits for a review: ADR 0011, `just interop-mochi`.
 14. **Sparkplug data sets, templates and property sets.** Done, waits for a review: `sparkplug_types.blood`, ADR 0012.
+15. **Sparkplug edge nodes with several servers.** Done, waits for a review: `sparkplug_walk.blood`, ADR 0013.
 
-Later, each its own decision: TLS (Blood 0.0.22 has none in its standard library); for Sparkplug:
-more than one server; for MQTT 5: enhanced authentication.
+Later, each its own decision: TLS (Blood 0.0.22 has none in its standard library); for MQTT 5:
+enhanced authentication.
 Out of scope: a broker.

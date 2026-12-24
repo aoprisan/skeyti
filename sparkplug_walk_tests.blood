@@ -1,0 +1,268 @@
+/// An edge node with several servers: the order, what it knows about each, and whole runs on the
+/// simulated network with servers that fail and a primary host that is not on all of them.
+namespace skeyti.sparkplug
+
+test "Sparkplug: the walk tries every server that has not refused, and waits once a round" {
+    verify.property(seed: 51, trials: 2000) { mut t =>
+        let n = t.pick(5) + 1
+        let w = Walk.new(n)
+        let refused: Vec<bool> = Vec.filled(n, false)
+        let good = true
+        // Servers left since the last wait.
+        let round: Vec<u64> = []
+        for _ in 0..40 {
+            let no = t.pick(12) == 0
+            let from = w.at
+            if no { refused[from] = true; round = [] }
+            let any = refused.contains(false)
+            match w.leave(no) {
+                .None => return good && !any,
+                .Some(soon) => {
+                    if !any || refused[w.at] { good = false }
+                    // Nobody in between was left out.
+                    let i = (from + 1) % n
+                    while i != w.at { if !refused[i] { good = false }; i = (i + 1) % n }
+                    if soon && round.contains(w.at) { good = false }
+                    if soon { round.push(w.at) } else { round = [] }
+                },
+            }
+        }
+        good
+    }
+    // Two servers: at once to the other, then a wait.
+    let w = Walk.new(2)
+    assert w.leave(false) == .Some(true) && w.at == 1 && w.leave(false) == .Some(false) && w.at == 0 && w.leave(false) == .Some(true)
+    let one = Walk.new(1)
+    assert one.leave(false) == .Some(false) && one.at == 0 && one.leave(true) == .None
+}
+
+fn port(i: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(skeyti.tests.PORT + i.to_u16()) }
+
+fn several(servers: u64, host: Option<str>, v5: bool) -> EdgeOptions {
+    let o = options(host, false, v5)
+    for i in 1..servers { o.others.push(Server { address: port(i) }) }
+    o
+}
+
+test "Sparkplug: a host that is older on the next server is no old news" {
+    let e = Edge.new(several(2, .Some("scada"), false), metrics(), 10)?
+    e.listening = true
+    assert e.hear(state(true, 200)) == [EdgeEvent.HostOnline]
+    assert e.hear(state(false, 200)) == [EdgeEvent.HostOffline] && e.hang_up
+    e.lost(1)
+    e.server = 1
+    e.listening = true
+    assert e.hear(state(true, 100)) == [EdgeEvent.HostOnline] && e.step() == .Some(.NodeBirth)
+    // Back on the first, what was heard there still counts.
+    e.lost(2)
+    e.server = 0
+    e.listening = true
+    assert e.hear(state(true, 199)) == [] && e.step() == .None && !e.hang_up
+    // Offline from the start: nothing was alive, but there is somewhere else to go.
+    assert e.hear(state(false, 201)) == [] && e.hang_up
+}
+
+test "Sparkplug: Node Control/Next Server" {
+    let next: Vec<Metric> = [Metric { name: "Node Control/Next Server", value: .Boolean(false) }]
+    // With one server the name is free, as before.
+    assert refusal_of(options(.None, false, false), next) == .None
+    assert refusal_of(several(2, .None, false), next) == .Some(.ReservedName("Node Control/Next Server"))
+    for servers in [1u64, 2] {
+        let one = Edge.new(several(servers, .None, false), metrics(), 10)?
+        let birth = read(one.message(.NodeBirth, 20).payload, 20) ?? Incoming {}
+        assert (birth.metrics.find_index { m => m.name == .Some("Node Control/Next Server") }).is_some() == (servers == 2)
+    }
+    let e = Edge.new(several(2, .None, false), metrics(), 10)?
+    e.listening = true
+    let p = plant()
+    deliver(mut e, mut p, 20)
+    let no = p.command(node_id(), .None, [Reading { name: "Node Control/Next Server", value: .Boolean(false) }], 30)?
+    assert e.hear(no) == [EdgeEvent.Command { device: .None, writes: [], ignored: 1 }] && !e.hang_up
+    let yes = p.command(node_id(), .None, [Reading { name: "Node Control/Next Server", value: .Boolean(true) }], 30)?
+    assert e.hear(yes) == [] && e.hang_up
+}
+
+// ---- on the network ----
+
+/// A server, what a host sees there, and what it says about itself.
+struct Site { v: skeyti.tests.Server, watch: Watch, online: bool, at: u64, told: u64, quiet: bool }
+
+fn Site.new(i: u64, v5: bool) -> Site needs { std.sys.Net } fails { std.sys.IoError } {
+    let v = skeyti.tests.Server.start_at(skeyti.tests.PORT + i.to_u16())?
+    v.listens = true
+    if v5 { v.speak5([]) }
+    // The sessions of the host began at other times.
+    Site { v, watch: Watch { host: Host.new(), read: 0, wills: 0 }, online: false, at: 1000 * (9 - i), told: 0, quiet: false }
+}
+
+fn Site.serve(mut s: Site) needs { std.sys.Net } {
+    if s.v.subscribes > s.told { s.told = s.v.subscribes; if !s.quiet { s.v.say(.Publish(state_packet(s.online, s.at))) } }
+    s.v.serve()
+    // Most CONNECT packets go to the others.
+    while s.watch.wills < s.v.wills.len() && s.watch.read == s.v.heard_before[s.watch.wills] { s.watch.host.connected(s.v.wills[s.watch.wills], 255); s.watch.wills = s.watch.wills + 1 }
+    while s.watch.read < s.v.heard.len() {
+        let m = s.v.heard[s.watch.read].clone()
+        s.watch.host.take(m.topic, m.payload, 0, m.retain)
+        s.watch.read = s.watch.read + 1
+        while s.watch.wills < s.v.wills.len() && s.watch.read == s.v.heard_before[s.watch.wills] { s.watch.host.connected(s.v.wills[s.watch.wills], 255); s.watch.wills = s.watch.wills + 1 }
+    }
+}
+
+fn Site.turn_host(mut s: Site, online: bool) {
+    if s.online == online { return }
+    s.online = online
+    s.at = s.at + 1
+    if s.v.conn.is_some() && !s.quiet { s.v.say(.Publish(state_packet(online, s.at))) }
+}
+
+fn trip(seed: u64, faults: std.sim.NetFaults, v5: bool) -> str
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    fails { EdgeError, skeyti.EncodeError, skeyti.RestoreError, std.os.Errno, std.sys.IoError }
+{
+    std.sim.Env.seed(seed)
+    let sites: Vec<Site> = [Site.new(0, v5)?, Site.new(1, v5)?, Site.new(2, v5)?]
+    sites[0].online = true
+    let n = EdgeNode.new(port(0), several(3, .Some("scada"), v5), metrics())?
+    errdefer { n.close() }
+    std.sim.Env.set_net_faults(faults)
+    let rng = std.rand.seeded(seed)
+    let last: i32 = 0
+    let goal = rng.below(3)
+    let lived: Vec<bool> = [false, false, false]
+    let wrong = ""
+    for turn in 0u64..6000 {
+        let calm = turn >= 4000
+        if turn == 4000 {
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            std.sim.Env.heal_all()
+            // Now the host is on one server only.
+            for i in 0u64..3 { sites[i].v.manner = .Normal; sites[i].turn_host(i == goal) }
+        }
+        if turn % 7 == 0 && turn < 5500 { last = turn.to_i32(); n.report(.None, [Reading { name: "count", value: .Int32(last) }])? }
+        for i in 0u64..3 {
+            if !calm && rng.below(400) == 0 { let on = sites[i].online; sites[i].turn_host(!on) }
+            if !calm && rng.below(500) == 0 { sites[i].v.manner = if sites[i].v.manner == .Normal { .HangUp } else { .Normal }; sites[i].v.hang_up() }
+            if !calm && rng.below(600) == 0 { sites[i].v.hang_up() }
+            sites[i].serve()
+        }
+        match n.next(10 * skeyti.tests.MS) {
+            .Some(.Born) => { lived[n.walk.at] = true },
+            .Some(.CannotListen) | .Some(.CannotSend { .. }) => wrong.push("cannot listen or send; "),
+            _ => (),
+        }
+        if n.is_live() && !sites[n.walk.at].online && calm && turn > 4200 { wrong.push("live without the host at $turn; ") }
+    }
+    if !n.is_live() || n.walk.at != goal || n.server() != port(goal) { wrong.push("at ${n.walk.at}, not live on $goal; ") }
+    if believed(sites[goal].watch.host.node, "count") != .Some(.Int32(last)) { wrong.push("a stale value; ") }
+    let visited: u64 = 0
+    for l in lived { if l { visited = visited + 1 } }
+    if visited < 2 { wrong.push("this tested nothing; ") }
+    for i in 0u64..3 {
+        // tck-id-operational-behavior-primary-application-state-with-multiple-servers-single-server.
+        if i != goal && sites[i].v.conn.is_some() { wrong.push("still on $i; ") }
+        wrong.push(sites[i].watch.host.broken)
+    }
+    n.close()
+    for s in move sites { let Site { v, .. } = move s; v.stop() }
+    wrong
+}
+
+test "Sparkplug: three servers that fail, and a host that is not on all of them" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+        let faults = std.sim.NetFaults { short_io: true, reset_one_in: 400, base_delay_ns: 2 * skeyti.tests.MS, max_jitter_ns: 30 * skeyti.tests.MS }
+        assert trip(seed, faults, false)? == ""
+        assert trip(seed, faults, true)? == ""
+    }
+}
+
+/// Runs a node between two servers for `turns` hundredths of a second.
+fn go(mut n: EdgeNode, mut a: Site, mut b: Site, turns: u64) -> Vec<EdgeEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+    let got: Vec<EdgeEvent> = []
+    for _ in 0..turns {
+        a.serve()
+        b.serve()
+        if n.next(10 * skeyti.tests.MS) is .Some(e) { got.push(e) }
+    }
+    got
+}
+
+test "Sparkplug: servers that refuse are left out, and only all of them stop the node" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+        let a = Site.new(0, false)?
+        let b = Site.new(1, false)?
+        a.v.manner = .Refuse(.NotAuthorized)
+        let n = EdgeNode.new(port(0), several(2, .None, false), metrics())?
+        errdefer { n.close() }
+        let _ = go(mut n, mut a, mut b, 100)
+        assert n.is_live() && n.server() == port(1) && a.v.dials == 1
+        // The other fails for a while: still not back to the first.
+        for _ in 0..5 { b.v.hang_up(); let _ = go(mut n, mut a, mut b, 200) }
+        assert n.is_live() && a.v.dials == 1 && !n.is_stopped()
+        b.v.manner = .Refuse(.NotAuthorized)
+        b.v.hang_up()
+        let _ = go(mut n, mut a, mut b, 500)
+        assert n.is_stopped() && a.v.dials == 1
+        let dials = b.v.dials
+        let _ = go(mut n, mut a, mut b, 500)
+        assert b.v.dials == dials
+        n.close()
+        a.v.stop()
+        b.v.stop()
+    }
+}
+
+test "Sparkplug: a server that never heard of the host gets some time, a silent one is left" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+        let a = Site.new(0, false)?
+        let b = Site.new(1, false)?
+        a.quiet = true
+        b.online = true
+        let o = several(2, .Some("scada"), false)
+        o.host_patience = 2000 * skeyti.tests.MS
+        let n = EdgeNode.new(port(0), move o, metrics())?
+        errdefer { n.close() }
+        let _ = go(mut n, mut a, mut b, 150)
+        assert n.server() == port(0) && !n.is_live() && b.v.dials == 0
+        let _ = go(mut n, mut a, mut b, 200)
+        assert n.server() == port(1) && n.is_live() && a.watch.host.births == 0
+        // Long after that it is still there.
+        let _ = go(mut n, mut a, mut b, 1000)
+        assert n.server() == port(1) && n.is_live() && b.v.dials == 1
+        // Nowhere online: from one to the other, with longer and longer waits (at most 0.8 s here, once a round).
+        b.turn_host(false)
+        a.quiet = false
+        let before = a.v.dials + b.v.dials
+        let _ = go(mut n, mut a, mut b, 2000)
+        let dials = a.v.dials + b.v.dials - before
+        assert dials >= 20 && dials <= 100
+        a.turn_host(true)
+        let _ = go(mut n, mut a, mut b, 300)
+        assert n.is_live() && n.server() == port(0)
+        assert a.watch.host.broken == "" && b.watch.host.broken == ""
+        n.close()
+        a.v.stop()
+        b.v.stop()
+    }
+}
+
+test "Sparkplug: a host sends the node to the next server, and a second node with its name stops it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+        let a = Site.new(0, true)?
+        let b = Site.new(1, true)?
+        let n = EdgeNode.new(port(0), several(2, .None, true), metrics())?
+        errdefer { n.close() }
+        let _ = go(mut n, mut a, mut b, 100)
+        assert n.is_live() && n.server() == port(0)
+        let m = command("spBv1.0/plant/NCMD/line 1", [wanted("Node Control/Next Server", .Boolean(true))])
+        a.v.say(.Publish(skeyti.Publish { topic: m.topic.clone(), payload: m.payload.clone() }))
+        let got = go(mut n, mut a, mut b, 200)
+        assert got == [EdgeEvent.Offline(.Asked), EdgeEvent.Born] && n.server() == port(1) && a.watch.host.deaths == 1
+        b.v.say(.DisconnectWith(skeyti.Reason { code: 0x8E }))
+        let _ = go(mut n, mut a, mut b, 500)
+        assert n.is_stopped() && a.v.dials == 1 && b.v.dials == 1
+        assert a.watch.host.broken == "" && b.watch.host.broken == ""
+        n.close()
+        a.v.stop()
+        b.v.stop()
+    }
+}

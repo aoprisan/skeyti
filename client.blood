@@ -62,8 +62,9 @@ pub linear struct Client {
     /// Bytes of `out` already written.
     priv out_at: u64,
     priv scratch: std.bytes.Bytes,
-    /// The wait before the current attempt, unjittered; 0 before the first.
+    /// The wait before the current attempt, unjittered; 0 before the first. And the one before that.
     priv last_wait: u64,
+    priv wait_before: u64,
     priv online_since: Option<u64>,
     priv connects: u64,
     priv rng: u64,
@@ -92,7 +93,7 @@ pub fn Client.new(address: std.sys.SocketAddr, move options: ClientOptions) -> C
         session, websocket, decoder: Decoder.speaking(version, max_packet), version, address, max_packet, dial_timeout, backoff, poller, ready: [],
         link: .Waiting(now), fd: .None, watching: (false, false),
         out: std.bytes.Bytes.new(), out_at: 0, scratch: std.bytes.Bytes.new(),
-        last_wait: 0, online_since: .None, connects: 0, rng: if rng == 0 { 1 } else { rng },
+        last_wait: 0, wait_before: 0, online_since: .None, connects: 0, rng: if rng == 0 { 1 } else { rng },
     }
 }
 
@@ -109,8 +110,28 @@ pub fn Client.set_will(mut c: Client, will: Option<Will>) fails { EncodeError } 
 pub fn Client.reconnect(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
     let linked = c.link is .Open || c.link is .Dialing(_) || c.link is .Upgrading(_)
     if !linked { return }
+    let start = std.sys.Clock.now()
     c.leave()
+    // The goodbye does not make this a connection that lasted.
+    if c.online_since is .Some(t) { c.online_since = .Some(add(t, std.sys.Clock.now() - start)) }
     c.drop_link(.Asked)
+}
+
+/// Goes to another server from here on, also after the last one refused for good. Only between `Disconnected`
+/// and the next call to `next`, and only without a session: what one server knows of open messages the
+/// other does not, so this is not `pub`. `soon` leaves out the wait that was due, but for a short random one.
+/// Answers with the WebSocket of the last server.
+fn Client.aim(mut c: Client, address: std.sys.SocketAddr, move websocket: Vec<WebSocket>, soon: bool) -> Vec<WebSocket> needs { std.sys.Clock } {
+    c.address = address
+    if soon || c.link is .Stopped {
+        let now = std.sys.Clock.now()
+        if soon {
+            if c.link is .Waiting(_) { c.last_wait = c.wait_before }
+            // Many nodes lose a server at the same moment.
+            c.link = .Waiting(add(now, c.random() % std.num.max(c.backoff.first, 1)))
+        } else { c.link = c.plan(now) }
+    }
+    std.mem.replace(mut c.websocket, move websocket)
 }
 
 /// See `Session.server_properties`.
@@ -473,6 +494,7 @@ priv fn Client.plan(mut c: Client, now: u64) -> Link {
     let top = std.num.max(c.backoff.max, 1)
     let wait = if c.last_wait == 0 { c.backoff.first } else { add(c.last_wait, c.last_wait) }
     wait = std.num.clamp(wait, 1, top)
+    c.wait_before = c.last_wait
     c.last_wait = wait
     .Waiting(add(now, wait - c.random() % (wait / 2 + 1)))
 }
