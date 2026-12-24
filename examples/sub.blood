@@ -5,8 +5,8 @@
 namespace examples.sub_cli
 
 fn subscribe(to: examples.Target, filter: str, qos: skeyti.Qos, count: u64) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, skeyti.Store }
+    fails { skeyti.TlsError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
 {
     let c = examples.connect(to, "", true)?
     let seen: u64 = 0
@@ -39,7 +39,7 @@ fn subscribe(to: examples.Target, filter: str, qos: skeyti.Qos, count: u64) -> u
     status
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, skeyti.Store } {
     let a = std.os.args()
     if a.len() >= 2 && a.len() <= 4 {
         let level = if a.len() > 2 { a[2].clone() } else { "0" }

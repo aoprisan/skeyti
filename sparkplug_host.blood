@@ -21,6 +21,8 @@ pub struct HostOptions {
     pub max_nodes: u64 = 1000,
     pub max_devices: u64 = 1000,
     pub max_metrics: u64 = 10000,
+    /// The same for everything within them: members of templates, properties, rows and cells of data sets.
+    pub max_values: u64 = 100000,
     /// The host sets the will and the clean session in here itself.
     pub client: skeyti.ClientOptions,
 }
@@ -33,8 +35,10 @@ pub enum HostError {
     NotAlive,
     UnknownMetric { name: str },
     WrongType { name: str, declared: DataType },
-    /// A string with a NUL inside an array.
+    /// A value or property that Sparkplug has no form for: see `EdgeError.BadValue`.
     BadValue { name: str },
+    /// A definition, or an instance of another one than the metric has, or with other members.
+    BadTemplate { name: str },
     /// `Node Control/Rebirth` has its own function.
     ReservedName { name: str },
     NotSent { error: skeyti.PublishError },
@@ -49,14 +53,20 @@ pub struct Current {
     /// Since when the value can no longer be trusted: the node or device died, its messages have a gap,
     /// or this host was offline.
     pub stale_since: Option<u64>,
+    /// All of them: those of the birth, with what changed since.
+    pub properties: Vec<Property>,
 }
+
+/// What the node said about the value, by the property `Quality`: see `Reading.quality`. It knows nothing of
+/// `stale_since`, which is this host's own doubt.
+pub fn Current.quality(c: Current) -> Option<Quality> { quality_in(c.properties) }
 
 impl Show for Current {
     fn show(x: Self, mut s: str) { s.push("Current { ${x.value}, ${x.timestamp}, stale since ${x.stale_since} }") }
 }
 
 /// Times are in milliseconds since 1970. `skipped` counts metrics that this package cannot read, such
-/// as a DataSet.
+/// as one with a type from a later version, and properties. A template counts as one: it is read whole or not.
 @derive(Eq, Show)
 pub enum HostEvent {
     /// The server has this host's birth. Edge nodes that waited for it start now, and those already
@@ -72,7 +82,8 @@ pub enum HostEvent {
     /// those known before are gone until then.
     NodeBorn { node: NodeId, metrics: Vec<Reading>, skipped: u64 },
     DeviceBorn { node: NodeId, device: str, metrics: Vec<Reading>, skipped: u64 },
-    /// New values, in the order the node sent them.
+    /// New values, in the order the node sent them. A template may have only the members that changed, and
+    /// the properties are those the message had: `HostApp.current` has all of both.
     Data { node: NodeId, device: Option<str>, readings: Vec<Reading>, skipped: u64 },
     /// Old values that a node had kept. They are not the current ones.
     History { node: NodeId, device: Option<str>, readings: Vec<Reading> },
@@ -100,6 +111,7 @@ priv struct Tag {
     /// `None` for a type this package does not read.
     value: Option<Value>,
     timestamp: Option<u64>,
+    properties: Vec<Property>,
 }
 
 /// The metrics of a node or device, found by name or alias without a search: a hostile message with
@@ -142,6 +154,7 @@ struct Plant {
     max_nodes: u64,
     max_devices: u64,
     max_metrics: u64,
+    max_values: u64,
     stations: Vec<Station>,
     places: Map<NodeId, u64>,
     events: Vec<HostEvent>,
@@ -152,7 +165,7 @@ struct Plant {
 fn Plant.new(o: HostOptions) -> Plant {
     Plant {
         reorder_timeout: o.reorder_timeout, rebirth_wait: o.rebirth_wait, max_nodes: o.max_nodes, max_devices: o.max_devices,
-        max_metrics: o.max_metrics, stations: [], places: Map.new(), events: [], rebirths: [],
+        max_metrics: o.max_metrics, max_values: o.max_values, stations: [], places: Map.new(), events: [], rebirths: [],
     }
 }
 
@@ -187,7 +200,7 @@ fn Plant.hear(mut p: Plant, m: skeyti.Message, now: u64, wall: u64) {
     let known = parse_topic(m.topic)
     let .Some(what) = known else { p.events.push(.Ignored(m.topic.clone())); return }
     // Nothing from an edge node is ever retained. What is may be from last year.
-    let read: Option<Incoming> = if m.retain { .None } else { try { .Some(read_payload(m.payload, p.max_metrics)?) } catch { _ => .None } }
+    let read: Option<Incoming> = if m.retain { .None } else { try { .Some(read_payload(m.payload, p.max_metrics, p.max_values)?) } catch { _ => .None } }
     let .Some(payload) = move read else { p.events.push(.Ignored(m.topic.clone())); return }
     let verb = what.1
     // NDEATH was written before the connection, and has no place in the sequence.
@@ -316,18 +329,20 @@ priv fn tags_of(p: Incoming) -> (Tags, u64) {
         // The first of two with one name or alias counts.
         if t.names.contains(name) { skipped = skipped + 1; continue() }
         let kind = type_of(m.kind ?? 0)
-        let value: Option<Value> = if kind is .Some(k) { if m.is_null { .Some(.Null(k)) } else { typed(m.raw, k) } } else { .None }
-        if value.is_none() { skipped = skipped + 1 }
+        let value: Option<Value> = if kind is .Some(k) && fits(k, .Metric) { valued(m.raw, m.is_null, k, .None) } else { .None }
+        if value.is_none() || m.uneven { skipped = skipped + 1 }
+        let got = properties_of(m.properties, [])
+        skipped = skipped + got.1
         t.names.insert(name.clone(), t.all.len())
         if m.alias is .Some(alias) && !t.aliases.contains(alias) { t.aliases.insert(alias, t.all.len()) }
-        t.all.push(Tag { name: name.clone(), alias: m.alias, value: move value, timestamp: m.timestamp })
+        t.all.push(Tag { name: name.clone(), alias: m.alias, value: move value, timestamp: m.timestamp, properties: got.0.clone() })
     }
     (t, skipped)
 }
 
 priv fn readings_of(t: Tags) -> Vec<Reading> {
     let all: Vec<Reading> = []
-    for x in t.all { if x.value is .Some(v) { all.push(Reading { name: x.name.clone(), value: v.clone(), timestamp: x.timestamp }) } }
+    for x in t.all { if x.value is .Some(v) { all.push(Reading { name: x.name.clone(), value: v.clone(), timestamp: x.timestamp, properties: x.properties.clone() }) } }
     all
 }
 
@@ -412,13 +427,17 @@ priv fn learn_all(mut tags: Tags, p: Incoming) -> News {
         // A type that cannot be read was skipped in the birth already.
         let .Some(kind) = kind_of(tags.all[i]) else { n.skipped = n.skipped + 1; continue() }
         let same = m.kind.is_none() || m.kind == .Some(kind.code())
-        let value: Option<Value> = if !same { .None } else if m.is_null { .Some(.Null(kind)) } else { typed(m.raw, kind) }
+        let value: Option<Value> = if !same { .None } else { valued(m.raw, m.is_null, kind, tags.all[i].value.clone()) }
         let .Some(v) = move value else { n.skipped = n.skipped + 1; n.unknown = true; continue() }
         // Without its own time a metric has that of the message.
         let timestamp: Option<u64> = if m.timestamp.is_some() { m.timestamp } else { p.timestamp }
-        let r = Reading { name: tags.all[i].name.clone(), value: v.clone(), timestamp }
+        let got = properties_of(m.properties, tags.all[i].properties)
+        n.skipped = n.skipped + got.1 + (if m.uneven { 1u64 } else { 0u64 })
+        let r = Reading { name: tags.all[i].name.clone(), value: v.clone(), timestamp, properties: got.0.clone() }
         if m.historical { n.old.push(move r); continue() }
-        tags.all[i].value = .Some(move v)
+        let old: Value = tags.all[i].value.clone() ?? .Null(kind)
+        tags.all[i].value = .Some(merged(old, v))
+        tags.all[i].properties = joined(tags.all[i].properties, got.0)
         tags.all[i].timestamp = timestamp
         n.fresh.push(move r)
     }
@@ -469,7 +488,7 @@ fn Plant.current(p: Plant, node: NodeId, device: Option<str>, name: str) -> Opti
     } else if p.stations[at].tags.names.lookup(name) is .Some(k) { tag = .Some(p.stations[at].tags.all[k].clone()) }
     let .Some(t) = move tag else { return .None }
     let .Some(value) = t.value.clone() else { return .None }
-    .Some(Current { value, timestamp: t.timestamp, stale_since })
+    .Some(Current { value, timestamp: t.timestamp, stale_since, properties: t.properties.clone() })
 }
 
 /// A command (tck-id-topics-ncmd-mqtt, tck-id-payloads-ncmd-seq): QoS 0, not retained, no `seq`.
@@ -496,12 +515,14 @@ priv fn orders(tags: Tags, writes: Vec<Reading>, wall: u64) -> Vec<Entry> fails 
         let .Some(i) = tags.names.lookup(w.name) else { fail HostError.UnknownMetric { name: w.name.clone() } }
         let .Some(kind) = kind_of(tags.all[i]) else { fail HostError.UnknownMetric { name: w.name.clone() } }
         if w.value.kind() != kind { fail HostError.WrongType { name: w.name.clone(), declared: kind } }
-        if !is_writable(w.value) { fail HostError.BadValue { name: w.name.clone() } }
+        if !is_writable(w.value) || !are_proper(w.properties, 0) { fail HostError.BadValue { name: w.name.clone() } }
+        let defines = w.value is .Template(t) && t.of.is_none()
+        if tags.all[i].value is .Some(v) && (defines || !suits(v, w.value)) { fail HostError.BadTemplate { name: w.name.clone() } }
         // An alias that an earlier metric has too would write to that one.
         let mine = if tags.all[i].alias is .Some(a) { tags.aliases.lookup(a) == .Some(i) } else { false }
         let alias: Option<u64> = if mine { tags.all[i].alias } else { .None }
         let name: Option<str> = if mine { .None } else { .Some(w.name.clone()) }
-        out.push(Entry { name, alias, timestamp: w.timestamp ?? wall, typed: false, historical: false, transient: false, value: w.value.clone() })
+        out.push(Entry { name, alias, timestamp: w.timestamp ?? wall, typed: false, historical: false, transient: false, value: w.value.clone(), properties: w.properties.clone() })
     }
     out
 }
@@ -551,9 +572,9 @@ pub linear struct HostApp {
     priv rival: u64,
 }
 
-/// A host for the server at `address`. It connects on the first `next`. The client identifier has to
+/// A host for the server at `place`. It connects on the first `next`. The client identifier has to
 /// be unique, like `options.id`.
-pub fn HostApp.new(address: std.sys.SocketAddr, move options: HostOptions) -> HostApp
+pub fn HostApp.new(move place: skeyti.Place, move options: HostOptions) -> HostApp
     needs { std.sys.Poll, std.sys.Clock, skeyti.Store }
     fails { HostError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
 {
@@ -567,7 +588,7 @@ pub fn HostApp.new(address: std.sys.SocketAddr, move options: HostOptions) -> Ho
     with.session.connect.will = .Some(state_will(id, stamp))
     // `close` says goodbye itself, with the time of the goodbye.
     with.session.will_on_leaving = false
-    let client = skeyti.Client.new(address, move with)?
+    let client = skeyti.Client.new(move place, move with)?
     HostApp { client, plant, id, groups, asked: .None, birth: .None, again: false, online: false, stamp, connects: 0, rival: 0 }
 }
 
@@ -605,7 +626,7 @@ pub fn HostApp.request_rebirth(mut h: HostApp, node: NodeId) needs { std.sys.Clo
 
 /// Runs the host until something happened or `timeout` nanoseconds passed. Call it again and again: see
 /// `skeyti.Client.next`.
-pub fn HostApp.next(mut h: HostApp, timeout: u64) -> Option<HostEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+pub fn HostApp.next(mut h: HostApp, timeout: u64) -> Option<HostEvent> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
     let start = std.sys.Clock.now()
     loop {
         let now = std.sys.Clock.now()
@@ -725,7 +746,7 @@ priv fn HostApp.hear_state(mut h: HostApp, m: skeyti.Message) {
 
 /// Says that this host is offline (tck-id-host-topic-phid-death-payload-disconnect-clean), waits for the
 /// server to have that, and closes the connection. Takes at most about two seconds.
-pub fn HostApp.close(move h: HostApp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+pub fn HostApp.close(move h: HostApp) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
     let start = std.sys.Clock.now()
     let last: Option<skeyti.Ticket> = .None
     if h.client.is_online() { last = try { .Some(h.client.publish(state_message(h.id, false, std.num.max(wall_ms(), h.stamp)))?) } catch { _ => .None } }

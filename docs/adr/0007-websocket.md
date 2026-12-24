@@ -1,6 +1,6 @@
 # 0007: WebSocket as a layer between the socket and the decoder
 
-**Why this one.** Blood 0.0.22 has no TLS in its standard library, only the primitives and the machine's
+**Why this one.** (TLS came later, ADR 0016.) Blood 0.0.22 has no TLS in its standard library, only the primitives and the machine's
 root certificates. TLS would mean a second unaudited package, or our own. MQTT 5 is a decision of its
 own. WebSocket needs neither.
 

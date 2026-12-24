@@ -15,6 +15,10 @@ pub const MAX_REQUESTS: u64 = 64
 /// Packets that may wait to be written before a QoS 0 publish is refused.
 pub const MAX_OUTBOX: u64 = 1024
 
+/// Packets that may wait for the end of a `reauthenticate`. No honest server makes it more: it may have 65535
+/// publishes under way (4.9), each good for two answers, beside what the program asks for.
+priv const MAX_HELD: u64 = 140000
+
 pub const SECOND: u64 = 1000000000
 
 @derive(Eq, Hash)
@@ -24,7 +28,8 @@ pub struct Options {
     pub window: Window = 20,
     /// QoS 1 and 2 publishes held while offline or while the window is full.
     pub max_queue: u64 = 1000,
-    /// How long the server may take to answer CONNECT and PINGREQ, in nanoseconds.
+    /// How long the server may take to answer CONNECT and PINGREQ, in nanoseconds. With `auth` the whole
+    /// exchange has to fit in it, the time that the program or SCRAM needs for an answer included.
     pub reply_timeout: u64 = 10000000000,
     /// Publishes the will also when the client leaves on purpose: at QoS 0, right before DISCONNECT.
     /// With MQTT 5 the server is asked to publish it as well (reason 0x04). Sparkplug wants both.
@@ -35,6 +40,8 @@ pub struct Options {
     /// MQTT 5 only: how many topics may be sent as an alias, if the server allows as many. The first ones
     /// published on a connection get them, so this pays off for a client with few topics that are long.
     pub aliases_out: u16 = 0,
+    /// MQTT 5 only: enhanced authentication (4.12), beside or instead of a user name and password.
+    pub auth: Option<Auth> = .None,
 }
 
 @derive(Eq, Hash)
@@ -108,13 +115,19 @@ pub enum Down {
     Storage { kind: std.sys.IoKind },
     /// The WebSocket under the connection could not be opened, or ended.
     WebSocket { error: WebSocketError },
+    /// The server's part of a SCRAM login was wrong. It may not be the server you mean.
+    Login { error: ScramError },
+    /// The server's name gave no address.
+    Lookup { error: LookupError },
+    /// No TLS with this server, or not any more. Nothing was sent to it in the clear instead.
+    Tls { error: TlsError },
 }
 
 impl Hash for Down {
     fn hash(x: Self) -> u64 {
         match x {
             .Asked => 0, .ServerClosed => 1, .Network(_) => 2, .NoReply => 3,
-            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6, .Storage(_) => 7, .WebSocket(_) => 8, .Told(_) => 9,
+            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6, .Storage(_) => 7, .WebSocket(_) => 8, .Told(_) => 9, .Login(_) => 10, .Lookup(_) => 11, .Tls(_) => 12,
         }
     }
 }
@@ -132,6 +145,9 @@ impl Show for Down {
             .Protocol(error) => s.push("Protocol { $error }"),
             .Storage(kind) => s.push("Storage { ${kind.message()} }"),
             .WebSocket(error) => s.push("WebSocket { $error }"),
+            .Login(error) => s.push("Login { $error }"),
+            .Lookup(error) => s.push("Lookup { $error }"),
+            .Tls(error) => s.push("Tls { $error }"),
         }
     }
 }
@@ -155,6 +171,11 @@ pub enum Event {
     Unsubscribed { ticket: Ticket, reasons: Vec<Reason> },
     /// The connection ended before a subscribe or unsubscribe was answered. It may have taken effect.
     RequestLost { ticket: Ticket },
+    /// The server wants to know more before it lets the client in, or stay (`Auth.Own` only): call `answer`.
+    Challenged { data: Secret },
+    /// `reauthenticate` worked. `data` is what the server said with its consent; with SCRAM it was checked
+    /// and is left out.
+    Reauthenticated { data: Secret },
 }
 
 @derive(Copy, Eq, Show)
@@ -191,6 +212,10 @@ pub enum ProtocolError {
     WrongGrantCount { id: PacketId },
     /// MQTT 5: a topic alias over `aliases_in`, or one that no topic was given for (3.3.2.3.4).
     TopicAlias,
+    /// MQTT 5: an authentication method that is not the one of this connection, or none where it has to stand (4.12).
+    AuthMethod,
+    /// MQTT 5: more publishes at once than anybody may have under way (4.9).
+    TooMany,
 }
 
 @derive(Copy, Eq, Hash)
@@ -294,6 +319,9 @@ pub struct Session {
     priv open: u64,
     /// Sent and unacknowledged, in the order first sent. At most `options.window`.
     priv outgoing: Vec<Outgoing>,
+    /// QoS 2 identifiers of publishes we gave up, that the server may still hold. PUBREL goes out on every
+    /// connection until PUBCOMP comes. They count towards the window, as a server counts them.
+    priv freeing: Vec<u16>,
     /// Not sent yet, in order. At most `options.max_queue`.
     priv queue: Fifo<Queued>,
     /// QoS 2 identifiers delivered and not released by the server yet (4.3.3). At most 65535.
@@ -314,6 +342,14 @@ pub struct Session {
     /// those behind ours. At most `options.aliases_in` and `limits.aliases`.
     priv names_in: Vec<str>,
     priv names_out: Vec<str>,
+    /// The method that the last CONNECT named, empty for none, and the exchange under way: one at most.
+    priv method: str,
+    priv talk: Vec<AuthTalk>,
+    /// AUTH packets to write. While one is under way on a live connection they are all that is written.
+    priv auth_out: Fifo<Packet>,
+    /// Exchanges begun, and what SCRAM can use again: one at most.
+    priv logins: u64,
+    priv salted: Vec<Salted>,
     /// Something `save` writes has changed since `mark_saved`.
     priv unsaved: bool,
 }
@@ -322,12 +358,24 @@ pub struct Session {
 priv fn unsupported(all: Vec<Property>) -> Option<EncodeError> {
     for p in all {
         match p {
-            // Aliases have options of their own. The others: enhanced authentication, and what only a server may send.
+            // All but the last have options of their own. That one only a server may send, or `subscribe_as`.
             .TopicAlias(_) | .TopicAliasMaximum(_) | .AuthMethod(_) | .AuthData(_) | .SubscriptionId(_) => return .Some(.NotSupported(p.id())),
             _ => (),
         }
     }
     .None
+}
+
+/// Checks that `c` can be sent, with what `auth` adds to it.
+priv fn check_connect(c: Connect, auth: Option<Auth>) fails { EncodeError } {
+    let whole = c.clone()
+    if auth is .Some(a) {
+        if a.method().is_empty() { fail EncodeError.BadProperty { id: 0x15 } }
+        let (said, _) = a.open(0, 0)
+        for p in said { whole.properties.push(p.clone()) }
+    }
+    let version = c.version
+    let _ = checked_size(version, .Connect(move whole))?
 }
 
 /// Fails when `options.connect` cannot be sent.
@@ -343,13 +391,13 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
     if unsupported(options.connect.properties) is .Some(e) { fail e }
     if options.connect.version is .V311 && (options.aliases_in > 0 || options.aliases_out > 0) { fail EncodeError.NotInVersion }
     if options.aliases_in > 0 { options.connect.properties.push(.TopicAliasMaximum(options.aliases_in)) }
-    let connect = Packet.Connect(options.connect.clone())
-    let _ = checked_size(options.connect.version, connect)?
+    check_connect(options.connect, options.auth)?
     let limits = Limits { keep_alive: options.connect.keep_alive }
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
-        outgoing: [], queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
-        last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, names_in: [], names_out: [], unsaved: false,
+        outgoing: [], freeing: [], queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
+        last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, names_in: [], names_out: [],
+        method: "", talk: [], auth_out: Fifo.new(), logins: 0, salted: [], unsaved: false,
     }
 }
 
@@ -363,7 +411,11 @@ pub fn Session.server_properties(s: Session) -> Vec<Property> { s.said.clone() }
 pub fn Session.unfinished(s: Session) -> u64 { s.open }
 
 /// Packets waiting in `take_packet`.
-pub fn Session.backlog(s: Session) -> u64 { s.outbox.len() }
+pub fn Session.backlog(s: Session) -> u64 { s.auth_out.len() + (if s.is_held() { 0 } else { s.outbox.len() }) }
+
+/// Whether everything but AUTH waits. The standard lets it go on (4.12.1), but Mosquitto 2.0.18 hangs up on
+/// whatever comes before a new login is over.
+priv fn Session.is_held(s: Session) -> bool { s.is_online() && !s.talk.is_empty() }
 
 /// Whether `save` would write something the last saved bytes don't say. To keep the session across a
 /// restart, save it whenever this is true and before calling `take_packet`: a packet may promise the
@@ -375,7 +427,8 @@ pub fn Session.mark_saved(mut s: Session) { s.unsaved = false }
 
 /// The next packet to write. `now` counts as the moment it is sent.
 pub fn Session.take_packet(mut s: Session, now: u64) -> Option<Packet> {
-    if s.outbox.is_empty() { return .None }
+    if s.auth_out.pop() is .Some(p) { s.last_sent = now; return .Some(p) }
+    if s.outbox.is_empty() || s.is_held() { return .None }
     if s.phase is .Connecting { since, asked: false } { s.phase = .Connecting { since, asked: true } }
     s.last_sent = now
     if s.limits.aliases == 0 { return s.outbox.pop() }
@@ -433,7 +486,7 @@ priv fn Session.new_id(mut s: Session) -> PacketId {
         let n = s.next_id
         s.next_id = if n == 65535 { 1 } else { n + 1 }
         if PacketId.check(n) is .Some(id) {
-            let used = s.outgoing.find_index { o => o.id == id }.is_some() || s.requests.find_index { r => r.id == id }.is_some()
+            let used = s.outgoing.find_index { o => o.id == id }.is_some() || s.freeing.contains(n) || s.requests.find_index { r => r.id == id }.is_some()
             if !used { return id }
         }
         continue()
@@ -448,13 +501,13 @@ priv fn publish_packet(o: Outgoing, dup: bool) -> Packet {
 
 /// Whether a new publish may go out now.
 priv fn Session.has_room(s: Session) -> bool {
-    s.outgoing.len() < std.num.min(s.options.window.to_u64(), s.limits.in_flight)
+    s.outgoing.len() + s.freeing.len() < std.num.min(s.options.window.to_u64(), s.limits.in_flight)
 }
 
 /// Sends again what waits for it, then moves queued publishes into the window, oldest first.
 priv fn Session.fill_window(mut s: Session) {
     if !s.is_online() { return }
-    let flying = s.outgoing.count { o => !(o.trip is .Waits) }
+    let flying = s.outgoing.count { o => !(o.trip is .Waits) } + s.freeing.len()
     for i in 0..s.outgoing.len() {
         if s.outgoing[i].trip is .Waits && flying < s.limits.in_flight {
             flying = flying + 1
@@ -562,11 +615,115 @@ pub fn Session.connected(mut s: Session, now: u64) {
     // The next process has to know that a CONNECT may have been out, if it has anything to doubt.
     if !s.in_doubt && s.has_exchanges() { s.unsaved = true }
     s.outbox.clear()
-    s.outbox.push(.Connect(s.options.connect.clone()))
+    let connect = s.options.connect.clone()
+    for p in s.open_talk(now) { connect.properties.push(p.clone()) }
+    s.outbox.push(.Connect(move connect))
     s.phase = .Connecting { since: now, asked: false }
     s.last_sent = now
     s.last_received = now
     s.ping_since = .None
+}
+
+/// Begins the exchange that `options.auth` asks for, if it does, and gives what to say.
+priv fn Session.open_talk(mut s: Session, now: u64) -> Vec<Property> {
+    s.method = ""
+    s.talk.clear()
+    s.auth_out.clear()
+    let .Some(a) = s.options.auth else { return [] }
+    s.logins = s.logins + 1
+    let (said, talk) = a.open(now, s.logins)
+    s.method = a.method()
+    s.talk.push(move talk)
+    said
+}
+
+/// Replaces how the client proves who it is, from the next CONNECT or `reauthenticate` on: a fresh token,
+/// say. An exchange under way goes on as it began. After a failure the old one stays.
+pub fn Session.set_auth(mut s: Session, auth: Option<Auth>) fails { EncodeError } {
+    check_connect(s.options.connect, auth)?
+    s.options.auth = auth.clone()
+}
+
+/// Puts AUTH with `code` into the outbox, unless it is too large.
+priv fn Session.say_auth(mut s: Session, code: u8, move properties: Vec<Property>) fails { AuthError } {
+    let p = Packet.Auth { reason: Reason { code }, properties }
+    let size = try { checked_size(.V5, p)? } catch { error => fail AuthError.Invalid { error } }
+    // Before CONNACK nobody has named a limit.
+    if s.is_online() && size > s.limits.packet { fail AuthError.Refused { reason: Reason { code: 0x95 } } }
+    s.auth_out.push(move p)
+}
+
+/// Answers the last `Event.Challenged`. Empty `data` is left out.
+pub fn Session.answer(mut s: Session, data: Vec<u8>) fails { AuthError } {
+    if s.talk.is_empty() || !(s.talk[0].step is .Program) { fail AuthError.NotAsked }
+    let method = s.method.clone()
+    s.say_auth(0x18, auth_properties(method, data.clone()))?
+    s.talk[0].step = .Server
+}
+
+/// Proves again who this client is, on the same connection and with the same method (4.12.1): before a token
+/// runs out, say. Ends with `Event.Reauthenticated`, or the server ends the connection. What else
+/// there is to send waits for the end of it; messages still come in.
+pub fn Session.reauthenticate(mut s: Session, now: u64) fails { AuthError } {
+    if !s.is_online() { fail AuthError.Offline }
+    if !s.talk.is_empty() { fail AuthError.Busy }
+    let .Some(a) = s.options.auth else { fail AuthError.OtherMethod }
+    if a.method() != s.method { fail AuthError.OtherMethod }
+    s.logins = s.logins + 1
+    let (said, talk) = a.open(now, s.logins)
+    s.say_auth(0x19, move said)?
+    s.talk.push(move talk)
+}
+
+/// The server's data in `properties`, whose method has to be that of this connection (4.12).
+priv fn Session.data_of(s: Session, properties: Vec<Property>) -> Vec<u8> fails { Down } {
+    let (method, data) = auth_of(properties)
+    let named = method ?? ""
+    if named != s.method || (method.is_some() && s.method.is_empty()) || (method.is_none() && !data.is_empty()) {
+        fail Down.Protocol { error: .AuthMethod }
+    }
+    data
+}
+
+/// The server let us in, or stay: checks that it was its turn, and that it may be believed.
+priv fn Session.end_talk(mut s: Session, data: Vec<u8>) fails { Down } {
+    if s.talk.is_empty() { return }
+    match s.talk[0].step {
+        .Server => (),
+        .Program => fail Down.Protocol { error: .Unexpected },
+        .Opened { .. } => fail Down.Login { error: .WrongServer },
+        .Proven(signature) => try { scram_verify(signature, data)? } catch { error => fail Down.Login { error } },
+    }
+    s.talk.clear()
+}
+
+/// Takes AUTH from the server (3.15).
+priv fn Session.authenticate(mut s: Session, reason: Reason, properties: Vec<Property>) fails { Down } {
+    // Only after CONNECT or AUTH with a method, and only a client starts again. The consent to a CONNECT is CONNACK.
+    let done = reason.code == 0
+    if s.talk.is_empty() || (reason.code != 0x18 && !(done && s.is_online())) { fail Down.Protocol { error: .Unexpected } }
+    // Success with nothing at all is allowed (3.15.2.1).
+    let data: Vec<u8> = if done && properties.is_empty() { [] } else { s.data_of(properties)? }
+    if done {
+        let own = s.talk[0].step is .Server
+        s.end_talk(data)?
+        s.events.push(.Reauthenticated(Secret { bytes: if own { data } else { [] } }))
+        return
+    }
+    let next: AuthStep = match s.talk[0].step {
+        .Program => fail Down.Protocol { error: .Unexpected },
+        .Proven(_) => fail Down.Login { error: .Malformed },
+        .Server => {
+            s.events.push(.Challenged(Secret { bytes: data }))
+            .Program
+        },
+        .Opened { login, nonce } => {
+            let ScramProof { message, signature } = try { login.prove(login.opening(nonce), nonce, data, mut s.salted)? } catch { error => fail Down.Login { error } }
+            s.auth_out.push(.Auth { reason, properties: auth_properties(s.method, std.bytes.of_str(message)) })
+            .Proven(signature)
+        },
+    }
+    s.talk[0].step = move next
 }
 
 /// Whether any QoS 1 or 2 exchange is under way, in either direction.
@@ -594,6 +751,15 @@ pub fn Session.disconnected(mut s: Session, why: Down) {
     s.phase = .Offline
     s.outbox.clear()
     s.ping_since = .None
+    s.talk.clear()
+    s.auth_out.clear()
+    // Nobody waits for the answer any more, and it would not suit the next question.
+    let left: Fifo<Event> = Fifo.new()
+    while !s.events.is_empty() {
+        let .Some(e) = s.events.pop() else { break }
+        if !(e is .Challenged(_)) { left.push(move e) }
+    }
+    s.events = move left
     s.events.push(.Disconnected(why))
     for r in move std.mem.take(mut s.requests) { s.events.push(.RequestLost(r.ticket)) }
     if s.options.connect.clean_session { end_session(mut s) }
@@ -609,6 +775,9 @@ priv fn end_session(mut s: Session) {
 /// Sends DISCONNECT, which also makes the server drop the will (3.14), unless `will_on_leaving`.
 pub fn Session.disconnect(mut s: Session) {
     if !s.is_online() { return }
+    // Nothing waits for a new login any more.
+    s.talk.clear()
+    s.auth_out.clear()
     if s.options.will_on_leaving && s.options.connect.will is .Some(w) {
         let last = Publish { topic: w.topic.clone(), payload: w.payload.clone(), retain: w.retain, properties: w.properties.clone() }
         // The one property that only a will can have.
@@ -626,7 +795,7 @@ pub fn Session.disconnect(mut s: Session) {
 pub fn Session.set_will(mut s: Session, will: Option<Will>) fails { EncodeError } {
     let connect = s.options.connect.clone()
     connect.will = will.clone()
-    let _ = checked_size(connect.version, .Connect(connect.clone()))?
+    check_connect(connect, s.options.auth)?
     s.options.connect = move connect
 }
 
@@ -661,11 +830,13 @@ priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<P
         // The server forgot which QoS 2 identifiers it had seen. Sending those publishes again could
         // deliver them twice, so they end here. QoS 1 may arrive twice and is sent again.
         s.incoming.clear()
+        if !s.freeing.is_empty() { s.unsaved = true }
+        s.freeing.clear()
         s.lose { o => o.message.qos == 2 }
     } else if s.in_doubt {
         // The session may be a new one that never saw our identifiers: same rule. In case it is the
         // old one after all, PUBREL frees them there.
-        for o in s.outgoing { if o.message.qos == 2 { s.outbox.push(.PubRel(o.id)) } }
+        for o in s.outgoing { if o.message.qos == 2 { let n: u16 = o.id; s.freeing.push(n) } }
         s.lose { o => o.message.qos == 2 }
         for h in mut s.incoming { h.stale = true }
     }
@@ -675,9 +846,10 @@ priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<P
         // What this server will not take cannot be sent again, and nobody can say what became of the
         // first copy. PUBREL frees the identifier in case it is known there.
         let limits = s.limits
-        for o in s.outgoing { if o.message.qos == 2 && is_hopeless(limits, o) { s.outbox.push(.PubRel(o.id)) } }
+        for o in s.outgoing { if o.message.qos == 2 && is_hopeless(limits, o) { let n: u16 = o.id; s.freeing.push(n) } }
         s.lose { o => is_hopeless(limits, o) }
     }
+    for n in s.freeing { if PacketId.check(n) is .Some(id) { s.outbox.push(.PubRel(id)) } }
     // Unfinished publishes go out again with their identifiers, in their first order (4.4, 4.6). With
     // MQTT 5 `fill_window` sends them, as many at a time as the server takes.
     for i in 0..s.outgoing.len() {
@@ -775,6 +947,12 @@ pub fn Session.receive(mut s: Session, move p: Packet, now: u64) fails { Down } 
         if p is .Disconnect { fail Down.Told { reason: Reason { code: 0 } } }
         if p is .DisconnectWith(reason) && reason.is_failure() { fail Down.Told { reason } }
     }
+    if s.is_held() && s.outbox.len() > MAX_HELD { fail Down.Protocol { error: .TooMany } }
+    if p is .Auth { reason, properties } { return s.authenticate(reason, properties)? }
+    if s.phase is .Connecting { .. } && p is .Welcome { properties, .. } {
+        let data = s.data_of(properties)?
+        s.end_talk(data)?
+    }
     try { s.handle(move p)? } catch { error => fail Down.Protocol { error } }
 }
 
@@ -818,6 +996,13 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
             s.outbox.push(.PubRel(id))
         },
         .PubComp(id) => {
+            let n: u16 = id
+            if s.freeing.contains(n) {
+                s.unsaved = true
+                s.freeing.retain { f => f != n }
+                s.fill_window()
+                return
+            }
             let .Some(at) = s.find(id) else { return }
             if !(s.outgoing[at].stage is .Released) { fail ProtocolError.WrongAck { id } }
             s.ended(at, .Acknowledged)
@@ -831,7 +1016,7 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
         .UnsubAck(id) => s.answered(id, .Dropped)?,
         .PingResp => { s.ping_since = .None },
         .Connect(_) | .ConnAck(_) | .Subscribe { .. } | .SubscribeWith { .. } | .Unsubscribe { .. } | .PingReq | .Disconnect => fail ProtocolError.Unexpected,
-        .Welcome { .. } | .DisconnectWith(_) => fail ProtocolError.Unexpected,
+        .Welcome { .. } | .DisconnectWith(_) | .Auth { .. } => fail ProtocolError.Unexpected,
     }
 }
 
@@ -840,6 +1025,14 @@ priv fn Session.ping_after(s: Session) -> u64 { s.limits.keep_alive.to_u64() * S
 
 /// When `tick` has something to do next, if ever.
 pub fn Session.deadline(s: Session) -> Option<u64> {
+    let quiet = s.quiet_deadline()
+    if !s.is_online() || s.talk.is_empty() { return quiet }
+    let end = s.talk[0].since + s.options.reply_timeout
+    .Some(std.num.min(quiet ?? end, end))
+}
+
+/// `deadline` without the end of a `reauthenticate`.
+priv fn Session.quiet_deadline(s: Session) -> Option<u64> {
     match s.phase {
         .Offline => .None,
         .Connecting { since, .. } => .Some(since + s.options.reply_timeout),
@@ -861,11 +1054,21 @@ pub fn Session.awaits_ping(s: Session) -> bool { s.ping_since.is_some() }
 /// and pass that to `disconnected`. A ping goes out when either direction was silent for a while, so
 /// a dead connection is noticed even by a client that only publishes at QoS 0 (3.1.2.10).
 pub fn Session.tick(mut s: Session, now: u64) fails { Down } {
-    let .Some(at) = s.deadline() else { return }
+    if s.is_online() && !s.talk.is_empty() && now >= s.talk[0].since + s.options.reply_timeout { fail Down.NoReply }
+    let .Some(at) = s.quiet_deadline() else { return }
     if now < at { return }
     if s.phase is .Connecting { .. } || s.ping_since.is_some() { fail Down.NoReply }
     s.outbox.push(.PingReq)
     s.ping_since = .Some(now)
+}
+
+/// Sends a ping if one is due. Unlike `tick` it blames nobody, so it may come before reading.
+fn Session.ping_if_due(mut s: Session, now: u64) {
+    if !s.is_online() || s.ping_since.is_some() { return }
+    if s.quiet_deadline() is .Some(at) && now >= at {
+        s.outbox.push(.PingReq)
+        s.ping_since = .Some(now)
+    }
 }
 
 /// A first-in, first-out queue that can be compared and hashed, which `std.VecDeque` cannot be in

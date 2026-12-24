@@ -1,0 +1,197 @@
+/// Servers with a name, on the simulated network and with names made up for the test.
+namespace skeyti.tests
+
+fn place_of(text: str) -> Option<skeyti.Place> { try { .Some(skeyti.Place.parse(text)?) } catch { _ => .None } }
+
+/// The `n`th machine: 127.0.0.n.
+fn machine(n: u8) -> std.sys.SocketAddr fails { std.Malformed } { std.sys.SocketAddr.parse("127.0.0.$n:$PORT")? }
+
+fn found(host: str, avoid: Option<std.sys.SocketAddr>) -> Result<Vec<std.sys.SocketAddr>, skeyti.LookupError> needs { std.sys.Dns } {
+    let p: skeyti.Place = .Name { host: host.clone(), port: PORT }
+    try p.find(avoid)
+}
+
+fn named_client(host: str) -> skeyti.Client needs { std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
+    let connect = skeyti.Connect { client_id: "sim", clean_session: false, keep_alive: 20 }
+    skeyti.Client.new(.Name { host: host.clone(), port: PORT }, skeyti.ClientOptions {
+        session: skeyti.Options { connect: move connect }, backoff: skeyti.Backoff { first: 100 * MS, max: 1600 * MS }, dial_timeout: 2000 * MS,
+    })?
+}
+
+test "a place as text, and what is none" {
+    assert place_of("127.0.0.1:1883") == .Some(.Address(std.sys.SocketAddr.localhost(1883)))
+    assert place_of("[::1]:1883") == .Some(.Address(std.sys.SocketAddr.localhost_v6(1883)))
+    assert place_of("broker.example:1883") == .Some(.Name { host: "broker.example", port: 1883 })
+    assert place_of("Pump-7_a.local:65535") == .Some(.Name { host: "Pump-7_a.local", port: 65535 })
+    for text in ["", ":", "broker", "broker:", ":1883", "broker:0", "broker:65536", "broker:123456", "broker:18446744073709551617", "broker:+80", "broker:1 ", "a b:1", "a/b:1", "a@b:1",
+        "bröker:1", "a:b:1", "::1:1883", "127.0.0.256:1883", "127.1:1883", "2130706433:1883", "a\0b:1"] {
+        assert place_of(text) == .None
+    }
+    let long: str = ""
+    for _ in 0..127 { long.push("a.") }
+    assert place_of("${long[0..253]}:1").is_some()
+    assert place_of("${long}:1") == .None
+    // What is shown can be read again.
+    for text in ["127.0.0.1:1883", "[::1]:1883", "broker.example:1883"] { if place_of(text) is .Some(p) { assert "$p" == text } }
+}
+
+test "the addresses of a name: in order, once each, not too many" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("b", ["127.0.0.2", "::1", "127.0.0.2", "127.0.0.3"])
+        let two = machine(2)?
+        let three = machine(3)?
+        let six = std.sys.SocketAddr.localhost_v6(PORT)
+        assert found("b", .None) == .Ok([two, six, three])
+        assert found("b", .Some(two)) == .Ok([six, three, two])
+        assert found("b", .Some(machine(9)?)) == .Ok([two, six, three])
+        // The same address in other words, and words that are none.
+        std.sys.DnsTable.set("b", ["::1", "0:0:0:0:0:0:0:1", "nonsense"])
+        assert found("b", .None) == .Ok([six])
+        std.sys.DnsTable.set("b", ["nonsense"])
+        assert found("b", .None) == .Err(.NotFound)
+        let many: Vec<str> = []
+        for n in 1..100 { many.push("10.0.0.$n") }
+        std.sys.DnsTable.set("b", many)
+        assert (found("b", .None).unwrap_or([])).len() == skeyti.MAX_ADDRESSES
+        assert found("nobody", .None) == .Err(.NotFound)
+        for bad in ["", "a b", "127.1", "a:1"] { assert found(bad, .None) == .Err(.Invalid) }
+        std.sys.DnsTable.set_error("b", .TemporaryFailure { host: "b" })
+        assert found("b", .None) == .Err(.Unavailable)
+        std.sys.DnsTable.set_error("b", .Platform { host: "b", code: -11 })
+        assert found("b", .None) == .Err(.Other { code: -11 })
+    }
+}
+
+test "a name that is not there yet is asked for again, and a server that moved is found" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let old = Server.start_on(machine(2)?)?
+        let c = named_client("broker")?
+        errdefer { let _ = c.close() }
+        let t = c.publish(numbered(1, 1))?
+        // The machine starts before its network does.
+        assert run(mut c, mut old, skeyti.SECOND) == .Some(.Disconnected(.Lookup(.NotFound)))
+        assert run(mut c, mut old, skeyti.SECOND) == .Some(.Disconnected(.Lookup(.NotFound)))
+        std.sys.DnsTable.set("broker", ["127.0.0.2"])
+        assert run(mut c, mut old, skeyti.SECOND) == .Some(.Connected(false))
+        assert run(mut c, mut old, skeyti.SECOND) == .Some(.Published { ticket: t, outcome: .Acknowledged })
+        old.stop()
+        let new = Server.start_on(machine(3)?)?
+        std.sys.DnsTable.set("broker", ["127.0.0.3"])
+        assert run(mut c, mut new, skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
+        assert run(mut c, mut new, skeyti.SECOND) == .Some(.Connected(false))
+        assert new.dials == 1
+        let _ = c.close()
+        new.stop()
+    }
+}
+
+test "what cannot be a name stops the client" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let c = named_client("not a name")?
+        errdefer { let _ = c.close() }
+        assert c.next(skeyti.SECOND) == .Some(.Disconnected(.Lookup(.Invalid)))
+        assert c.is_stopped()
+        let _ = c.close()
+    }
+}
+
+test "one attempt goes through all addresses before it fails" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        // Nobody listens on the first, packets to the second vanish, and the third is well.
+        let hole = Server.start_on(machine(3)?)?
+        let v = Server.start_on(machine(4)?)?
+        // Only a connection that takes a moment can get lost on the way.
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: MS })
+        std.sim.Env.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.of(0x7F000003, PORT))
+        std.sys.DnsTable.set("broker", ["127.0.0.2", "127.0.0.3", "127.0.0.4"])
+        let c = named_client("broker")?
+        errdefer { let _ = c.close() }
+        let start = std.sys.Clock.now()
+        assert run(mut c, mut v, 10 * skeyti.SECOND) == .Some(.Connected(false))
+        assert std.sys.Clock.now() - start >= 2000 * MS
+        assert c.connects() == 1
+        // Without the third there is one failure, not three, and then a wait.
+        v.stop()
+        assert c.next(10 * skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
+        std.sys.DnsTable.set("broker", ["127.0.0.3", "127.0.0.2"])
+        let again = std.sys.Clock.now()
+        assert c.next(10 * skeyti.SECOND) is .Some(.Disconnected(.Network(_)))
+        assert std.sys.Clock.now() - again >= 2000 * MS
+        std.sys.DnsTable.set("broker", ["127.0.0.2", "127.0.0.3"])
+        assert c.next(10 * skeyti.SECOND) == .Some(.Disconnected(.NoReply))
+        let _ = c.close()
+        hole.stop()
+    }
+}
+
+test "an address that is refused on the spot costs no time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let v = Server.start_on(machine(4)?)?
+        std.sys.DnsTable.set("broker", ["127.0.0.2", "127.0.0.3", "127.0.0.4"])
+        let c = named_client("broker")?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, 50 * MS) == .Some(.Connected(false))
+        let _ = c.close()
+        v.stop()
+    }
+}
+
+test "an address that takes the connection and leads nowhere comes last the next time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let bad = Server.start_on(machine(2)?)?
+        bad.manner = .Refuse(.ServerUnavailable)
+        let good = Server.start_on(machine(3)?)?
+        std.sys.DnsTable.set("broker", ["127.0.0.2", "127.0.0.3"])
+        let c = named_client("broker")?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut bad, skeyti.SECOND) == .Some(.Disconnected(.Refused(.ServerUnavailable)))
+        assert run(mut c, mut good, skeyti.SECOND) == .Some(.Connected(false))
+        assert bad.dials == 1 && good.dials == 1
+        // One that did let us in is not held against its address, so it stays first.
+        good.hang_up()
+        assert run(mut c, mut good, skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
+        std.sys.DnsTable.set("broker", ["127.0.0.3", "127.0.0.2"])
+        assert run(mut c, mut good, skeyti.SECOND) is .Some(.Connected(_))
+        assert bad.dials == 1 && good.dials == 2
+        let _ = c.close()
+        bad.stop()
+        good.stop()
+    }
+}
+
+test "random names: connected exactly when one of the addresses is well" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        std.sim.Env.seed(seed)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: MS })
+        let r = seed
+        let c = named_client("broker")?
+        errdefer { let _ = c.close() }
+        for round in 0..12 {
+            // Machines 2 to 7 in some order, with at most one that listens. The rest are off, or lost behind a cut cable.
+            let first = r % 6
+            let count = r / 6 % 5 + 1
+            let well = r / 30 % 8
+            let cut = r / 240 % 6
+            r = r / 1440 + round * 7919 + 104729
+            let texts: Vec<str> = []
+            for i in 0..count { texts.push("127.0.0.${(first + i) % 6 + 2}") }
+            std.sys.DnsTable.set("broker", texts)
+            std.sim.Env.heal_all()
+            std.sim.Env.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.of(0x7F000002 + cut.to_u32(), PORT))
+            let v = Server.start_on(machine((well + 2).to_u8())?)?
+            let due = well != cut && well < 6 && (well + 6 - first) % 6 < count
+            let e = run(mut c, mut v, 20 * skeyti.SECOND)
+            if due {
+                assert e == .Some(.Connected(false))
+                assert v.dials == 1
+                v.hang_up()
+                assert run(mut c, mut v, 20 * skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
+            } else {
+                assert e is .Some(.Disconnected(.Network(_))) || e == .Some(.Disconnected(.NoReply))
+                assert v.dials == 0
+            }
+            v.stop()
+        }
+        let _ = c.close()
+    }
+}

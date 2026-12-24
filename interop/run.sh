@@ -56,6 +56,15 @@ for q in 0 1 2; do
 done
 echo "interop: pub and sub against Mosquitto's clients at QoS 0, 1 and 2"
 
+# By name.
+"$work/sub" "localhost:$port" "n/+" 1 1 > "$work/out" 2> "$work/err" &
+waiting=$!
+until_in "$work/err" subscribed
+"$work/pub" "localhost:$port" n/a "by name" 1 || fail "pub to a name"
+wait $waiting || fail "sub to a name"
+same "$work/out" "n/a by name" "sub to a name"
+echo "interop: pub and sub to localhost"
+
 # The same over WebSockets.
 for q in 0 1 2; do
     "$work/sub" "ws://127.0.0.1:$web/mqtt" "w/+" $q 1 > "$work/out" 2> "$work/err" &

@@ -50,7 +50,7 @@ test "MQTT 5 3.1.2.11.2: a session to keep is asked for, unless the caller said 
 }
 
 test "MQTT 5: what this client does not do is refused at once" {
-    let out: Vec<skeyti.Property> = [.TopicAliasMaximum(1), .AuthMethod("m")]
+    let out: Vec<skeyti.Property> = [.TopicAliasMaximum(1), .AuthMethod("m"), .AuthData([1])]
     for p in out {
         let e: Option<skeyti.EncodeError> = try { let _ = skeyti.Session.new(options5(true, [p.clone()]))?; .None } catch { e => .Some(e) }
         assert e is .Some(.NotSupported(_))
@@ -303,4 +303,49 @@ test "MQTT 5: whatever the server sends, every publish ends once and the quota h
         ended = ended + events(mut s).len()
         asked == ended && s.unfinished() == 0
     }
+}
+
+test "a QoS 2 identifier the server may still hold is not used again, takes up room, and is saved" {
+    let s = online5([])?
+    let _ = s.publish(msg("a", 2))?
+    let _ = s.publish(msg("b", 1))?
+    let _ = sent(mut s)
+    s.disconnected(.ServerClosed)
+    s.connected(0)
+    let _ = sent(mut s)
+    s.disconnected(.ServerClosed)
+    // In doubt: identifier 1 is given up. The server takes one publish at a time, and may count that one.
+    greet(mut s, true, [.ReceiveMaximum(1)])
+    assert sent(mut s) == [skeyti.Packet.PubRel(1)]
+    let kept = s.clone()
+    kept.mark_saved()
+    assert give(mut s, .PubComp(1)) == .None
+    assert deliveries(sent(mut s)) == [skeyti.Delivery.AtLeastOnce { id: 2, dup: true }]
+    assert give(mut kept, .PubAck(2)) == .None
+    kept.mark_saved()
+    let gone = kept.clone()
+    assert give(mut kept, .PubComp(1)) == .None
+    assert kept.needs_save()
+    gone.disconnected(.ServerClosed)
+    greet(mut gone, true, [])
+    assert sent(mut gone) == [skeyti.Packet.PubRel(1)]
+    // Once around all 65535 identifiers.
+    for _ in 0..65600 {
+        let _ = gone.publish(msg("c", 1))?
+        for d in deliveries(sent(mut gone)) {
+            if d is .AtLeastOnce { id, .. } {
+                let n: u16 = id
+                assert n != 1
+                let _ = give(mut gone, .PubAck(id))
+            }
+        }
+        let _ = events(mut gone)
+    }
+    gone.mark_saved()
+    gone.disconnected(.ServerClosed)
+    gone.connected(0)
+    let _ = sent(mut gone)
+    gone.mark_saved()
+    assert give(mut gone, welcome(false, [])) == .None
+    assert gone.needs_save()
 }

@@ -154,6 +154,8 @@ pub enum Packet {
     /// UNSUBACK, with one reason for each filter.
     UnsubAckCodes { id: PacketId, reasons: Vec<Reason> },
     DisconnectWith { reason: Reason },
+    /// AUTH, a step of enhanced authentication (3.15). The reason is 0, 0x18 to go on or 0x19 to start again.
+    Auth { reason: Reason, properties: Vec<Property> },
 }
 
 // Payloads, user names and passwords must never reach a log, so the types that hold them print
@@ -201,6 +203,7 @@ impl Show for Packet {
             .PubRecFailed { id, reason } => s.push("PubRecFailed { $id, $reason }"),
             .UnsubAckCodes { id, reasons } => s.push("UnsubAckCodes { $id, $reasons }"),
             .DisconnectWith(reason) => s.push("DisconnectWith { $reason }"),
+            .Auth { reason, properties } => s.push("Auth { $reason, $properties }"),
         }
     }
 }

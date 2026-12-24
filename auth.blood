@@ -1,0 +1,227 @@
+/// Enhanced authentication (MQTT 5, 4.12): what a client says beside CONNECT to prove who it is, and
+/// SCRAM-SHA-256 (RFC 5802 and RFC 7677), with which neither side has to show the other the password.
+/// Pure but for `Scram.new`. The session runs the exchange. Blood's cryptography is unaudited.
+namespace skeyti
+
+/// The fewest rounds a server may ask for (RFC 7677, 4). Fewer would make the password cheap to guess for
+/// whoever plays the server.
+pub const MIN_ITERATIONS: u32 = 4096
+
+const SCRAM: str = "SCRAM-SHA-256"
+
+/// How a client of MQTT 5 proves who it is. It is not printable, because it holds secrets.
+@derive(Eq, Hash)
+pub enum Auth {
+    /// SCRAM-SHA-256. The session does all of it, for every connection anew, and says `Connected` only
+    /// when the server has proven that it knows the password as well.
+    Scram { login: Scram },
+    /// Any other method. `data`, unless empty, goes with every CONNECT; see `Session.set_auth` to change it. When
+    /// the server wants more there is an `Event.Challenged` to `answer`. The session checks nothing
+    /// the server says: what came with its consent is in `server_properties` or `Event.Reauthenticated`.
+    Own { method: str, data: Vec<u8> },
+}
+
+fn Auth.method(a: Auth) -> str {
+    match a { .Scram(_) => SCRAM.clone(), .Own { method, .. } => method.clone() }
+}
+
+/// Bytes that are nobody's business: printing them gives their number.
+@derive(Eq, Hash)
+pub struct Secret { pub bytes: Vec<u8> }
+
+impl Show for Secret {
+    fn show(x: Self, mut s: str) { s.push("${x.bytes.len()} secret bytes") }
+}
+
+/// A user name and password for SCRAM-SHA-256.
+@derive(Eq, Hash)
+pub struct Scram {
+    priv username: str,
+    priv password: str,
+    /// Nonces are made from this, so that one draw of random bytes is enough.
+    priv seed: Vec<u8>,
+    /// The most rounds the server may ask for. `Client.next` does nothing else while it works through them.
+    pub max_iterations: u32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ScramError {
+    /// A user name or password that is empty or has anything but printable ASCII in it. The rest of
+    /// Unicode would have to be prepared as RFC 4013 says, which this client cannot do.
+    NotAscii,
+    /// The server's message is not SCRAM, or wants an extension.
+    Malformed,
+    /// The server did not go on from our nonce: an answer to somebody else, or to an older login.
+    WrongNonce,
+    /// Fewer rounds than `MIN_ITERATIONS`, or more than `Scram.max_iterations`.
+    Iterations { asked: u32 },
+    /// The server said why it does not believe us.
+    Rejected,
+    /// The server could not prove that it knows the password. It may be somebody else's server.
+    WrongServer,
+}
+
+/// Up to 600000 rounds are done for the server unless `max_iterations` is changed.
+pub fn Scram.new(username: str, password: str) -> Scram needs { std.sys.Random } fails { ScramError, std.os.Errno } {
+    if !printable(username) || !printable(password) { fail ScramError.NotAscii }
+    Scram { username: username.clone(), password: password.clone(), seed: std.sys.Random.bytes(32)?, max_iterations: 600000 }
+}
+
+priv fn printable(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < ' ' || s.byte(i) > '~' { return false } }
+    !s.is_empty()
+}
+
+/// A nonce for the `count`th login of a session. The time is in it for copies of one `Scram`, which share the seed.
+fn Scram.nonce(l: Scram, now: u64, count: u64) -> str {
+    let all = l.seed.clone()
+    all.push_u64_be(now)
+    all.push_u64_be(count)
+    let hash = std.crypto.sha256(all)
+    std.enc.base64_str(hash[0..18], .Standard)
+}
+
+/// The first message without its header `n,,`, which says that there is no channel to bind to (RFC 5802, 5.1 and 7).
+fn Scram.opening(l: Scram, nonce: str) -> str {
+    "n=${l.username.replace("=", "=3D").replace(",", "=2C")},r=$nonce"
+}
+
+/// What the many rounds gave, so that they need not be done again for the next connection.
+@derive(Eq, Hash)
+struct Salted { login: Scram, salt: Vec<u8>, iterations: u32, key: Vec<u8> }
+
+/// The last message of the client, and the signature that the server has to show.
+struct ScramProof { message: str, signature: Vec<u8> }
+
+/// The text of `b`. Every SCRAM message this client can follow is ASCII.
+priv fn scram_text(b: Vec<u8>) -> str fails { ScramError } {
+    let s = try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => fail ScramError.Malformed }
+    if !printable(s) { fail ScramError.Malformed }
+    s
+}
+
+/// The value of `part` when it begins with `name`.
+priv fn attribute(part: str, name: str) -> str fails { ScramError } {
+    if !part.starts_with(name) { fail ScramError.Malformed }
+    part[name.len()..part.len()].clone()
+}
+
+priv fn scram_bytes(s: str) -> Vec<u8> fails { ScramError } {
+    let b = try { std.enc.base64_decode_vec_with(std.bytes.of_str(s), .Standard, .Strict)? } catch { std.Malformed { .. } => fail ScramError.Malformed }
+    if b.is_empty() { fail ScramError.Malformed }
+    b
+}
+
+/// A positive number without leading zeros. Too large a number gives the largest there is.
+priv fn scram_count(s: str) -> u32 fails { ScramError } {
+    if s.is_empty() || s.byte(0) == '0' { fail ScramError.Malformed }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { fail ScramError.Malformed }
+        n = std.num.min(n * 10 + (c - '0').to_u64(), 4294967295)
+    }
+    n.to_u32()
+}
+
+/// Answers `challenge` after `opening` with `nonce` went out (RFC 5802, 3). `known` saves the rounds
+/// when salt and login are the same as last time, and holds what was used afterwards.
+fn Scram.prove(l: Scram, opening: str, nonce: str, challenge: Vec<u8>, mut known: Vec<Salted>) -> ScramProof fails { ScramError } {
+    let first = scram_text(challenge)?
+    let parts = first.split(",")
+    // More parts are extensions that may be ignored, except `m=`, which stands in front (5.1).
+    if parts.len() < 3 { fail ScramError.Malformed }
+    let both = attribute(parts[0], "r=")?
+    if !both.starts_with(nonce) || both.len() == nonce.len() { fail ScramError.WrongNonce }
+    let salt = scram_bytes(attribute(parts[1], "s=")?)?
+    let iterations = scram_count(attribute(parts[2], "i=")?)?
+    if iterations < MIN_ITERATIONS || iterations > l.max_iterations { fail ScramError.Iterations { asked: iterations } }
+    let same = known.find_index { k => k.login == l && k.salt == salt && k.iterations == iterations }
+    if same.is_none() {
+        let key = try { std.crypto.pbkdf2_hmac_sha256(std.bytes.of_str(l.password), salt, iterations, 32)? } catch { _ => fail ScramError.Malformed }
+        known.clear()
+        known.push(Salted { login: l.clone(), salt, iterations, key })
+    }
+    // `biws` is the header `n,,` in base64.
+    let last = "c=biws,r=$both"
+    let all = std.bytes.of_str("$opening,$first,$last")
+    let client_key = std.crypto.hmac_sha256(known[0].key, std.bytes.of_str("Client Key"))
+    let mask = std.crypto.hmac_sha256(std.crypto.sha256(client_key), all)
+    let proof: Vec<u8> = []
+    for i in 0..32 { proof.push(client_key[i] ^ mask[i]) }
+    let server_key = std.crypto.hmac_sha256(known[0].key, std.bytes.of_str("Server Key"))
+    ScramProof { message: "$last,p=${std.enc.base64_str(proof, .Standard)}", signature: std.crypto.hmac_sha256(server_key, all).to_vec() }
+}
+
+/// Checks the server's last message against the signature that it has to hold.
+fn scram_verify(signature: Vec<u8>, last: Vec<u8>) fails { ScramError } {
+    let text = scram_text(last)?
+    if text.starts_with("e=") { fail ScramError.Rejected }
+    let parts = text.split(",")
+    let shown = scram_bytes(attribute(parts[0], "v=")?)?
+    if !std.crypto.ct_eq(shown, signature) { fail ScramError.WrongServer }
+}
+
+// ---- the exchange, as the session keeps it ----
+
+/// Whose turn it is.
+@derive(Eq, Hash)
+enum AuthStep {
+    /// The server's, with a method of the program's own.
+    Server,
+    /// The program's: it was given `Event.Challenged`.
+    Program,
+    /// SCRAM: our first message went out.
+    Opened { login: Scram, nonce: str },
+    /// SCRAM: our proof went out, and the server owes us this signature.
+    Proven { signature: Vec<u8> },
+}
+
+/// An exchange that is not over. `since` counts for all of it.
+@derive(Eq, Hash)
+struct AuthTalk { since: u64, step: AuthStep }
+
+/// The properties that name `method` and, unless it is empty, hold `data`.
+priv fn auth_properties(method: str, move data: Vec<u8>) -> Vec<Property> {
+    let all: Vec<Property> = [.AuthMethod(method.clone())]
+    if !data.is_empty() { all.push(.AuthData(move data)) }
+    all
+}
+
+/// How `a` begins: what it says, and what it waits for.
+fn Auth.open(a: Auth, now: u64, count: u64) -> (Vec<Property>, AuthTalk) {
+    match a {
+        .Scram(login) => {
+            let nonce = login.nonce(now, count)
+            let said = std.bytes.of_str("n,,${login.opening(nonce)}")
+            (auth_properties(SCRAM, move said), AuthTalk { since: now, step: .Opened { login: login.clone(), nonce } })
+        },
+        .Own { method, data } => (auth_properties(method, data.clone()), AuthTalk { since: now, step: .Server }),
+    }
+}
+
+/// The method and the data in `all`. The codec lets neither of them in twice.
+priv fn auth_of(all: Vec<Property>) -> (Option<str>, Vec<u8>) {
+    let method: Option<str> = .None
+    let data: Vec<u8> = []
+    for p in all {
+        match p { .AuthMethod(name) => { method = .Some(name.clone()) }, .AuthData(b) => { data = b.clone() }, _ => () }
+    }
+    (method, data)
+}
+
+/// Why a call about authentication did nothing.
+@derive(Copy, Eq, Show)
+pub enum AuthError {
+    /// `reauthenticate` needs a connection.
+    Offline,
+    /// The server is not waiting for an answer, or not any more.
+    NotAsked,
+    /// An exchange is under way already.
+    Busy,
+    /// This connection was made with another method, or with none, and cannot change it (4.12.1).
+    OtherMethod,
+    Invalid { error: EncodeError },
+    /// Larger than the server takes.
+    Refused { reason: Reason },
+}

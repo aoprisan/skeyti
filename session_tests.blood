@@ -348,6 +348,47 @@ test "a connection cut before CONNACK puts session-present in doubt" {
     assert events(mut s).len() == 1
 }
 
+test "PUBREL for a publish we gave up goes out until PUBCOMP" {
+    let s = skeyti.Session.new(skeyti.Options { connect: skeyti.Connect { client_id: "c", clean_session: false }, window: 1 })?
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, .ConnAck(.Accepted(false))) == .None
+    let _ = s.publish(msg("a", 2))?
+    // This CONNECT is never answered.
+    s.disconnected(.ServerClosed)
+    s.connected(0)
+    let _ = sent(mut s)
+    s.disconnected(.ServerClosed)
+    let _ = s.publish(msg("b", 1))?
+    // Each connection dies before the server has seen PUBREL, and so does the process once.
+    for turn in 0..3 {
+        s.connected(0)
+        let _ = sent(mut s)
+        assert give(mut s, .ConnAck(.Accepted(true))) == .None
+        // It still takes up the window: the server counts it too.
+        assert sent(mut s) == [skeyti.Packet.PubRel(1)]
+        s.disconnected(.ServerClosed)
+        if turn == 1 {
+            let saved = s.save()
+            s = skeyti.Session.restore(skeyti.Options { connect: skeyti.Connect { client_id: "c", clean_session: false }, window: 1 }, saved)?
+        }
+    }
+    let again = s.clone()
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, .ConnAck(.Accepted(true))) == .None
+    let _ = sent(mut s)
+    s.mark_saved()
+    assert give(mut s, .PubComp(1)) == .None
+    assert s.needs_save()
+    assert sent(mut s) == [publish_of("b", .AtLeastOnce { id: 2, dup: false })]
+    // A server without the session holds nothing.
+    again.connected(0)
+    let _ = sent(mut again)
+    assert give(mut again, .ConnAck(.Accepted(false))) == .None
+    assert sent(mut again) == [publish_of("b", .AtLeastOnce { id: 2, dup: false })]
+}
+
 test "a refusal, or a connection that never carried CONNECT, leaves no doubt" {
     let s = online(false)?
     let _ = s.publish(msg("a", 2))?

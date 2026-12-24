@@ -17,8 +17,8 @@ fn logged(log: str, word: str) -> Vec<u64> {
 }
 
 fn go_on(to: examples.Target, count: u64, dir: str) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.TlsRoots, skeyti.Store }
+    fails { skeyti.TlsError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError, std.os.Errno }
 {
     let path = "$dir/log"
     let before = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path) ?? "" } else { "" }
@@ -31,7 +31,7 @@ fn go_on(to: examples.Target, count: u64, dir: str) -> u8
     let name = if to.version is .V5 { "skeyti-restart-5" } else { "skeyti-restart" }
     let connect = skeyti.Connect { client_id: name.clone(), clean_session: false, keep_alive: 5, version: to.version }
     let backoff = skeyti.Backoff { first: skeyti.SECOND / 100, max: skeyti.SECOND / 10 }
-    let c = skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: to.aliases(), aliases_out: to.aliases() }, backoff })?
+    let c = skeyti.Client.new(to.at.clone(), skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: to.aliases(), aliases_out: to.aliases() }, backoff, tls: to.tls()? })?
     errdefer { let _ = c.close() }
     std.sys.Fs.write_all(log, "start $next\n")?
     // Published, and not known to be saved yet: number and ticket.
@@ -74,7 +74,7 @@ fn go_on(to: examples.Target, count: u64, dir: str) -> u8
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots } {
     let a = std.os.args()
     if a.len() == 3 {
         let count: u64 = std.num.parse_u64(a[1]) ?? 0

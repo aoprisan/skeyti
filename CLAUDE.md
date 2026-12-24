@@ -25,15 +25,20 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 
 - MQTT 3.1.1 is the default, MQTT 5 a choice in `Connect.version` (ADR 0008). Both share the session. What a version does not
   have is refused, never dropped.
+- A server is a `Place`; names are looked up anew for every attempt, which blocks (ADR 0015).
+- TLS (`tls.blood`, ADR 0016) is experimental and opt-in, by Blood's package `tls`. No switch to skip the certificate check, no
+  fall back to plain text, and nothing of MQTT before the server has proven its name.
 - Topic aliases never leave the session: messages, events and saved sessions hold topics (ADR 0011).
-- Three layers: codec (no `needs`; `websocket.blood` belongs here too), session (no `needs`, takes the time as an argument), connection (`Net`, `Poll`, `Clock`, and `Store`, which only needs `Fs` when the program provides `FileStore`).
+- Enhanced authentication (`auth.blood`, ADR 0014): SCRAM-SHA-256 is the session's work, any other method the
+  program's. Nothing is sent before a SCRAM server has proven itself.
+- Three layers: codec (no `needs`; `websocket.blood` and `tls.blood` belong here too), session (no `needs`, takes the time as an argument), connection (`Net`, `Dns`, `Poll`, `Clock`, and `Store`, which only needs `Fs` when the program provides `FileStore`).
 - Network bytes are hostile. Malformed input gives a typed error and closes the connection. It never traps, and a length field never causes an allocation before it passes a limit the caller set.
 - Use refinement types for wire limits: remaining length, packet identifiers (never 0), QoS 0 to 2.
 - QoS rules are exact. QoS 1 may deliver twice. QoS 2 delivers once within a session. A publish whose acknowledgement never came has an unknown outcome, and the API says so.
 - In-flight messages and the offline queue are bounded.
 - Sparkplug (`sparkplug*.blood`, namespace `skeyti.sparkplug`) sits on the client: `Edge` and `Plant` are pure, `EdgeNode`
-  and `HostApp` the shells (ADR 0009, 0010). The tests name requirements by `tck-id-...`.
-- Never log payloads or passwords.
+  and `HostApp` the shells (ADR 0009, 0010, 0012, 0013). The tests name requirements by `tck-id-...`.
+- Never log payloads, passwords or authentication data (`Secret`).
 - Work from the OASIS specification and cite section numbers in tests. Do not copy code from another client.
 
 ## Compiler and platform notes (0.0.22)
@@ -65,7 +70,15 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
   declared as (`Edge` is a plain `struct` for that reason).
 - A linear variable named in an `errdefer` cannot be given a new value after it was consumed
   (`use_after_move`), so a function that closes a client and makes another one goes without `errdefer`.
-- A capability is checked where a layer is provided, not where it is defined: this package defines `FileStore`
-  without holding `.Fs`, and only its tests hold it (`test_caps`).
+- A capability is checked where a layer is provided, not where it is defined: `FileStore` alone does not make this
+  package need `.Fs`. The dependency `tls` does, for `TrustStore.system`, and so for every program that uses skeyti
+  (`Grant { via: ["skeyti", "tls"], caps: [.Fs] }`).
+- A package that is used from outside has to be granted the capability of every `needs` in it, called or not: without `.Random`
+  an outside program is refused for `Scram.new`. The examples grant what an outside program has to.
+- `Vec<u16>` has `contains`, a `Vec` of a refined type does not: no `Eq` is taken over from the base type.
 - The value inside an `Option` cannot be changed in place: `is .Some(w)` binds a copy or a view, and neither
   `if mut o is` nor `.Some(mut w)` parses. `Client.websocket` is a `Vec` of at most one for that reason.
+  A linear value goes there with `Vec.new_linear` and `push_linear`, and `v[0].method()` changes it in place.
+- A field whose type is a recursive enum cannot have a default, not even a unit variant (`field_default`):
+  `enum R { Missing, Many { v: Vec<S> } }` with `struct S { r: R = .Missing }`. Without the default it is fine, so
+  `RawMetric { raw: .Missing }` names it.

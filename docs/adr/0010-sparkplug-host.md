@@ -33,5 +33,5 @@ that moment, a command could reach another metric; our own edge node never uses 
 **Limits** for nodes, devices, metrics and held messages keep a hostile client on the server from filling the
 memory. Names in topics are free, so it can still use up `max_nodes`. Only the server's access rules help there.
 
-**Left out:** DataSet, Template and property sets (counted as `skipped`), more than one server, and forgetting
-nodes that are gone.
+**Left out:** forgetting nodes that are gone, and more than one server in one `HostApp` (ADR 0013). Data sets, templates and property sets
+came with ADR 0012.

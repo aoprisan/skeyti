@@ -95,9 +95,32 @@ test "MQTT 5: answers say more or less, and mean the same" {
     }
 }
 
+test "MQTT 5 3.15: AUTH, byte by byte" {
+    let steps: [(Vec<u8>, skeyti.Packet); 3] = [
+        ([0xF0u8, 0], .Auth { reason: skeyti.Reason { code: 0 }, properties: [] }),
+        ([0xF0u8, 10, 0x18, 8, 0x15, 0, 1, 'm', 0x16, 0, 1, 7], .Auth { reason: skeyti.Reason { code: 0x18 }, properties: [.AuthMethod("m"), .AuthData([7])] }),
+        ([0xF0u8, 6, 0x19, 4, 0x15, 0, 1, 'm'], .Auth { reason: skeyti.Reason { code: 0x19 }, properties: [.AuthMethod("m")] }),
+    ]
+    for c in steps {
+        let used = c.0.len()
+        assert wire5(c.1) == c.0
+        assert skeyti.decode_as(.V5, c.0, 100)? == .Got { packet: c.1.clone(), used }
+    }
+    assert unencodable5(.Auth { reason: skeyti.Reason { code: 0x87 }, properties: [] }) == .Some(.BadReason { code: 0x87 })
+    assert unencodable5(.Auth { reason: skeyti.Reason { code: 0 }, properties: [.SessionExpiry(1)] }) == .Some(.BadProperty { id: 0x11 })
+    // MQTT 3.1.1 has no such packet.
+    let out: Vec<u8> = []
+    let e: Option<skeyti.EncodeError> = try { skeyti.encode(mut out, .Auth { reason: skeyti.Reason { code: 0 }, properties: [] })?; .None } catch { e => .Some(e) }
+    assert e == .Some(.NotInVersion)
+}
+
 test "MQTT 5: what is malformed is named" {
-    let cases: [(Vec<u8>, skeyti.DecodeError); 22] = [
-        ([0xF0u8, 0], .BadType { kind: 15 }),                                   // AUTH, unasked for
+    let cases: [(Vec<u8>, skeyti.DecodeError); 26] = [
+        ([0xF1u8, 0], .BadFlags { first: 0xF1 }),                               // AUTH (3.15.1)
+        ([0xF0u8, 2, 0x87, 0], .BadReason { code: 0x87 }),                      // (3.15.2.1)
+        ([0xF0u8, 7, 0x18, 5, 0x11, 0, 0, 0, 1], .BadProperty { id: 0x11 }),
+        ([0xF0u8, 10, 0x18, 8, 0x15, 0, 1, 'm', 0x15, 0, 1, 'm'], .BadProperty { id: 0x15 }),
+        ([0xF0u8, 3, 0x18, 0, 0], .TrailingBytes),
         ([0x30u8, 5, 0, 1, 't', 1, 0x7F], .BadProperty { id: 0x7F }),           // unknown
         ([0x30u8, 9, 0, 1, 't', 5, 0x11, 0, 0, 0, 1], .BadProperty { id: 0x11 }),   // belongs elsewhere
         ([0x30u8, 8, 0, 1, 't', 4, 1, 0, 1, 0], .BadProperty { id: 1 }),        // twice
