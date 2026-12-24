@@ -1,0 +1,191 @@
+/// Sparkplug payloads: the examples of the specification (6.4.16), every type there and back, and bytes
+/// that are none.
+namespace skeyti.sparkplug
+
+fn entry(name: str, move value: Value) -> Entry {
+    Entry { name: .Some(name.clone()), alias: .None, timestamp: 5, typed: true, historical: false, transient: false, value }
+}
+
+fn read(b: [u8], max: u64) -> Option<Incoming> { try { .Some(read_payload(b, max)?) } catch { _ => .None } }
+
+/// What a receiver makes of `value` when it knows the type.
+fn through(value: Value) -> Option<Value> {
+    let b = payload(1, .Some(7), [entry("m", value.clone())])
+    match read(b, 10) {
+        .None => .None,
+        .Some(p) => {
+            let m = p.metrics[0].clone()
+            if m.kind != .Some(value.kind().code()) || p.seq != .Some(7) || p.timestamp != .Some(1) || m.timestamp != .Some(5) { return .None }
+            if m.is_null { .Some(.Null(value.kind())) } else { typed(m.raw, value.kind()) }
+        },
+    }
+}
+
+fn block_of(value: Value) -> Vec<u8> {
+    let b = payload(1, .None, [entry("m", value.clone())])
+    match read(b, 10) {
+        .Some(p) => if p.metrics[0].raw is .Block(v) { v.clone() } else { [] },
+        .None => [],
+    }
+}
+
+fn gen_value(mut t: std.Tape) -> Value {
+    let n = t.pick(65536) * 65536 + t.pick(65536)
+    let wide = n * 4294967296 + t.pick(65536)
+    let len = t.pick(12)
+    match t.pick(30) {
+        0 => .Int8(n.to_i8()), 1 => .Int16(n.to_i16()), 2 => .Int32(n.to_i32()), 3 => .Int64(wide.to_i64()),
+        4 => .UInt8(n.to_u8()), 5 => .UInt16(n.to_u16()), 6 => .UInt32(n.to_u32()), 7 => .UInt64(wide),
+        8 => .Float(n.to_i32().to_f32()), 9 => .Double(wide.to_i64().to_f64()), 10 => .Boolean(t.bool()),
+        11 => .String(skeyti.tests.gen_text(mut t)), 12 => .Text(skeyti.tests.gen_text(mut t)), 13 => .Uuid(skeyti.tests.gen_text(mut t)), 14 => .DateTime(wide),
+        15 => .Bytes(t.bytes(20)), 16 => .File(t.bytes(20)), 17 => .UInt8Array(t.bytes(20)),
+        18 => { let v: Vec<i8> = []; for _ in 0..len { v.push(t.pick(256).to_i8()) }; .Int8Array(v) },
+        19 => { let v: Vec<i16> = []; for _ in 0..len { v.push(t.pick(65536).to_i16()) }; .Int16Array(v) },
+        20 => { let v: Vec<i32> = []; for _ in 0..len { v.push((t.pick(65536) * 65521).to_i32()) }; .Int32Array(v) },
+        21 => { let v: Vec<i64> = []; for _ in 0..len { v.push(wide.to_i64()) }; .Int64Array(v) },
+        22 => { let v: Vec<u16> = []; for _ in 0..len { v.push(t.pick(65536).to_u16()) }; .UInt16Array(v) },
+        23 => { let v: Vec<u32> = []; for _ in 0..len { v.push((t.pick(65536) * 65521).to_u32()) }; .UInt32Array(v) },
+        24 => { let v: Vec<u64> = []; for _ in 0..len { v.push(wide) }; .UInt64Array(v) },
+        25 => { let v: Vec<f32> = []; for _ in 0..len { v.push(t.pick(65536).to_i32().to_f32()) }; .FloatArray(v) },
+        26 => { let v: Vec<f64> = []; for _ in 0..len { v.push(t.pick(65536).to_i32().to_f64()) }; .DoubleArray(v) },
+        27 => { let v: Vec<bool> = []; for _ in 0..len { v.push(t.bool()) }; .BooleanArray(v) },
+        28 => { let v: Vec<str> = []; for _ in 0..len { v.push(skeyti.tests.gen_text(mut t)) }; .StringArray(v) },
+        _ => .DateTimeArray([wide, n]),
+    }
+}
+
+test "Sparkplug: every value comes back as it was" {
+    verify.property(seed: 41, trials: 1500) { mut t =>
+        let v = gen_value(mut t)
+        through(v) == .Some(v)
+    }
+    for v in [Value.Int8(-128), .Int8(-1), .Int16(-32768), .Int32(-2147483648), .Int64(-1), .UInt64(18446744073709551615), .Null(.Double)] {
+        assert through(v) == .Some(v.clone())
+    }
+}
+
+test "Sparkplug 6.4.16: the arrays of the specification, byte by byte" {
+    assert block_of(.Int8Array([-23, 123])) == [0xE9u8, 0x7B]
+    assert block_of(.Int16Array([-30000, 30000])) == [0xD0u8, 0x8A, 0x30, 0x75]
+    assert block_of(.Int32Array([-1, 315338746])) == [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFA, 0xAF, 0xCB, 0x12]
+    assert block_of(.UInt16Array([30, 52360])) == [0x1Eu8, 0x00, 0x88, 0xCC]
+    assert block_of(.UInt32Array([52, 3293969225])) == [0x34u8, 0, 0, 0, 0x49, 0xFB, 0x55, 0xC4]
+    assert block_of(.UInt64Array([52, 16444743074749521625])) == [0x34u8, 0, 0, 0, 0, 0, 0, 0, 0xD9, 0x9E, 0x02, 0xD1, 0xB2, 0x76, 0x37, 0xE4]
+    assert block_of(.DateTimeArray([1256102875335, 1656107875000])) == [0xC7u8, 0xD0, 0x90, 0x75, 0x24, 1, 0, 0, 0xB8, 0xBA, 0xB8, 0x97, 0x81, 1, 0, 0]
+    assert block_of(.StringArray(["ABC", "hello"])) == [0x41u8, 0x42, 0x43, 0, 0x68, 0x65, 0x6C, 0x6C, 0x6F, 0]
+    assert block_of(.BooleanArray([false, false, true, true, false, true, false, false, true, true, false, true])) == [0x0Cu8, 0, 0, 0, 0x34, 0xD0]
+    // The examples for these two are big-endian, against the text. This follows the text.
+    assert block_of(.FloatArray([1.5])) == [0u8, 0, 0xC0, 0x3F]
+}
+
+test "Sparkplug: a payload, byte by byte" {
+    let e = entry("bdSeq", .Int64(3))
+    assert payload(300, .Some(0), [e]) == [
+        0x08u8, 0xAC, 0x02,
+        0x12, 13, 0x0A, 5, 'b', 'd', 'S', 'e', 'q', 0x18, 5, 0x20, 4, 0x58, 3,
+        0x18, 0,
+    ]
+}
+
+test "Sparkplug: negative numbers in either width, and none that does not fit" {
+    let whole: u32 = 4294967273
+    assert typed(.Int(whole), .Int8) == .Some(.Int8(-23))
+    assert typed(.Int(233), .Int8) == .Some(.Int8(-23))
+    assert typed(.Int(256), .Int8) == .None
+    assert typed(.Int(4294967295 - 128), .Int8) == .None
+    assert typed(.Int(4294967295 - 32767), .Int16) == .Some(.Int16(-32768))
+    assert typed(.Int(256), .UInt8) == .None
+    assert typed(.Long(4294967295), .UInt32) == .Some(.UInt32(4294967295))
+    assert typed(.Long(4294967296), .UInt32) == .None
+    assert typed(.Text("1"), .Int32) == .None
+}
+
+/// Why `b` is no payload.
+fn no_payload(b: Vec<u8>, max: u64) -> Option<PayloadError> {
+    try { let _ = read_payload(b, max)?; .None } catch { e => .Some(e) }
+}
+
+test "Sparkplug: malformed payloads are errors, and unknown fields are not" {
+    let bad: [Vec<u8>; 9] = [
+        [0x08u8], [0x08u8, 0x80],                                    // ends in a number
+        [0x12u8, 5, 1], [0x12u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1],    // longer than the payload
+        [0x12u8, 3, 0x0A, 1, 0xFF],                                  // no UTF-8
+        [0x0Bu8], [0x00u8, 0],                                       // a group, and field 0
+        [0x0Au8, 0],                                                 // a timestamp that is a block
+        [0x08u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 2],
+    ]
+    for b in bad { assert no_payload(b, 10) == .Some(.Malformed) }
+    // uuid, body, an extension, and a metric with properties.
+    assert no_payload([0x22u8, 1, 'x', 0x2A, 1, 9, 0x30, 1, 0x12, 4, 0x4A, 2, 1, 2], 10) == .None
+    assert no_payload([0x12u8, 0, 0x12, 0, 0x12, 0], 3) == .None
+    assert no_payload([0x12u8, 0, 0x12, 0, 0x12, 0], 2) == .Some(.TooManyMetrics)
+}
+
+test "Sparkplug: damaged and random bytes never trap" {
+    verify.property(seed: 42, trials: 4000) { mut t =>
+        let b = if t.pick(3) == 0 { t.bytes(60) } else {
+            payload(1, .Some(1), [entry("a", gen_value(mut t)), entry("b", gen_value(mut t))])
+        }
+        if b.len() > 0 { for _ in 0..t.pick(4) + 1 { b[t.pick(b.len())] = t.pick(256).to_u8() } }
+        match read(b, 100) {
+            .None => true,
+            .Some(p) => {
+                // As every type a receiver could expect.
+                for m in p.metrics { for _ in 0..4 { let _ = typed(m.raw, gen_value(mut t).kind()) } }
+                true
+            },
+        }
+    }
+}
+
+test "Sparkplug: values never show" {
+    let r = Reading { name: "m", value: .String("SECRET") }
+    assert !"$r".contains("SECRET")
+}
+
+/// One metric of every type, an array of two each, as Google's Protocol Buffers library for Python wrote it
+/// from the official schema. A negative Int8 or Int16 has only the bits of its type: pysparkplug takes no other.
+const GOOGLE: [str; 10] = [
+    "0809120c0a016d10011805200150e901120d0a016d10021805200250d4fd03120f0a016d1003180520035090ddfbff0f12140a016d10041805200458",
+    "fbffffffffffffffff01120c0a016d10051805200550c801120d0a016d10061805200650e0d403120f0a016d1007180520075080d0acf30e12140a01",
+    "6d10081805200858ffffffffffffffffff01120e0a016d100918052009650000c03f12120a016d100a1805200a699a9999999999b9bf120b0a016d10",
+    "0b1805200b7001120e0a016d100c1805200c7a0368c3a612100a016d100d1805200d58b8f5e2bd9930120c0a016d100e1805200e7a0174120c0a016d",
+    "100f1805200f7a0175120e0a016d1011180520118201020001120d0a016d10121805201282010166120e0a016d101618052016820102e97b12100a01",
+    "6d101718052017820104d08a307512140a016d101818052018820108fffffffffaafcb12121c0a016d101918052019820110feffffffffffffff0300",
+    "000000000000120e0a016d101a1805201a82010217fa12100a016d101b1805201b8201041e0088cc12140a016d101c1805201c8201083400000049fb",
+    "55c4121c0a016d101d1805201d8201103400000000000000d99e02d1b27637e412140a016d101e1805201e8201080000c03f000010c0121c0a016d10",
+    "1f1805201f82011000000000000029409a9999999999b9bf12120a016d1020180520208201060c00000034d012160a016d10211805202182010a4142",
+    "430068656c6c6f00121c0a016d102218052022820110c7d0907524010000b8bab89781010000120f0a016d10231805200a2801300138011807",
+]
+
+fn every_type() -> Vec<Entry> {
+    let values: Vec<Value> = [
+        .Int8(-23), .Int16(-300), .Int32(-70000), .Int64(-5), .UInt8(200), .UInt16(60000), .UInt32(4000000000), .UInt64(18446744073709551615),
+        .Float(1.5), .Double(-0.1), .Boolean(true), .String("hæ"), .DateTime(1656107875000), .Text("t"), .Uuid("u"), .Bytes([0, 1]), .File(['f']),
+        .Int8Array([-23, 123]), .Int16Array([-30000, 30000]), .Int32Array([-1, 315338746]), .Int64Array([-2, 3]),
+        .UInt8Array([23, 250]), .UInt16Array([30, 52360]), .UInt32Array([52, 3293969225]), .UInt64Array([52, 16444743074749521625]),
+        .FloatArray([1.5, -2.25]), .DoubleArray([12.5, -0.1]),
+        .BooleanArray([false, false, true, true, false, true, false, false, true, true, false, true]),
+        .StringArray(["ABC", "hello"]), .DateTimeArray([1256102875335, 1656107875000]),
+    ]
+    let all: Vec<Entry> = []
+    for v in values {
+        all.push(Entry { name: .Some("m"), alias: .Some(v.kind().code().to_u64()), timestamp: 5, typed: true, historical: false, transient: false, value: v.clone() })
+    }
+    all.push(Entry { name: .Some("m"), alias: .Some(35), timestamp: 5, typed: true, historical: true, transient: true, value: .Null(.Double) })
+    all
+}
+
+test "Sparkplug: the same bytes as Google's library, and read back" {
+    let hex: Vec<u8> = []
+    for line in GOOGLE { hex.push_str(line) }
+    let digit: Vec<u8> = []
+    for c in hex { digit.push(if c >= 'a' { c - 'a' + 10 } else { c - '0' }) }
+    let b: Vec<u8> = []
+    for i in 0..digit.len() / 2 { b.push(digit[2 * i] * 16 + digit[2 * i + 1]) }
+    let all = every_type()
+    assert payload(9, .Some(7), all.clone()) == b
+    let p = read(b, 100) ?? Incoming {}
+    assert p.metrics.len() == all.len()
+    for i in 0..all.len() - 1 { assert typed(p.metrics[i].raw, all[i].value.kind()) == .Some(all[i].value.clone()) }
+}

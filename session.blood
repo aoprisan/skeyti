@@ -26,6 +26,9 @@ pub struct Options {
     pub max_queue: u64 = 1000,
     /// How long the server may take to answer CONNECT and PINGREQ, in nanoseconds.
     pub reply_timeout: u64 = 10000000000,
+    /// Publishes the will also when the client leaves on purpose: at QoS 0, right before DISCONNECT.
+    /// With MQTT 5 the server is asked to publish it as well (reason 0x04). Sparkplug wants both.
+    pub will_on_leaving: bool = false,
 }
 
 @derive(Eq, Hash)
@@ -537,9 +540,28 @@ priv fn end_session(mut s: Session) {
     s.lose { _ => true }
 }
 
-/// Sends DISCONNECT, which also makes the server drop the will (3.14).
+/// Sends DISCONNECT, which also makes the server drop the will (3.14), unless `will_on_leaving`.
 pub fn Session.disconnect(mut s: Session) {
-    if s.is_online() { s.outbox.push(.Disconnect) }
+    if !s.is_online() { return }
+    if s.options.will_on_leaving && s.options.connect.will is .Some(w) {
+        let last = Publish { topic: w.topic.clone(), payload: w.payload.clone(), retain: w.retain, properties: w.properties.clone() }
+        // The one property that only a will can have.
+        last.properties.retain { p => !(p is .WillDelay(_)) }
+        s.outbox.push(.Publish(move last))
+        if s.options.connect.version is .V5 {
+            s.outbox.push(.DisconnectWith(Reason { code: 4 }))
+            return
+        }
+    }
+    s.outbox.push(.Disconnect)
+}
+
+/// Replaces the will, from the next CONNECT on. After a failure the old one stays.
+pub fn Session.set_will(mut s: Session, will: Option<Will>) fails { EncodeError } {
+    let connect = s.options.connect.clone()
+    connect.will = will.clone()
+    let _ = checked_size(connect.version, .Connect(connect.clone()))?
+    s.options.connect = move connect
 }
 
 /// Gives up: every publish still open gets its outcome, `Unknown` when it was sent.

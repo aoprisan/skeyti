@@ -1,0 +1,377 @@
+/// Sparkplug B payloads: the part of the Protocol Buffers message `Payload` an edge node needs. Pure.
+/// The field numbers and types are those of `sparkplug_b.proto` in the Eclipse Sparkplug 3.0
+/// specification, and `tck-id-...` names the requirements of that specification.
+namespace skeyti.sparkplug
+
+/// The types a metric can have, by their numbers in `DataType` (6.4.16). DataSet, Template and
+/// property sets are left out.
+@derive(Copy, Eq, Hash, Show)
+pub enum DataType {
+    Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float, Double, Boolean, String, DateTime, Text, Uuid, Bytes, File,
+    Int8Array, Int16Array, Int32Array, Int64Array, UInt8Array, UInt16Array, UInt32Array, UInt64Array, FloatArray, DoubleArray,
+    BooleanArray, StringArray, DateTimeArray,
+}
+
+pub fn DataType.code(t: DataType) -> u32 {
+    match t {
+        .Int8 => 1, .Int16 => 2, .Int32 => 3, .Int64 => 4, .UInt8 => 5, .UInt16 => 6, .UInt32 => 7, .UInt64 => 8,
+        .Float => 9, .Double => 10, .Boolean => 11, .String => 12, .DateTime => 13, .Text => 14, .Uuid => 15, .Bytes => 17, .File => 18,
+        .Int8Array => 22, .Int16Array => 23, .Int32Array => 24, .Int64Array => 25, .UInt8Array => 26, .UInt16Array => 27,
+        .UInt32Array => 28, .UInt64Array => 29, .FloatArray => 30, .DoubleArray => 31, .BooleanArray => 32, .StringArray => 33,
+        .DateTimeArray => 34,
+    }
+}
+
+/// The value of a metric, and with it its type.
+@derive(Eq)
+pub enum Value {
+    /// No value now, but one of this type at other times.
+    Null { of: DataType },
+    Int8 { v: i8 }, Int16 { v: i16 }, Int32 { v: i32 }, Int64 { v: i64 },
+    UInt8 { v: u8 }, UInt16 { v: u16 }, UInt32 { v: u32 }, UInt64 { v: u64 },
+    Float { v: f32 }, Double { v: f64 }, Boolean { v: bool },
+    String { v: str }, Text { v: str }, Uuid { v: str },
+    /// Milliseconds since 1970 in UTC.
+    DateTime { v: u64 },
+    Bytes { v: Vec<u8> }, File { v: Vec<u8> },
+    Int8Array { v: Vec<i8> }, Int16Array { v: Vec<i16> }, Int32Array { v: Vec<i32> }, Int64Array { v: Vec<i64> },
+    UInt8Array { v: Vec<u8> }, UInt16Array { v: Vec<u16> }, UInt32Array { v: Vec<u32> }, UInt64Array { v: Vec<u64> },
+    FloatArray { v: Vec<f32> }, DoubleArray { v: Vec<f64> }, BooleanArray { v: Vec<bool> },
+    /// None of them may hold a NUL.
+    StringArray { v: Vec<str> },
+    DateTimeArray { v: Vec<u64> },
+}
+
+pub fn Value.kind(v: Value) -> DataType {
+    match v {
+        .Null(of) => of,
+        .Int8(_) => .Int8, .Int16(_) => .Int16, .Int32(_) => .Int32, .Int64(_) => .Int64,
+        .UInt8(_) => .UInt8, .UInt16(_) => .UInt16, .UInt32(_) => .UInt32, .UInt64(_) => .UInt64,
+        .Float(_) => .Float, .Double(_) => .Double, .Boolean(_) => .Boolean,
+        .String(_) => .String, .Text(_) => .Text, .Uuid(_) => .Uuid, .DateTime(_) => .DateTime,
+        .Bytes(_) => .Bytes, .File(_) => .File,
+        .Int8Array(_) => .Int8Array, .Int16Array(_) => .Int16Array, .Int32Array(_) => .Int32Array, .Int64Array(_) => .Int64Array,
+        .UInt8Array(_) => .UInt8Array, .UInt16Array(_) => .UInt16Array, .UInt32Array(_) => .UInt32Array, .UInt64Array(_) => .UInt64Array,
+        .FloatArray(_) => .FloatArray, .DoubleArray(_) => .DoubleArray, .BooleanArray(_) => .BooleanArray,
+        .StringArray(_) => .StringArray, .DateTimeArray(_) => .DateTimeArray,
+    }
+}
+
+// Values are payload, so only the type is ever printed.
+impl Show for Value {
+    fn show(x: Self, mut s: str) { s.push(if x is .Null(_) { "null ${x.kind()}" } else { "a ${x.kind()}" }) }
+}
+
+/// Whether `v` can be written. Only a string with a NUL inside an array cannot.
+priv fn is_writable(v: Value) -> bool {
+    if v is .StringArray(all) { for s in all { if s.contains("\0") { return false } } }
+    true
+}
+
+// ---- writing ----
+
+priv const VARINT: u64 = 0
+priv const FIXED64: u64 = 1
+priv const BLOCK: u64 = 2
+priv const FIXED32: u64 = 5
+
+priv fn put_varint(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left >= 128 {
+        out.push((left % 128 + 128).to_u8())
+        left = left / 128
+    }
+    out.push(left.to_u8())
+}
+
+priv fn put_number(mut out: Vec<u8>, field: u64, n: u64) {
+    put_varint(mut out, field * 8 + VARINT)
+    put_varint(mut out, n)
+}
+
+priv fn put_block(mut out: Vec<u8>, field: u64, b: [u8]) {
+    put_varint(mut out, field * 8 + BLOCK)
+    put_varint(mut out, b.len())
+    out.push_bytes(b)
+}
+
+/// One metric of a payload that goes out. In a birth it has a name, a type, and an alias if there are
+/// any; later only the alias, or the name when there is none (tck-id-payloads-alias-data-cmd-requirement).
+priv struct Entry {
+    name: Option<str>,
+    alias: Option<u64>,
+    timestamp: u64,
+    typed: bool,
+    historical: bool,
+    transient: bool,
+    value: Value,
+}
+
+priv fn put_metric(mut out: Vec<u8>, e: Entry) {
+    let b: Vec<u8> = []
+    if e.name is .Some(name) { put_block(mut b, 1, std.bytes.of_str(name)) }
+    if e.alias is .Some(alias) { put_number(mut b, 2, alias) }
+    put_number(mut b, 3, e.timestamp)
+    if e.typed { put_number(mut b, 4, e.value.kind().code().to_u64()) }
+    if e.historical { put_number(mut b, 5, 1) }
+    if e.transient { put_number(mut b, 6, 1) }
+    put_value(mut b, e.value)
+    put_block(mut out, 2, b)
+}
+
+/// Negative numbers go as two's complement in the width of their type: the specification only says
+/// "uint32", and receivers that check the range accept no other form.
+priv fn put_value(mut out: Vec<u8>, value: Value) {
+    let small: Option<u64> = match value {
+        .Int8(v) => .Some(v.to_u8().to_u64()), .Int16(v) => .Some(v.to_u16().to_u64()), .Int32(v) => .Some(v.to_u32().to_u64()),
+        .UInt8(v) => .Some(v.to_u64()), .UInt16(v) => .Some(v.to_u64()), .UInt32(v) => .Some(v.to_u64()),
+        _ => .None,
+    }
+    if small is .Some(n) { put_number(mut out, 10, n); return }
+    let a: Vec<u8> = []
+    match value {
+        .Null(_) => { put_number(mut out, 7, 1); return },
+        .Int64(v) => { put_number(mut out, 11, v.to_u64()); return },
+        .UInt64(v) | .DateTime(v) => { put_number(mut out, 11, v); return },
+        .Float(v) => { put_varint(mut out, 12 * 8 + FIXED32); out.push_u32_le(v.to_bits()); return },
+        .Double(v) => { put_varint(mut out, 13 * 8 + FIXED64); out.push_u64_le(v.to_bits()); return },
+        .Boolean(v) => { put_number(mut out, 14, if v { 1 } else { 0 }); return },
+        .String(v) | .Text(v) | .Uuid(v) => { put_block(mut out, 15, std.bytes.of_str(v)); return },
+        .Bytes(v) | .File(v) | .UInt8Array(v) => { put_block(mut out, 16, v); return },
+        // Arrays are little-endian without gaps (6.4.16).
+        .Int8Array(all) => for v in all { a.push(v.to_u8()) },
+        .Int16Array(all) => for v in all { a.push_u16_le(v.to_u16()) },
+        .Int32Array(all) => for v in all { a.push_u32_le(v.to_u32()) },
+        .Int64Array(all) => for v in all { a.push_u64_le(v.to_u64()) },
+        .UInt16Array(all) => for v in all { a.push_u16_le(v) },
+        .UInt32Array(all) => for v in all { a.push_u32_le(v) },
+        .UInt64Array(all) | .DateTimeArray(all) => for v in all { a.push_u64_le(v) },
+        .FloatArray(all) => for v in all { a.push_u32_le(v.to_bits()) },
+        .DoubleArray(all) => for v in all { a.push_u64_le(v.to_bits()) },
+        // The count, then one bit for each, the first in the highest bit.
+        .BooleanArray(all) => {
+            a.push_u32_le(all.len().to_u32())
+            let byte: u8 = 0
+            for i in 0..all.len() {
+                if all[i] { byte = byte + (0x80u8 >> (i % 8).to_u8()) }
+                if i % 8 == 7 || i + 1 == all.len() { a.push(byte); byte = 0 }
+            }
+        },
+        .StringArray(all) => for v in all { a.push_str(v); a.push(0) },
+        _ => (),
+    }
+    put_block(mut out, 16, a)
+}
+
+/// A payload with its metrics in the order of their timestamps
+/// (tck-id-operational-behavior-data-publish-nbirth-order).
+priv fn payload(now: u64, seq: Option<u8>, move entries: Vec<Entry>) -> Vec<u8> {
+    entries.sort_by { a, b => Ord.cmp(a.timestamp, b.timestamp) }
+    let out: Vec<u8> = []
+    put_number(mut out, 1, now)
+    for e in entries { put_metric(mut out, e) }
+    if seq is .Some(n) { put_number(mut out, 3, n.to_u64()) }
+    out
+}
+
+// ---- reading ----
+
+/// Why bytes are no payload.
+@derive(Copy, Eq, Show)
+pub enum PayloadError { Malformed, TooManyMetrics }
+
+/// A value as it came, before anyone knows its type.
+@derive(Eq)
+priv enum Raw {
+    Missing,
+    Int { n: u32 }, Long { n: u64 }, Float { v: f32 }, Double { v: f64 }, Boolean { v: bool }, Text { v: str }, Block { v: Vec<u8> },
+    /// A DataSet, a Template or an extension.
+    Other,
+}
+
+@derive(Eq)
+priv struct RawMetric {
+    name: Option<str> = .None,
+    alias: Option<u64> = .None,
+    timestamp: Option<u64> = .None,
+    kind: Option<u32> = .None,
+    is_null: bool = false,
+    raw: Raw = .Missing,
+}
+
+@derive(Eq)
+priv struct Incoming {
+    timestamp: Option<u64> = .None,
+    seq: Option<u64> = .None,
+    metrics: Vec<RawMetric> = [],
+}
+
+/// One field of a message. `Block` is a view, so nothing is copied before it is wanted.
+priv enum Field { Number { n: u64 }, Four { n: u32 }, Eight { n: u64 }, Block { b: [u8] } }
+
+priv fn take_varint(mut r: std.bytes.Reader) -> u64 fails { PayloadError } {
+    let value: u64 = 0
+    for i in 0u64..10 {
+        let .Some(byte) = r.u8() else { fail PayloadError.Malformed }
+        // The tenth byte has room for one bit.
+        if i == 9 && byte > 1 { fail PayloadError.Malformed }
+        value = value | ((byte % 128).to_u64() << (7 * i))
+        if byte < 128 { return value }
+    }
+    fail PayloadError.Malformed
+}
+
+priv fn take_field(mut r: std.bytes.Reader) -> (u64, Field) fails { PayloadError } {
+    let key = take_varint(mut r)?
+    let number = key / 8
+    if number == 0 || number > 536870911 { fail PayloadError.Malformed }
+    let kind = key % 8
+    if kind == VARINT { return (number, .Number(take_varint(mut r)?)) }
+    if kind == FIXED64 {
+        let .Some(n) = r.u64_le() else { fail PayloadError.Malformed }
+        return (number, .Eight(n))
+    }
+    if kind == FIXED32 {
+        let .Some(n) = r.u32_le() else { fail PayloadError.Malformed }
+        return (number, .Four(n))
+    }
+    // 3 and 4 are groups, which nobody writes any more.
+    if kind != BLOCK { fail PayloadError.Malformed }
+    let n = take_varint(mut r)?
+    let .Some(b) = r.take(n) else { fail PayloadError.Malformed }
+    (number, .Block(b))
+}
+
+priv fn text_of(b: [u8]) -> str fails { PayloadError } { try { std.text.from_utf8_slice(b)? } catch { _ => fail PayloadError.Malformed } }
+
+/// Later fields replace earlier ones, and a field nobody knows is passed over, as Protocol Buffers
+/// ask. A known field in the wrong form is malformed.
+priv fn read_metric(b: [u8]) -> RawMetric fails { PayloadError } {
+    let r = std.bytes.Reader.new(b)
+    let m = RawMetric {}
+    while r.remaining() > 0 {
+        let f = take_field(mut r)?
+        match (f.0, f.1) {
+            (1, .Block(x)) => { m.name = .Some(text_of(x)?) },
+            (2, .Number(n)) => { m.alias = .Some(n) },
+            (3, .Number(n)) => { m.timestamp = .Some(n) },
+            (4, .Number(n)) => { m.kind = .Some(n.to_u32()) },
+            (7, .Number(n)) => { m.is_null = n != 0 },
+            (10, .Number(n)) => { m.raw = .Int(n.to_u32()) },
+            (11, .Number(n)) => { m.raw = .Long(n) },
+            (12, .Four(n)) => { m.raw = .Float(std.f32.from_bits(n)) },
+            (13, .Eight(n)) => { m.raw = .Double(std.f64.from_bits(n)) },
+            (14, .Number(n)) => { m.raw = .Boolean(n != 0) },
+            (15, .Block(x)) => { m.raw = .Text(text_of(x)?) },
+            (16, .Block(x)) => { m.raw = .Block(x.to_vec()) },
+            (17, .Block(_)) | (18, .Block(_)) | (19, .Block(_)) => { m.raw = .Other },
+            (n, _) => if n <= 4 || n == 7 || (n >= 10 && n <= 19) { fail PayloadError.Malformed },
+        }
+    }
+    m
+}
+
+/// Reads a payload of at most `max` metrics. An empty metric takes two bytes on the wire and many
+/// here, so the size of the packet alone is no limit.
+priv fn read_payload(b: [u8], max: u64) -> Incoming fails { PayloadError } {
+    let r = std.bytes.Reader.new(b)
+    let p = Incoming {}
+    while r.remaining() > 0 {
+        let f = take_field(mut r)?
+        match (f.0, f.1) {
+            (1, .Number(n)) => { p.timestamp = .Some(n) },
+            (2, .Block(x)) => {
+                if p.metrics.len() >= max { fail PayloadError.TooManyMetrics }
+                p.metrics.push(read_metric(x)?)
+            },
+            (3, .Number(n)) => { p.seq = .Some(n) },
+            (n, _) => if n <= 3 { fail PayloadError.Malformed },
+        }
+    }
+    p
+}
+
+/// `n` as a signed number of `bits` bits. Some senders fill all 32 bits for a negative one, others
+/// only those of the type; both are taken.
+priv fn narrow(n: u32, bits: u32) -> Option<i32> {
+    let half = 1u32 << (bits - 1)
+    if n < half { return .Some(n.to_i32()) }
+    if n < half * 2 { return .Some(n.to_i32() - (half * 2).to_i32()) }
+    let whole = n.to_i32()
+    if whole < 0 && whole >= -(half.to_i32()) { .Some(whole) } else { .None }
+}
+
+/// `raw` as a value of type `kind`, or `None` when it is something else.
+priv fn typed(raw: Raw, kind: DataType) -> Option<Value> {
+    match (kind, raw) {
+        (.Int8, .Int(n)) => if narrow(n, 8) is .Some(v) { .Some(.Int8(v.to_i8())) } else { .None },
+        (.Int16, .Int(n)) => if narrow(n, 16) is .Some(v) { .Some(.Int16(v.to_i16())) } else { .None },
+        (.Int32, .Int(n)) => .Some(.Int32(n.to_i32())),
+        (.Int64, .Long(n)) => .Some(.Int64(n.to_i64())),
+        (.UInt8, .Int(n)) => if n < 256 { .Some(.UInt8(n.to_u8())) } else { .None },
+        (.UInt16, .Int(n)) => if n < 65536 { .Some(.UInt16(n.to_u16())) } else { .None },
+        (.UInt32, .Int(n)) => .Some(.UInt32(n)),
+        // An unsigned 32-bit number is a long for the senders whose language has no such type.
+        (.UInt32, .Long(n)) => if n < 4294967296 { .Some(.UInt32(n.to_u32())) } else { .None },
+        (.UInt64, .Long(n)) => .Some(.UInt64(n)),
+        (.DateTime, .Long(n)) => .Some(.DateTime(n)),
+        (.Float, .Float(v)) => .Some(.Float(v)),
+        (.Double, .Double(v)) => .Some(.Double(v)),
+        (.Boolean, .Boolean(v)) => .Some(.Boolean(v)),
+        (.String, .Text(v)) => .Some(.String(v.clone())),
+        (.Text, .Text(v)) => .Some(.Text(v.clone())),
+        (.Uuid, .Text(v)) => .Some(.Uuid(v.clone())),
+        (.Bytes, .Block(b)) => .Some(.Bytes(b.clone())),
+        (.File, .Block(b)) => .Some(.File(b.clone())),
+        (_, .Block(b)) => array(b, kind),
+        _ => .None,
+    }
+}
+
+priv fn array(b: Vec<u8>, kind: DataType) -> Option<Value> {
+    let r = std.bytes.Reader.new(b)
+    let width: u64 = match kind {
+        .Int16Array | .UInt16Array => 2,
+        .Int32Array | .UInt32Array | .FloatArray => 4,
+        .Int64Array | .UInt64Array | .DoubleArray | .DateTimeArray => 8,
+        _ => 1,
+    }
+    if b.len() % width != 0 { return .None }
+    match kind {
+        .UInt8Array => .Some(.UInt8Array(b.clone())),
+        .Int8Array => { let v: Vec<i8> = []; for x in b { v.push(x.to_i8()) }; .Some(.Int8Array(v)) },
+        .Int16Array => { let v: Vec<i16> = []; while r.u16_le() is .Some(x) { v.push(x.to_i16()) }; .Some(.Int16Array(v)) },
+        .Int32Array => { let v: Vec<i32> = []; while r.u32_le() is .Some(x) { v.push(x.to_i32()) }; .Some(.Int32Array(v)) },
+        .Int64Array => { let v: Vec<i64> = []; while r.u64_le() is .Some(x) { v.push(x.to_i64()) }; .Some(.Int64Array(v)) },
+        .UInt16Array => { let v: Vec<u16> = []; while r.u16_le() is .Some(x) { v.push(x) }; .Some(.UInt16Array(v)) },
+        .UInt32Array => { let v: Vec<u32> = []; while r.u32_le() is .Some(x) { v.push(x) }; .Some(.UInt32Array(v)) },
+        .UInt64Array => { let v: Vec<u64> = []; while r.u64_le() is .Some(x) { v.push(x) }; .Some(.UInt64Array(v)) },
+        .DateTimeArray => { let v: Vec<u64> = []; while r.u64_le() is .Some(x) { v.push(x) }; .Some(.DateTimeArray(v)) },
+        .FloatArray => { let v: Vec<f32> = []; while r.u32_le() is .Some(x) { v.push(std.f32.from_bits(x)) }; .Some(.FloatArray(v)) },
+        .DoubleArray => { let v: Vec<f64> = []; while r.u64_le() is .Some(x) { v.push(std.f64.from_bits(x)) }; .Some(.DoubleArray(v)) },
+        .BooleanArray => {
+            let .Some(count) = r.u32_le() else { return .None }
+            let n = count.to_u64()
+            // The bits have to be there before anything is made for them.
+            if r.remaining() != (n + 7) / 8 { return .None }
+            let v: Vec<bool> = []
+            for i in 0..n { v.push(b[4 + i / 8] & (0x80u8 >> (i % 8).to_u8()) != 0) }
+            .Some(.BooleanArray(v))
+        },
+        .StringArray => {
+            let v: Vec<str> = []
+            let start: u64 = 0
+            for i in 0..b.len() {
+                if b[i] == 0 {
+                    let one: Option<str> = try { .Some(text_of(b.view_range(start, i))?) } catch { _ => .None }
+                    let .Some(s) = move one else { return .None }
+                    v.push(s)
+                    start = i + 1
+                }
+            }
+            if start != b.len() { return .None }
+            .Some(.StringArray(v))
+        },
+        _ => .None,
+    }
+}

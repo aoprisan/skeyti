@@ -47,6 +47,14 @@ struct Server {
     /// The most publishes that were unanswered at once, and those that are.
     flying: Vec<u16>,
     most: u64,
+    /// Keeps every QoS 0 publish instead of counting numbers, and the will of every CONNECT.
+    listens: bool,
+    heard: Vec<skeyti.Publish>,
+    wills: Vec<skeyti.Will>,
+    /// How much was heard before each of them.
+    heard_before: Vec<u64>,
+    subscribes: u64,
+    farewells: Vec<skeyti.Packet>,
 }
 
 fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
@@ -56,7 +64,7 @@ fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
         listener: std.os.into_raw(move listener), conn: .None, manner: .Normal, decoder: skeyti.Decoder.new(100000), out: std.bytes.Bytes.new(),
         has_session: false, seen: [], delivered: Map.new(), dials: 0, goodbyes: 0, pings: 0,
         web: false, denial: .None, upgraded: false, raw: [], framed: std.bytes.Bytes.new(), closes: 0,
-        v5: false, said: [], flying: [], most: 0,
+        v5: false, said: [], flying: [], most: 0, listens: false, heard: [], wills: [], heard_before: [], subscribes: 0, farewells: [],
     }
 }
 
@@ -86,6 +94,15 @@ fn Server.stop(move v: Server) needs { std.sys.Net } {
 fn Server.say(mut v: Server, p: skeyti.Packet) { v.out.push_bytes(if v.v5 { wire5(p) } else { wire(p) }) }
 
 fn Server.take(mut v: Server, p: skeyti.Packet) {
+    if v.listens {
+        match p {
+            .Connect(c) => if c.will is .Some(w) { v.heard_before.push(v.heard.len()); v.wills.push(w.clone()) },
+            .Subscribe { .. } => { v.subscribes = v.subscribes + 1 },
+            .Publish(m) => { v.heard.push(m.clone()); return },
+            .Disconnect | .DisconnectWith(_) => v.farewells.push(p.clone()),
+            _ => (),
+        }
+    }
     match p {
         .Connect(c) => match v.manner {
             .Refuse(why) => v.say(.ConnAck(.Refused(why))),
@@ -228,7 +245,7 @@ fn Server.serve(mut v: Server) needs { std.sys.Net } {
         let got = try { v.decoder.next()? } catch { _ => .None }
         let .Some(p) = move got else { break }
         if p is .Connect(_) { hello = true }
-        if p is .Disconnect { gone = true }
+        if p is .Disconnect || p is .DisconnectWith(_) { gone = true }
         v.take(p)
         continue()
     }

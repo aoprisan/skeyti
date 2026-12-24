@@ -21,3 +21,7 @@ lint:
 # Against a local Mosquitto on 127.0.0.1
 interop:
     interop/run.sh
+
+# The Sparkplug edge node; needs `pip install paho-mqtt pysparkplug`
+interop-sparkplug:
+    interop/sparkplug.sh

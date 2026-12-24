@@ -13,7 +13,9 @@ Milestones 1 to 6 are done. Of 7, the README and the examples are done; the tag 
 8. **Session on disk.** Done: `saved.blood`, `store.blood`, ADR 0006.
 9. **WebSocket transport.** Done, waits for a review: `websocket.blood`, ADR 0007.
 10. **MQTT 5.** Done, waits for a review: `properties.blood`, `codec5.blood`, ADR 0008.
+11. **Sparkplug B edge node.** Done, waits for a review: `sparkplug_payload.blood`, `sparkplug.blood`, ADR 0009.
 
-Later, each its own decision: TLS (Blood 0.0.22 has none in its standard library), Sparkplug B, and for
-MQTT 5: topic aliases, enhanced authentication, subscription identifiers.
+Later, each its own decision: TLS (Blood 0.0.22 has none in its standard library); for Sparkplug: host
+applications, DataSet, Template and property sets; for MQTT 5: topic aliases, enhanced authentication,
+subscription identifiers.
 Out of scope: a broker.

@@ -30,6 +30,8 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - Use refinement types for wire limits: remaining length, packet identifiers (never 0), QoS 0 to 2.
 - QoS rules are exact. QoS 1 may deliver twice. QoS 2 delivers once within a session. A publish whose acknowledgement never came has an unknown outcome, and the API says so.
 - In-flight messages and the offline queue are bounded.
+- Sparkplug (`sparkplug*.blood`, namespace `skeyti.sparkplug`) sits on the client: `Edge` is pure, `EdgeNode` the shell (ADR 0009). Its
+  tests name requirements by `tck-id-...`.
 - Never log payloads or passwords.
 - Work from the OASIS specification and cite section numbers in tests. Do not copy code from another client.
 
@@ -58,7 +60,8 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - `==` on two `Option<view T>` is refused even with `T: Eq`. Unwrap both and compare in a function that
   takes `T`.
 - A private method (`priv fn T.f`) is only visible in its own file; a private free function is visible in
-  the whole package.
+  its namespace. The methods of a `priv struct` cannot be called from another file either, whatever they are
+  declared as (`Edge` is a plain `struct` for that reason).
 - A linear variable named in an `errdefer` cannot be given a new value after it was consumed
   (`use_after_move`), so a function that closes a client and makes another one goes without `errdefer`.
 - A capability is checked where a layer is provided, not where it is defined: this package defines `FileStore`

@@ -1,6 +1,6 @@
 # skeyti
 
-An MQTT 3.1.1 and MQTT 5 client for Blood.
+An MQTT 3.1.1 and MQTT 5 client for Blood, with a Sparkplug B edge node.
 
 **Experimental.** Blood is early pre-alpha, and so is this package. Do not use it to control real equipment.
 
@@ -22,7 +22,7 @@ The name: Icelandic for "message" or "telegram".
   tell whether the message was published. Sending it again may publish it twice.
 - **One QoS 2 case stays open.** When the server loses its session and the next connection is cut before
   CONNACK arrives, a message from the server can be mistaken for an old one and dropped. Neither version of
-  MQTT gives a client no way to tell ([ADR 0004](docs/adr/0004-session-present-in-doubt.md)).
+  MQTT gives a client a way to tell ([ADR 0004](docs/adr/0004-session-present-in-doubt.md)).
 - **Received messages are acknowledged when they are read from the network**, before your code has them.
   With a `FileStore` they are saved first, so a crash does not lose them.
 - **Subscriptions are not repeated for you.** Subscribe again after `Connected { session_present: false }`.
@@ -33,6 +33,9 @@ The name: Icelandic for "message" or "telegram".
   WebSocket hide nothing.
 - **MQTT 5 without topic aliases, enhanced authentication and subscription identifiers.** A `MessageExpiry`
   does not count the time a message waited in the client's own queue.
+- **Sparkplug: only the edge node.** No host application, no DataSet, Template or property sets, one server.
+  The official test kit was not run. Values that change while the node is offline are lost, except the last
+  of each metric, unless you keep them yourself.
 - No name lookup: `Client.new` takes an IP address and a port.
 - Tested on Linux, against the simulated network and Mosquitto 2.0.18. No other server was tried.
 
@@ -117,6 +120,39 @@ MQTT 3.1.1 stays the default. With `version: .V5`:
 
 The decisions are in [ADR 0008](docs/adr/0008-mqtt-5.md).
 
+## Sparkplug
+
+```blood
+fn tank(at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.sparkplug.EdgeError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
+    let client = skeyti.ClientOptions { session: skeyti.Options { connect: skeyti.Connect { client_id: "plant-tank-7" } } }
+    let options = skeyti.sparkplug.EdgeOptions { group: "plant", node: "tank-7", aliases: true, client: move client }
+    // Everything that will ever be reported is declared first.
+    let n = skeyti.sparkplug.EdgeNode.new(at, move options, [skeyti.sparkplug.Metric { name: "level", value: .Double(0.0) }])?
+    errdefer { n.close() }
+    n.add_device("pump", [skeyti.sparkplug.Metric { name: "on", value: .Boolean(false) }])?
+    while !n.is_stopped() {
+        n.report(.None, [skeyti.sparkplug.Reading { name: "level", value: .Double(1.5) }])?
+        match move n.next(skeyti.SECOND) {
+            .Some(.Command { device, writes, .. }) => (), // a host wants values written: check them, do it, report back
+            .Some(.CannotListen) => break,                // the server refused the subscriptions
+            _ => (),
+        }
+    }
+    n.close()
+}
+```
+
+`skeyti.sparkplug` follows the Eclipse Sparkplug 3.0 specification. The node looks after the connection, the
+births and deaths, the sequence numbers and requests for a rebirth.
+
+- `report` sends at once while the node is live. Offline, the last value of each metric waits for the next
+  birth. Send older values with `report_history` after `Born`.
+- With `primary_host` the node is silent until that host is online.
+- Sparkplug has no acknowledgements: values go at QoS 0, and nobody tells you whether they arrived.
+- Anyone who may publish to the server can send commands. Check every value before it moves something.
+
+`examples/edge.blood` is a whole program. The decisions are in [ADR 0009](docs/adr/0009-sparkplug.md).
+
 ## Command line
 
 ```sh
@@ -137,6 +173,7 @@ Instead of `127.0.0.1:1883` both take `ws://127.0.0.1:8080/mqtt`. Put `5:` in fr
 | `websocket.blood` | MQTT bytes into a WebSocket and out of it | `Random`, once, in `WebSocket.new` |
 | `store.blood` | where the session is kept | `NoStore` nothing, `FileStore` `Fs` |
 | `client.blood` | the socket, timers, reconnecting | `Net`, `Poll`, `Clock`, `Store` |
+| `sparkplug_payload.blood`, `sparkplug.blood` | the Sparkplug payload, and the edge node on top of the client | the payload and the rules nothing, `EdgeNode` as the client |
 
 `model_tests.blood` checks the QoS promises over every interleaving of a small bounded world, with the real
 session code against a reference broker, crashes of the client included. The decisions are in `docs/adr`.
@@ -145,4 +182,5 @@ session code against a reference broker, crashes of the client included. The dec
 just setup     # install Blood 0.0.22
 just ci        # check and test
 just interop   # against a local Mosquitto on 127.0.0.1; needs mosquitto, its clients and python3
+just interop-sparkplug   # also needs paho-mqtt and pysparkplug for python3
 ```

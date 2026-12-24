@@ -1,0 +1,77 @@
+/// edge ADDRESS GROUP NODE SECONDS [HOST]
+///
+/// A Sparkplug edge node with a made-up water tank: the node counts, the device `tank` has a level
+/// that rises while its `pump` is on, and a host may switch the pump. Reports 20 times a second, says
+/// what happens on standard error, and at the end prints the last values. With HOST it waits for that
+/// host application.
+namespace examples.edge_cli
+
+/// How long the last values have to go out.
+const SETTLE: u64 = 3 * skeyti.SECOND
+
+fn simulate(to: examples.Target, group: str, node: str, seconds: u64, host: Option<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
+    fails { skeyti.sparkplug.EdgeError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
+{
+    let password: Option<Vec<u8>> = if std.sys.Env.var("MQTT_PASSWORD") is .Some(p) { .Some(std.bytes.of_str(p)) } else { .None }
+    let connect = skeyti.Connect { client_id: "$group-$node", keep_alive: 10, username: std.sys.Env.var("MQTT_USER"), password, version: to.version }
+    let client = skeyti.ClientOptions {
+        session: skeyti.Options { connect: move connect }, websocket: to.websocket()?,
+        backoff: skeyti.Backoff { first: skeyti.SECOND / 5, max: 5 * skeyti.SECOND },
+    }
+    let options = skeyti.sparkplug.EdgeOptions { group: group.clone(), node: node.clone(), primary_host: host.clone(), aliases: true, client: move client }
+    let n = skeyti.sparkplug.EdgeNode.new(to.at, move options, [skeyti.sparkplug.Metric { name: "count", value: .UInt32(0) }])?
+    errdefer { n.close() }
+    n.add_device("tank", [
+        skeyti.sparkplug.Metric { name: "level", value: .Double(0.0) },
+        skeyti.sparkplug.Metric { name: "pump", value: .Boolean(true) },
+    ])?
+    let device: Option<str> = .Some("tank")
+    let count: u32 = 0
+    let level: f64 = 0.0
+    let pump = true
+    let start = std.sys.Clock.now()
+    let next_tick = start
+    while !n.is_stopped() {
+        let now = std.sys.Clock.now()
+        if now - start >= seconds * skeyti.SECOND + SETTLE { break }
+        if now >= next_tick && now - start < seconds * skeyti.SECOND {
+            next_tick = now + skeyti.SECOND / 20
+            count = count + 1
+            level = if pump { level + 0.5 } else { level - 0.25 }
+            n.report(.None, [skeyti.sparkplug.Reading { name: "count", value: .UInt32(count) }])?
+            n.report(device, [skeyti.sparkplug.Reading { name: "level", value: .Double(level) }])?
+        }
+        match move n.next(skeyti.SECOND / 20) {
+            .Some(.Command { device: .Some(_), writes, .. }) => for w in writes {
+                // Reported back, or the host would not know that it worked.
+                if w.value is .Boolean(on) && w.name == "pump" {
+                    pump = on
+                    n.report(device, [skeyti.sparkplug.Reading { name: "pump", value: .Boolean(on) }])?
+                }
+            },
+            .Some(e) => examples.complain("edge: $e"),
+            .None => (),
+        }
+    }
+    let live = n.is_live()
+    n.close()
+    examples.say("$count $level $pump")
+    if live { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store } {
+    let a = std.os.args()
+    if a.len() == 4 || a.len() == 5 {
+        let seconds: Option<u64> = try { .Some(std.num.parse_u64(a[3])?) } catch { _ => .None }
+        let host: Option<str> = if a.len() == 5 { .Some(a[4].clone()) } else { .None }
+        if examples.target(a[0]) is .Some(to) && seconds is .Some(s) {
+            return try { simulate(to, a[1], a[2], s, host)? } catch {
+                std.sys.IoError { kind, .. } => { examples.complain("edge: ${kind.message()}"); 1 },
+                _ => { examples.complain("edge: these options cannot be used"); 1 },
+            }
+        }
+    }
+    examples.complain("usage: edge ADDRESS GROUP NODE SECONDS [HOST]   (ADDRESS as for pub)")
+    2
+}
