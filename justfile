@@ -30,6 +30,10 @@ interop-mochi:
 interop-scram:
     interop/scram.sh
 
+# Does what the tutorials say; needs mosquitto, its clients, openssl 3 and python3
+docs:
+    docs/check.sh
+
 # TLS; needs openssl 3
 interop-tls:
     interop/tls.sh
