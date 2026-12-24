@@ -14,10 +14,13 @@ pub struct ClientOptions {
     pub session: Options,
     /// The largest packet to accept from the server, header included.
     pub max_packet: u64 = 1048576,
-    /// How long a TCP connection may take to open, and a WebSocket after it, in nanoseconds each.
+    /// How long a TCP connection may take to open, and TLS and a WebSocket after it, in nanoseconds each.
     pub dial_timeout: u64 = 10000000000,
     /// Speaks MQTT over a WebSocket instead of straight over TCP.
     pub websocket: Option<WebSocket> = .None,
+    /// Hides everything from the network, and checks that the server is the one in `Place`. Under the WebSocket,
+    /// if there is one. Experimental.
+    pub tls: Option<Tls> = .None,
     pub backoff: Backoff = Backoff {},
 }
 
@@ -34,7 +37,9 @@ priv const LINGER: u64 = 1000000000
 priv enum Link {
     Waiting { until: u64 },
     Dialing { since: u64 },
-    /// TCP is open, and the server has not agreed to the WebSocket yet.
+    /// TCP is open, and the server has not proven its name yet.
+    Securing { since: u64 },
+    /// The way is open, and the server has not agreed to the WebSocket yet.
     Upgrading { since: u64 },
     Open,
     /// The server refused for a reason that trying again won't change.
@@ -46,6 +51,8 @@ pub linear struct Client {
     priv session: Session,
     /// One at most. A list, because the value inside an `Option` cannot be changed in place.
     priv websocket: Vec<WebSocket>,
+    /// One at most.
+    priv channel: Vec<Channel>,
     priv decoder: Decoder,
     priv version: Version,
     priv place: Place,
@@ -78,7 +85,7 @@ pub linear struct Client {
 /// A client for the server at `place`. It connects on the first `next`. When the `Store` holds a
 /// session, it goes on with that one: outcomes and messages of the last run come first.
 pub fn Client.new(move place: Place, move options: ClientOptions) -> Client needs { std.sys.Poll, std.sys.Clock, Store } fails { EncodeError, RestoreError, std.sys.IoError } {
-    let ClientOptions { session: with, max_packet, dial_timeout, websocket: wanted, backoff } = move options
+    let ClientOptions { session: with, max_packet, dial_timeout, websocket: wanted, tls: secured, backoff } = move options
     let websocket: Vec<WebSocket> = []
     if move wanted is .Some(w) { websocket.push(move w) }
     let version = with.connect.version
@@ -94,8 +101,10 @@ pub fn Client.new(move place: Place, move options: ClientOptions) -> Client need
         .None => Session.new(move with)?,
     }
     let poller = std.sys.Poll.open()?
+    let channel = Vec.new_linear<Channel>()
+    if move secured is .Some(with) { channel.push_linear(Channel.new(move with)) }
     Client {
-        session, websocket, decoder: Decoder.speaking(version, max_packet), version, place, addresses: [], address: .None, avoid: .None, max_packet, dial_timeout, backoff, poller, ready: [],
+        session, websocket, channel, decoder: Decoder.speaking(version, max_packet), version, place, addresses: [], address: .None, avoid: .None, max_packet, dial_timeout, backoff, poller, ready: [],
         link: .Waiting(now), fd: .None, watching: (false, false),
         out: std.bytes.Bytes.new(), out_at: 0, scratch: std.bytes.Bytes.new(),
         last_wait: 0, wait_before: 0, online_since: .None, connects: 0, rng: if rng == 0 { 1 } else { rng },
@@ -122,8 +131,7 @@ pub fn Client.reauthenticate(mut c: Client) needs { std.sys.Clock } fails { Auth
 /// Leaves the server as `close` does, and comes back after the usual wait. `next` gives
 /// `Disconnected(.Asked)`. Takes at most about a second.
 pub fn Client.reconnect(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
-    let linked = c.link is .Open || c.link is .Dialing(_) || c.link is .Upgrading(_)
-    if !linked { return }
+    if !c.is_linked() { return }
     let start = std.sys.Clock.now()
     c.leave()
     // The goodbye does not make this a connection that lasted.
@@ -210,13 +218,13 @@ pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys
 /// are lost.
 pub fn Client.close(move c: Client) -> Vec<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
     c.leave()
-    let linked = c.link is .Open || c.link is .Dialing(_) || c.link is .Upgrading(_)
-    if linked { c.drop_link(.Asked) }
+    if c.is_linked() { c.drop_link(.Asked) }
     let keeps = Store.keeps()
     let failed: Option<Down> = if keeps { try { c.record()?; .None } catch { why => .Some(why) } } else { c.session.finish(); .None }
     std.sys.Poll.close(mut c.poller) ?? ()
     let events: Vec<Event> = []
-    let Client { session, fd, .. } = move c
+    let Client { session, fd, channel, .. } = move c
+    channel.drain_with { move x => x.close() }
     if move fd is .Some(left) { std.sys.Net.close_quiet(move left) }
     loop {
         let .Some(e) = session.take_event() else { break }
@@ -226,6 +234,8 @@ pub fn Client.close(move c: Client) -> Vec<Event> needs { std.sys.Net, std.sys.P
     if failed is .Some(why) { events.push(.Disconnected(why)) }
     events
 }
+
+priv fn Client.is_linked(c: Client) -> bool { !(c.link is .Stopped || c.link is .Waiting(_)) }
 
 /// Says goodbye on a connection that is open.
 priv fn Client.leave(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
@@ -260,9 +270,10 @@ priv fn Client.farewell(mut c: Client, end: u64) needs { std.sys.Net, std.sys.Po
     if !c.websocket.is_empty() {
         let bytes: Vec<u8> = []
         c.websocket[0].goodbye(mut bytes)
-        c.out.push_bytes(bytes)
-        let _ = c.flush()?
+        c.put(bytes)?
     }
+    if !c.channel.is_empty() { c.channel[0].goodbye(mut c.out) }
+    let _ = c.flush()?
     if c.fd is .Some(fd) { try { std.sys.Net.shutdown_write(fd)? } catch { e => fail Down.Network { kind: e.kind } } }
     loop {
         let now = std.sys.Clock.now()
@@ -291,7 +302,7 @@ priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.
                 c.opened(std.sys.Clock.now())?
             }
         },
-        .Upgrading(since) => {
+        .Securing(since) | .Upgrading(since) => {
             let limit = add(since, c.dial_timeout)
             if now >= limit { fail Down.NoReply }
             let _ = c.flush()?
@@ -391,9 +402,18 @@ priv fn Client.hold(mut c: Client, move fd: std.os.Fd) needs { std.sys.Net } {
     if move std.mem.replace(mut c.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
 }
 
-priv fn Client.opened(mut c: Client, now: u64) needs { std.sys.Net, Store } fails { Down } {
+priv fn Client.opened(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Clock, Store } fails { Down } {
+    if c.channel.is_empty() { return c.secured(now)? }
+    c.link = .Securing(now)
+    let host = c.place.host()
+    try { c.channel[0].begin(host, std.sys.Clock.wall(), mut c.out)? } catch { error => fail Down.Tls { error } }
+    let _ = c.flush()?
+}
+
+/// The network under us is as safe as it will be.
+priv fn Client.secured(mut c: Client, now: u64) needs { std.sys.Net, Store } fails { Down } {
     if !c.websocket.is_empty() {
-        c.out.push_bytes(c.websocket[0].hello())
+        c.put(c.websocket[0].hello())?
         c.link = .Upgrading(now)
         let _ = c.flush()?
         return
@@ -413,10 +433,10 @@ priv fn Client.write_out(mut c: Client, now: u64) needs { std.sys.Net, Store } f
     if !(c.link is .Open) { return }
     c.record()?
     loop {
-        while c.pending() < OUT_HIGH {
+        let bytes: Vec<u8> = []
+        while c.pending() + bytes.len() < OUT_HIGH {
             let .Some(p) = c.session.take_packet(now) else { break }
             if p is .Connect(_) { c.connects = c.connects + 1 }
-            let bytes = std.bytes.Bytes.into_vec(move std.mem.replace(mut c.out, std.bytes.Bytes.new()))
             // The session checked every packet when it took it in, so this cannot fail.
             let ok = try {
                 if !c.websocket.is_empty() {
@@ -428,12 +448,19 @@ priv fn Client.write_out(mut c: Client, now: u64) needs { std.sys.Net, Store } f
                 }
                 true
             } catch { _ => false }
-            c.out = std.bytes.Bytes.from_vec(move bytes)
             if !ok { fail Down.Network { kind: .Invalid } }
         }
+        c.put(bytes)?
         if !c.flush()? { return }
         continue()
     }
+}
+
+/// Puts bytes for the server onto `out`, through TLS if there is one.
+priv fn Client.put(mut c: Client, bytes: Vec<u8>) fails { Down } {
+    if bytes.is_empty() { return }
+    if c.channel.is_empty() { c.out.push_bytes(bytes); return }
+    try { c.channel[0].wrap(bytes, mut c.out)? } catch { error => fail Down.Tls { error } }
 }
 
 /// Writes once. Answers whether anything went out.
@@ -462,17 +489,34 @@ priv fn Client.read_some(mut c: Client) -> bool needs { std.sys.Net } fails { Do
     true
 }
 
-/// Reads once and gives every whole packet to the session.
+/// Reads once, and works on what came.
 priv fn Client.read_in(mut c: Client) needs { std.sys.Net, std.sys.Clock, Store } fails { Down } {
     c.scratch.clear()
     if !c.read_some()? { return }
     let now = std.sys.Clock.now()
+    if c.channel.is_empty() { return c.hear(now)? }
+    let plain = std.bytes.Bytes.new()
+    let ended = false
+    let failed: Option<TlsError> = try { ended = c.channel[0].take(c.scratch, mut plain, mut c.out)?; .None } catch { error => .Some(error) }
+    if failed is .Some(error) {
+        // The alert, if it can go now.
+        let _ = c.flush() ?? false
+        fail Down.Tls { error }
+    }
+    if c.link is .Securing(_) && c.channel[0].is_open() { c.secured(now)? }
+    c.scratch = move plain
+    if !c.scratch.is_empty() { c.hear(now)? }
+    if ended { fail Down.ServerClosed }
+}
+
+/// Gives every whole packet in `scratch` to the session.
+priv fn Client.hear(mut c: Client, now: u64) needs { std.sys.Net, Store } fails { Down } {
     if !c.websocket.is_empty() {
         let data: Vec<u8> = []
         let reply: Vec<u8> = []
         let failed: Option<WebSocketError> = try { c.websocket[0].take(c.scratch, mut data, mut reply)?; .None } catch { e => .Some(e) }
         let agreed = c.websocket[0].is_open()
-        c.out.push_bytes(reply)
+        c.put(reply)?
         if failed is .Some(error) {
             // The answer to a close frame, if it can go now.
             let _ = c.flush() ?? false
@@ -516,9 +560,10 @@ priv fn Client.let_go(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
 priv fn Client.drop_link(mut c: Client, why: Down) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
     let now = std.sys.Clock.now()
     // Of an address that takes connections and leads nowhere the next attempt should not begin with.
-    let reached = c.link is .Open || c.link is .Upgrading(_)
+    let reached = c.is_linked() && !(c.link is .Dialing(_))
     if reached { c.avoid = if c.online_since.is_some() { .None } else { c.address } }
     c.let_go()
+    if !c.channel.is_empty() { c.channel[0].reset() }
     c.out.clear()
     c.out_at = 0
     c.decoder = Decoder.speaking(c.version, c.max_packet)
@@ -530,7 +575,7 @@ priv fn Client.drop_link(mut c: Client, why: Down) needs { std.sys.Net, std.sys.
     c.link = match why {
         .Refused(.ServerUnavailable) => c.plan(now),
         .Refused(.Code(reason)) => if may_pass(reason) { c.plan(now) } else { .Stopped },
-        .Refused(_) | .Lookup(.Invalid) => .Stopped,
+        .Refused(_) | .Lookup(.Invalid) | .Tls(.BadName) => .Stopped,
         // Not authorized, use another server, server moved, and session taken over: two clients with one
         // identifier would otherwise throw each other out for ever.
         .Told(reason) => match reason.code { 0x87 | 0x8E | 0x9C | 0x9D => .Stopped, _ => c.plan(now) },

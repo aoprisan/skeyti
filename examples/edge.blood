@@ -6,7 +6,8 @@
 /// doubt, and its quality says so. Reports 20 times a second, says
 /// what happens on standard error, and at the end prints the last values. With HOST it waits for that
 /// host application. ADDRESS can be a list, `127.0.0.1:1883,ws://127.0.0.1:8080/mqtt`: the node goes on to the
-/// next one when a server is gone, or has no HOST. The first one says which version of MQTT to speak.
+/// next one when a server is gone, or has no HOST. The first one says which version of MQTT to speak. Either all
+/// of them use TLS or none does.
 namespace examples.edge_cli
 
 /// How long the last values have to go out.
@@ -31,13 +32,13 @@ fn switch_in(w: skeyti.sparkplug.Reading) -> Option<bool> {
 }
 
 fn simulate(to: examples.Target, others: Vec<examples.Target>, group: str, node: str, seconds: u64, host: Option<str>) -> u8
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
-    fails { skeyti.sparkplug.EdgeError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError, std.NotFound }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, skeyti.Store }
+    fails { skeyti.sparkplug.EdgeError, skeyti.TlsError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError, std.NotFound }
 {
     let password: Option<Vec<u8>> = if std.sys.Env.var("MQTT_PASSWORD") is .Some(p) { .Some(std.bytes.of_str(p)) } else { .None }
     let connect = skeyti.Connect { client_id: "$group-$node", keep_alive: 10, username: std.sys.Env.var("MQTT_USER"), password, version: to.version }
     let client = skeyti.ClientOptions {
-        session: skeyti.Options { connect: move connect }, websocket: to.websocket()?,
+        session: skeyti.Options { connect: move connect }, websocket: to.websocket()?, tls: to.tls()?,
         backoff: skeyti.Backoff { first: skeyti.SECOND / 5, max: 5 * skeyti.SECOND },
     }
     let options = skeyti.sparkplug.EdgeOptions { group: group.clone(), node: node.clone(), primary_host: host.clone(), aliases: true, client: move client }
@@ -91,7 +92,7 @@ fn simulate(to: examples.Target, others: Vec<examples.Target>, group: str, node:
     if live { 0 } else { 1 }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, skeyti.Store } {
     let a = std.os.args()
     if a.len() == 4 || a.len() == 5 {
         let seconds: Option<u64> = try { .Some(std.num.parse_u64(a[3])?) } catch { _ => .None }
@@ -99,7 +100,8 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Cloc
         let all: Vec<examples.Target> = []
         let texts = a[0].split(",")
         for one in texts { if examples.target(one) is .Some(t) { all.push(t.clone()) } }
-        if all.len() == texts.len() && seconds is .Some(s) {
+        let mixed = all.len() > 0 && all.count { t => t.secure != all[0].secure } > 0
+        if all.len() == texts.len() && !mixed && seconds is .Some(s) {
             let to = all[0].clone()
             all.drop_front(1)
             return try { simulate(to, all, a[1], a[2], s, host)? } catch {

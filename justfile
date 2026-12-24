@@ -30,6 +30,10 @@ interop-mochi:
 interop-scram:
     interop/scram.sh
 
+# TLS; needs openssl 3
+interop-tls:
+    interop/tls.sh
+
 # The Sparkplug edge node and host; needs `pip install paho-mqtt pysparkplug`
 interop-sparkplug:
     interop/sparkplug.sh

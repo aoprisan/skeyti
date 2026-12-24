@@ -8,8 +8,10 @@ The name: Icelandic for "message" or "telegram".
 
 ## Limits
 
-- **No TLS.** Everything travels in the clear, user names and passwords included. Blood's own TLS and
-  cryptography are early, unaudited and, in their authors' words, not for production.
+- **Blood's own TLS and cryptography are unaudited** and, in their authors' words, early pre-alpha and not for
+  production. [TLS](#tls-experimental) here is built on them, so it is experimental: do not trust it with anything that matters. A
+  proven TLS proxy next to the client is the safer way.
+- **TLS is off unless you ask for it.** Without it everything travels in the clear, user names and passwords included.
 - **The session is only in memory unless you provide a `FileStore`** ([below](#surviving-a-restart)).
   Without one, unfinished messages are gone when the process ends, and if it comes back with the same
   client identifier and `clean_session: false`, QoS 2 is no longer exactly once.
@@ -29,8 +31,7 @@ The name: Icelandic for "message" or "telegram".
 - **The queue is bounded by count, not by bytes**: 1000 messages unless you choose otherwise.
 - **You have to call `next` regularly.** There is no background thread, so nothing is sent, received or
   kept alive between calls.
-- **WebSocket is `ws://` only.** There is no `wss://`, for the same reason as no TLS. The masks in a
-  WebSocket hide nothing.
+- The masks in a WebSocket hide nothing. For `wss://` give both `websocket` and `tls`.
 - **SCRAM hides the password, not the messages**, and without TLS whoever listens can still try passwords at
   leisure: use a long one. Names and passwords for it have to be printable ASCII.
 - With MQTT 5 a `MessageExpiry` does not count the time a message waited in the client's own queue.
@@ -39,6 +40,7 @@ The name: Icelandic for "message" or "telegram".
   of each metric, unless you keep them yourself.
 - **Looking up a name blocks.** `next` can then take longer than its timeout, but only while there is no
   connection. Give an address if that is too long. Without TLS nothing proves that the name led to your server.
+- **Do not go back from this version's session file to an older one's.** It reads old files; old versions refuse its files.
 - Tested on Linux, against the simulated network and Mosquitto 2.0.18, for SCRAM with a plugin of our own in it. mochi-mqtt 2.7.9 was tried with MQTT 5
   and an uncut connection only. It answers QoS 1 publishes with a reason code that MQTT 5 does not allow there, and
   this client hangs up on that; the test corrects it in the broker.
@@ -104,7 +106,41 @@ skeyti.ClientOptions { session: options, websocket: .Some(skeyti.WebSocket.new("
 ```
 
 `Client.new` still takes the place to connect to. The host here is for the request. `WebSocket.new`
-needs `std.sys.Random`, and so your package the `.Random` capability; nothing else does but `Scram.new`.
+needs `std.sys.Random`; nothing else does but `Scram.new` and making a `Tls`.
+
+## TLS, experimental
+
+Read the first of the [limits](#limits) before you use this.
+
+```blood
+fn private(move session: skeyti.Options) -> skeyti.Client
+    needs { std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Clock, skeyti.Store }
+    fails { skeyti.TlsError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError, std.os.Errno }
+{
+    let tls = skeyti.Tls.trusting(std.sys.Fs.read("/etc/greenhouse/ca.pem")?)?
+    skeyti.Client.new(.Name { host: "broker.example", port: 8883 }, skeyti.ClientOptions { session, tls: .Some(tls) })?
+}
+```
+
+- `Tls.trusting(pem)` trusts the authorities in `pem` and nobody else. `Tls.system()` trusts whom the machine trusts,
+  and needs `std.sys.TlsRoots`.
+- The server has to prove the name or address in its `Place`, or the one you give to `expect_name`. This check cannot be
+  switched off, and the client never falls back to plain text. Until it is done nothing of MQTT is sent.
+- `Disconnected(.Tls(why))` says what is wrong. The client keeps trying, as a certificate can be renewed.
+- TLS 1.3 only. No client certificates, so no servers that want one, such as AWS IoT Core with its usual login. Nobody is asked
+  whether a certificate was revoked.
+- Make a new `Tls` for every client, do not copy one: copies could use the same keys.
+- Mosquitto is slow over TLS, up to 40 ms at a time, without `set_tcp_nodelay true` in its configuration.
+
+Every program that depends on skeyti has to grant what the TLS package names, used or not:
+
+```blood
+caps: [.Net, .Clock, .Random, .Fs],
+deps: [Dep { name: "skeyti", source: .Git { url: "...", tag: "..." }, caps: [.Net, .Clock, .Random, .Fs] }],
+grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }],
+```
+
+The decisions are in [ADR 0016](docs/adr/0016-tls.md).
 
 ## MQTT 5
 
@@ -258,7 +294,8 @@ blood build examples.sub_cli.main -o sub
 ./pub 127.0.0.1:1883 greenhouse/7/temperature 21.5 1
 ```
 
-Instead of `127.0.0.1:1883` both take a name, as `localhost:1883`, or `ws://127.0.0.1:8080/mqtt`. Put `5:` in front for MQTT 5. A user name and password come from `MQTT_USER` and
+Instead of `127.0.0.1:1883` both take a name, as `localhost:1883`, or `ws://127.0.0.1:8080/mqtt`, and with TLS
+`mqtts://localhost:8883` or `wss://localhost:8443/mqtt`. `MQTT_CA_FILE` then names the file of authorities to trust instead of the machine's. Put `5:` in front for MQTT 5. A user name and password come from `MQTT_USER` and
 `MQTT_PASSWORD`, those for SCRAM from `MQTT_SCRAM_USER` and `MQTT_SCRAM_PASSWORD`.
 
 ## Inside
@@ -269,6 +306,7 @@ Instead of `127.0.0.1:1883` both take a name, as `localhost:1883`, or `ws://127.
 | `auth.blood` | SCRAM-SHA-256, and how an exchange begins | `Random`, once, in `Scram.new` |
 | `session.blood`, `saved.blood` | identifiers, QoS, keep-alive, resending; the session as bytes | nothing; takes the time as an argument |
 | `websocket.blood` | MQTT bytes into a WebSocket and out of it | `Random`, once, in `WebSocket.new` |
+| `tls.blood` | TLS 1.3, by Blood's package `tls` | `Random`, once, when a `Tls` is made |
 | `store.blood` | where the session is kept | `NoStore` nothing, `FileStore` `Fs` |
 | `client.blood` | the socket, timers, reconnecting | `Net`, `Poll`, `Clock`, `Store` |
 | `sparkplug_types.blood`, `sparkplug_payload.blood`, `sparkplug_walk.blood`, `sparkplug.blood`, `sparkplug_host.blood` | the Sparkplug payload, and edge node and host on top of the client | the payload and the rules nothing, `EdgeNode` and `HostApp` as the client |
@@ -282,5 +320,6 @@ just ci        # check and test
 just interop   # against a local Mosquitto on 127.0.0.1; needs mosquitto, its clients and python3
 just interop-mochi   # against a mochi-mqtt broker that it builds; needs go and python3
 just interop-scram   # a SCRAM login at Mosquitto; also needs a C compiler and the headers of mosquitto and OpenSSL
+just interop-tls   # TLS at Mosquitto and OpenSSL; needs openssl 3
 just interop-sparkplug   # also needs paho-mqtt and pysparkplug for python3
 ```

@@ -59,6 +59,17 @@ pub enum LookupError {
     Other { code: i32 },
 }
 
+/// What a certificate of the server has to be for.
+fn Place.host(p: Place) -> str {
+    match p {
+        .Name { host, .. } => host.clone(),
+        .Address(at) => {
+            let text = at.text()
+            text[0..text.rfind(":") ?? text.len()].clone()
+        },
+    }
+}
+
 /// The addresses of `p`, in the order to try them. `avoid` goes to the end: it did not let us in last time.
 fn Place.find(p: Place, avoid: Option<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { LookupError } {
     let (host, port) = match p { .Address(at) => return [at], .Name { host, port } => (host.clone(), port) }

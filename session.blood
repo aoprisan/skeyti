@@ -119,13 +119,15 @@ pub enum Down {
     Login { error: ScramError },
     /// The server's name gave no address.
     Lookup { error: LookupError },
+    /// No TLS with this server, or not any more. Nothing was sent to it in the clear instead.
+    Tls { error: TlsError },
 }
 
 impl Hash for Down {
     fn hash(x: Self) -> u64 {
         match x {
             .Asked => 0, .ServerClosed => 1, .Network(_) => 2, .NoReply => 3,
-            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6, .Storage(_) => 7, .WebSocket(_) => 8, .Told(_) => 9, .Login(_) => 10, .Lookup(_) => 11,
+            .Refused(_) => 4, .Malformed(_) => 5, .Protocol(_) => 6, .Storage(_) => 7, .WebSocket(_) => 8, .Told(_) => 9, .Login(_) => 10, .Lookup(_) => 11, .Tls(_) => 12,
         }
     }
 }
@@ -145,6 +147,7 @@ impl Show for Down {
             .WebSocket(error) => s.push("WebSocket { $error }"),
             .Login(error) => s.push("Login { $error }"),
             .Lookup(error) => s.push("Lookup { $error }"),
+            .Tls(error) => s.push("Tls { $error }"),
         }
     }
 }

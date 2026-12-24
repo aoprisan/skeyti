@@ -275,14 +275,26 @@ fn Server.rewrap(mut v: Server) {
 
 /// Accepts, reads and writes whatever can be done without waiting.
 fn Server.serve(mut v: Server) needs { std.sys.Net } {
+    let none = Vec.new_linear<Guard>()
+    v.serve_by(mut none)
+    none.drain_with { move g => g.close() }
+}
+
+/// `serve`, through the TLS of `guard` if there is one.
+fn Server.serve_by(mut v: Server, mut guard: Vec<Guard>) needs { std.sys.Net } {
     if accept_on(v.listener) is .Some(raw) {
         v.hang_up()
         v.dials = v.dials + 1
         v.conn = .Some(raw)
+        if !guard.is_empty() { guard[0].meet() }
     }
     let .Some(raw) = v.conn else { return }
     let buffer = std.bytes.Bytes.new()
     let gone = !read_on(raw, mut buffer)
+    if !guard.is_empty() {
+        buffer = guard[0].uncover(buffer)
+        gone = gone || guard[0].broken
+    }
     if v.web { v.unwrap(buffer) } else { v.decoder.feed(buffer) }
     let hello = false
     loop {
@@ -298,6 +310,14 @@ fn Server.serve(mut v: Server) needs { std.sys.Net } {
     } else {
         v.framed.push_bytes(v.out)
         v.out.clear()
+    }
+    if !guard.is_empty() {
+        guard[0].seal(v.framed)
+        v.framed.clear()
+        match write_on(raw, guard[0].out) {
+            .Some(n) => guard[0].out.consume(n),
+            .None => { gone = true },
+        }
     }
     if v.framed.len() > 0 {
         match write_on(raw, v.framed) {
@@ -358,9 +378,17 @@ fn client_of(move connect: skeyti.Connect, move websocket: Option<skeyti.WebSock
 
 /// Runs both sides in 10 ms turns for `time`, or until the client has an event.
 fn run(mut c: skeyti.Client, mut v: Server, time: u64) -> Option<skeyti.Event> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+    let none = Vec.new_linear<Guard>()
+    let e = run_by(mut c, mut v, mut none, time)
+    none.drain_with { move g => g.close() }
+    move e
+}
+
+/// `run`, through the TLS of `guard` if there is one.
+fn run_by(mut c: skeyti.Client, mut v: Server, mut guard: Vec<Guard>, time: u64) -> Option<skeyti.Event> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
     let end = std.sys.Clock.now() + time
     while std.sys.Clock.now() < end {
-        v.serve()
+        v.serve_by(mut guard)
         if move c.next(10 * MS) is .Some(e) { return .Some(e) }
     }
     .None
@@ -395,16 +423,27 @@ test "connect, subscribe, publish at every QoS, receive, unsubscribe, disconnect
 /// The server keeps its session, so everything has to end, and the counts have to be right.
 fn chaos(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool) -> str
     needs { std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, skeyti.TlsError, std.os.Errno, std.sys.IoError }
 {
-    chaos_in(seed, faults, cuts, web, false)?
+    let none = Vec.new_linear<Guard>()
+    defer { none.drain_with { move g => g.close() } }
+    chaos_by(seed, faults, cuts, web, false, mut none)?
 }
 
-/// `chaos`, with MQTT 5, a server that takes two publishes at a time, and a SCRAM login that is repeated now
-/// and then, when `v5`.
 fn chaos_in(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: bool) -> str
     needs { std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, skeyti.TlsError, std.os.Errno, std.sys.IoError }
+{
+    let none = Vec.new_linear<Guard>()
+    defer { none.drain_with { move g => g.close() } }
+    chaos_by(seed, faults, cuts, web, v5, mut none)?
+}
+
+/// `chaos`, over TLS when there is a guard, with MQTT 5, a server that takes two publishes at a time, and a SCRAM login that is repeated now
+/// and then, when `v5`.
+fn chaos_by(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: bool, mut guard: Vec<Guard>) -> str
+    needs { std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, skeyti.TlsError, std.os.Errno, std.sys.IoError }
 {
     std.sim.Env.seed(seed)
     let v = Server.start()?
@@ -413,7 +452,7 @@ fn chaos_in(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: boo
         v.speak5([.ReceiveMaximum(2)])
         v.peer = [Peer { password: PEPPER.clone() }]
     }
-    let c = if v5 { scram_client(PEPPER)? } else if web { web_client()? } else { client(false)? }
+    let c = if !guard.is_empty() { tls_client(TRUSTED, web)? } else if v5 { scram_client(PEPPER)? } else if web { web_client()? } else { client(false)? }
     errdefer { let _ = c.close() }
     std.sim.Env.set_net_faults(faults)
     let tickets: Vec<skeyti.Ticket> = []
@@ -436,7 +475,7 @@ fn chaos_in(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: boo
         }
         if v5 && turn % 50 == 0 { try { c.reauthenticate()? } catch { _ => () } }
         if cuts && turn < 3000 && rng.below(150) == 0 { v.hang_up() }
-        v.serve()
+        v.serve_by(mut guard)
         if move c.next(10 * MS) is .Some(e) {
             match e {
                 .Published { ticket, outcome } => {
@@ -444,7 +483,7 @@ fn chaos_in(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: boo
                 },
                 .Disconnected(why) => {
                     drops = drops + 1
-                    if why is .Login(_) || why is .Protocol(_) || why is .Refused(_) || why is .Told(_) { wrong.push("$why; ") }
+                    if why is .Login(_) || why is .Protocol(_) || why is .Refused(_) || why is .Told(_) || why is .Tls(_) { wrong.push("$why; ") }
                 },
                 .Reauthenticated(_) => { renewed = renewed + 1 },
                 _ => (),

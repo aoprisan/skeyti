@@ -1,7 +1,7 @@
 /// Which of several servers an edge node tries next. Pure; decisions are in ADR 0013.
 namespace skeyti.sparkplug
 
-/// A server for `EdgeOptions.others`.
+/// A server for `EdgeOptions.others`. `ClientOptions.tls` holds for all of them: with it, each has to prove its own name.
 pub struct Server {
     pub place: skeyti.Place,
     /// As `skeyti.ClientOptions.websocket`. Every server needs one of its own.

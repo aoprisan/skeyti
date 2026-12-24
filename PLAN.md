@@ -20,7 +20,7 @@ Milestones 1 to 6 are done. Of 7, the README and the examples are done; the tag 
 15. **Sparkplug edge nodes with several servers.** Done, waits for a review: `sparkplug_walk.blood`, ADR 0013.
 16. **Enhanced authentication for MQTT 5.** Done, waits for a review: `auth.blood`, ADR 0014, `just interop-scram`.
 17. **Host names.** Done, waits for a review: `place.blood`, ADR 0015.
+18. **TLS, experimental.** Done, waits for a review: `tls.blood`, ADR 0016, `just interop-tls`. With it a correction of
+    milestone 4: PUBREL for a given-up publish is repeated until it is answered (ADR 0004).
 
-Later, its own decision: TLS. Blood 0.0.22 has none in its standard library, but its own package `tls` (1.3 only, no client
-certificates, unaudited, not for production by its own word) finished a handshake and a CONNECT with Mosquitto 2.0.18 in a trial.
 Out of scope: a broker.
