@@ -324,3 +324,44 @@ test "no order of server packets traps, and every publish ends once" {
         asked == ended && s.unfinished() == 0
     }
 }
+
+test "a connection cut before CONNACK puts session-present in doubt" {
+    let s = online(false)?
+    let two = s.publish(msg("a", 2))?
+    let _ = s.publish(msg("b", 1))?
+    assert give(mut s, publish_of("in", .ExactlyOnce { id: 7, dup: false })) == .None
+    let _ = sent(mut s)
+    s.disconnected(.ServerClosed)
+    s.connected(0)
+    let _ = sent(mut s)
+    s.disconnected(.ServerClosed)
+    let _ = events(mut s)
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, .ConnAck(.Accepted(true))) == .None
+    assert events(mut s) == [skeyti.Event.Connected(true), .Published { ticket: two, outcome: .Unknown }]
+    assert sent(mut s) == [skeyti.Packet.PubRel(1), publish_of("b", .AtLeastOnce { id: 2, dup: true })]
+    // With DUP it is the old message again, without it a new one under the same identifier.
+    assert give(mut s, publish_of("in", .ExactlyOnce { id: 7, dup: true })) == .None
+    assert events(mut s).is_empty()
+    assert give(mut s, publish_of("in", .ExactlyOnce { id: 7, dup: false })) == .None
+    assert events(mut s).len() == 1
+}
+
+test "a refusal, or a connection that never carried CONNECT, leaves no doubt" {
+    let s = online(false)?
+    let _ = s.publish(msg("a", 2))?
+    let _ = sent(mut s)
+    s.disconnected(.ServerClosed)
+    s.connected(0)
+    s.disconnected(.ServerClosed)
+    s.connected(0)
+    let _ = sent(mut s)
+    let why = give(mut s, .ConnAck(.Refused(.ServerUnavailable)))
+    assert why == .Some(.Refused(.ServerUnavailable))
+    s.disconnected(.Refused(.ServerUnavailable))
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, .ConnAck(.Accepted(true))) == .None
+    assert sent(mut s) == [publish_of("a", .ExactlyOnce { id: 1, dup: true })]
+}

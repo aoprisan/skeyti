@@ -51,7 +51,7 @@ pub struct Ticket { priv n: u64 }
 pub enum Outcome {
     /// The server took responsibility for it. That says nothing about subscribers.
     Acknowledged,
-    /// It was sent, and the session ended before the acknowledgement came. The server may have
+    /// It was sent, and the session ended, or may have, before the acknowledgement came. The server may have
     /// published it or not, and nothing can tell. Publishing it again may deliver it twice.
     Unknown,
     /// It never left the queue.
@@ -149,7 +149,12 @@ pub enum ProtocolError {
 }
 
 @derive(Copy, Eq, Hash)
-priv enum Phase { Offline, Connecting { since: u64 }, Online }
+priv enum Phase {
+    Offline,
+    /// `asked` once CONNECT was handed out.
+    Connecting { since: u64, asked: bool },
+    Online,
+}
 
 /// Where a publish stands: PUBLISH sent, or for QoS 2, PUBREC received and PUBREL sent.
 @derive(Copy, Eq, Hash)
@@ -173,6 +178,11 @@ priv enum Asked { Subscribe { filters: u64 }, Unsubscribe }
 @derive(Copy, Eq, Hash)
 priv struct Request { ticket: Ticket, id: PacketId, asked: Asked }
 
+/// A QoS 2 identifier delivered and not released yet. `stale` means it may belong to a session the
+/// server no longer has.
+@derive(Copy, Eq, Hash)
+priv struct Held { id: PacketId, stale: bool }
+
 @derive(Eq, Hash)
 pub struct Session {
     priv options: Options,
@@ -184,13 +194,16 @@ pub struct Session {
     /// Not sent yet, in order. At most `options.max_queue`.
     priv queue: Vec<Queued>,
     /// QoS 2 identifiers delivered and not released by the server yet (4.3.3). At most 65535.
-    priv incoming: Vec<u16>,
+    priv incoming: Vec<Held>,
     priv requests: Vec<Request>,
     priv outbox: Vec<Packet>,
     priv events: Vec<Event>,
     priv last_sent: u64,
     priv last_received: u64,
     priv ping_since: Option<u64>,
+    /// A CONNECT went out and no CONNACK came back. The server may have started a new session for it,
+    /// and the next `session_present` would then speak of that one, not of ours.
+    priv in_doubt: bool,
 }
 
 /// Fails when `options.connect` cannot be sent.
@@ -200,7 +213,7 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1,
         outgoing: [], queue: [], incoming: [], requests: [], outbox: [], events: [],
-        last_sent: 0, last_received: 0, ping_since: .None,
+        last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false,
     }
 }
 
@@ -215,6 +228,7 @@ pub fn Session.backlog(s: Session) -> u64 { s.outbox.len() }
 /// The next packet to write. `now` counts as the moment it is sent.
 pub fn Session.take_packet(mut s: Session, now: u64) -> Option<Packet> {
     if s.outbox.is_empty() { return .None }
+    if s.phase is .Connecting { since, asked: false } { s.phase = .Connecting { since, asked: true } }
     s.last_sent = now
     try { .Some(s.outbox.remove(0)?) } catch { std.NotFound {} => .None }
 }
@@ -312,7 +326,7 @@ pub fn Session.unsubscribe(mut s: Session, filters: Vec<str>) -> Ticket fails { 
 pub fn Session.connected(mut s: Session, now: u64) {
     s.outbox.clear()
     s.outbox.push(.Connect(s.options.connect.clone()))
-    s.phase = .Connecting(now)
+    s.phase = .Connecting { since: now, asked: false }
     s.last_sent = now
     s.last_received = now
     s.ping_since = .None
@@ -334,6 +348,8 @@ priv fn Session.lose(mut s: Session, gone: (Outgoing) -> bool) {
 /// The transport connection ended, or could not be made. With `clean_session` the session ends with
 /// it (3.1.2.4), so unfinished publishes are reported as `Unknown`. Queued ones stay queued.
 pub fn Session.disconnected(mut s: Session, why: Down) {
+    // A refusal is an answer too: it starts no session.
+    if s.phase is .Connecting { asked: true, .. } && !(why is .Refused(_)) { s.in_doubt = true }
     s.phase = .Offline
     s.outbox.clear()
     s.ping_since = .None
@@ -365,7 +381,14 @@ priv fn Session.accepted(mut s: Session, session_present: bool) fails { Protocol
         // deliver them twice, so they end here. QoS 1 may arrive twice and is sent again.
         s.incoming.clear()
         s.lose { o => o.message.qos == 2 }
+    } else if s.in_doubt {
+        // The session may be a new one that never saw our identifiers: same rule. In case it is the
+        // old one after all, PUBREL frees them there.
+        for o in s.outgoing { if o.message.qos == 2 { s.outbox.push(.PubRel(o.id)) } }
+        s.lose { o => o.message.qos == 2 }
+        for h in mut s.incoming { h.stale = true }
     }
+    s.in_doubt = false
     // Unfinished publishes go out again with their identifiers, in their first order (4.4, 4.6).
     for i in 0..s.outgoing.len() {
         let again: Packet = match s.outgoing[i].stage {
@@ -407,11 +430,13 @@ priv fn Session.delivered(mut s: Session, move p: Publish) {
         .AtMostOnce => false,
         .AtLeastOnce { id, dup } => { s.outbox.push(.PubAck(id)); dup },
         .ExactlyOnce { id, dup } => {
-            let n: u16 = id
             s.outbox.push(.PubRec(id))
-            // Seen and not released: the same message again, whatever its duplicate flag says.
-            if s.incoming.contains(n) { return }
-            s.incoming.push(n)
+            // Seen and not released: the same message again, whatever its duplicate flag says. Only a
+            // stale identifier without the flag, which every resend must carry (3.3.1.1), is new.
+            let again = s.incoming.find_index { h => h.id == id && (dup || !h.stale) }
+            if again.is_some() { return }
+            s.incoming.retain { h => h.id != id }
+            s.incoming.push(Held { id, stale: false })
             dup
         },
     }
@@ -422,12 +447,12 @@ priv fn Session.delivered(mut s: Session, move p: Publish) {
 /// `disconnected`. An acknowledgement for an identifier that is not in use is ignored.
 pub fn Session.receive(mut s: Session, move p: Packet, now: u64) fails { Down } {
     s.last_received = now
-    if s.phase is .Connecting(_) && p is .ConnAck(.Refused(why)) { fail Down.Refused { why } }
+    if s.phase is .Connecting { .. } && p is .ConnAck(.Refused(why)) { fail Down.Refused { why } }
     try { s.handle(move p)? } catch { error => fail Down.Protocol { error } }
 }
 
 priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
-    if s.phase is .Connecting(_) {
+    if s.phase is .Connecting { .. } {
         // The first packet from the server is CONNACK (3.2).
         if p is .ConnAck(.Accepted(session_present)) { return s.accepted(session_present)? }
         fail ProtocolError.Unexpected
@@ -455,8 +480,7 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
             s.acknowledged(at)
         },
         .PubRel(id) => {
-            let n: u16 = id
-            s.incoming.retain { x => x != n }
+            s.incoming.retain { h => h.id != id }
             s.outbox.push(.PubComp(id))
         },
         .SubAck { id, grants } => s.answered(id, .Some(move grants))?,
@@ -473,7 +497,7 @@ priv fn Session.ping_after(s: Session) -> u64 { s.options.connect.keep_alive.to_
 pub fn Session.deadline(s: Session) -> Option<u64> {
     match s.phase {
         .Offline => .None,
-        .Connecting(since) => .Some(since + s.options.reply_timeout),
+        .Connecting { since, .. } => .Some(since + s.options.reply_timeout),
         .Online => if s.ping_since is .Some(t) {
             .Some(t + s.options.reply_timeout)
         } else if s.options.connect.keep_alive == 0 {
@@ -490,7 +514,7 @@ pub fn Session.deadline(s: Session) -> Option<u64> {
 pub fn Session.tick(mut s: Session, now: u64) fails { Down } {
     let .Some(at) = s.deadline() else { return }
     if now < at { return }
-    if s.phase is .Connecting(_) || s.ping_since.is_some() { fail Down.NoReply }
+    if s.phase is .Connecting { .. } || s.ping_since.is_some() { fail Down.NoReply }
     s.outbox.push(.PingReq)
     s.ping_since = .Some(now)
 }

@@ -12,6 +12,7 @@ acknowledgement came. QoS 0 gets no event, because nobody can know.
 |---|---|---|
 | Server kept the session | sent again, DUP set | resumed at its stage |
 | Server lost it (`session_present: false`) | sent again, DUP set | `Unknown` |
+| Kept, but in doubt (ADR 0004) | sent again, DUP set | `Unknown` |
 | `clean_session: true` | `Unknown` | `Unknown` |
 
 4.4 says to send unacknowledged publishes again. We don't for QoS 2 when the server has lost the

@@ -1,0 +1,390 @@
+/// The QoS promises, checked over every interleaving of a bounded world. The client in this model is
+/// the real `skeyti.Session`; the broker is a small reference one written for the model.
+///
+/// The world: a connection delivers in order and without loss while it lasts, as TCP does. It can be
+/// cut at any moment, which loses everything under way in both directions. The last packet under way
+/// can be doubled. The broker can lose its session between connections. Each of these has a budget,
+/// which is what makes the space finite.
+///
+/// Promises checked in every state:
+///   at-least-once  an acknowledged QoS 1 publish was delivered
+///   exactly-once   an acknowledged QoS 2 publish was delivered, and none is ever delivered twice
+///   known          `Unknown` is only reported when the broker lost the session, or when a connection
+///                  was cut before CONNACK and the client cannot tell
+///   progress       when nothing is under way and the connection is up, nothing is unfinished
+///   accepted       the client never refuses what a correct broker sends
+namespace skeyti.tests
+
+/// What to break. `None` has to be proved, and each of the others has to be caught.
+@derive(Copy, Eq, Show)
+enum Break {
+    None,
+    /// The broker does not remember QoS 2 identifiers.
+    BrokerForgetsIds,
+    /// The broker acknowledges a publish and drops it.
+    BrokerDropsMessage,
+    /// The broker says session-present after losing the session.
+    BrokerLies,
+    /// The client resends a QoS 2 publish under a new identifier.
+    ClientRenames,
+    /// The client process restarts and loses its state, and the broker keeps its own (ADR 0003).
+    ClientRestarts,
+}
+
+/// Publishes from the client and from the broker, by QoS, and how much may go wrong.
+struct World {
+    up: Vec<skeyti.Qos>,
+    down: Vec<skeyti.Qos>,
+    clean: bool = false,
+    cuts: u8 = 2,
+    doubles: u8 = 1,
+    losses: u8 = 1,
+    broken: Break = .None,
+}
+
+@derive(Eq, Hash)
+struct BrokerOut { k: u8, id: skeyti.PacketId, qos: skeyti.Qos, released: bool }
+
+@derive(Eq, Hash)
+struct Broker {
+    has_session: bool,
+    /// Identifiers start over with every session, as real brokers do.
+    next_id: u16,
+    seen: Vec<u16>,
+    out: Vec<BrokerOut>,
+    /// How often each client publish was delivered onwards.
+    delivered: Vec<u8>,
+    /// Which broker publishes were completed by the client's acknowledgement.
+    completed: Vec<bool>,
+}
+
+@derive(Eq, Hash)
+struct State {
+    client: skeyti.Session,
+    linked: bool,
+    to_broker: Vec<skeyti.Packet>,
+    to_client: Vec<skeyti.Packet>,
+    broker: Broker,
+    tickets: Vec<skeyti.Ticket>,
+    outcomes: Vec<Option<skeyti.Outcome>>,
+    /// How often the client application saw each broker publish.
+    received: Vec<u8>,
+    sent_down: u8,
+    cuts: u8,
+    doubles: u8,
+    losses: u8,
+    lost_session: bool,
+    unanswered: bool,
+    refused: bool,
+}
+
+@derive(Copy, Eq, Show)
+enum Act { Publish, BrokerPublish, Dial, Cut, LoseSession, ToBroker, ToClient, DoubleUp, DoubleDown }
+
+fn new_client(w: World) -> Option<skeyti.Session> {
+    let connect = skeyti.Connect { client_id: "c", clean_session: w.clean, keep_alive: 0 }
+    try { .Some(skeyti.Session.new(skeyti.Options { connect: move connect, window: 2 })?) } catch { _ => .None }
+}
+
+/// Moves what the client wants written onto the wire, and what it reports into the books.
+fn pump(w: World, mut s: State) {
+    loop {
+        match move s.client.take_packet(0) {
+            .None => break,
+            .Some(p) => {
+                let q = move p
+                if w.broken == .ClientRenames && q is .Publish(m) && m.delivery is .ExactlyOnce { id, dup: true } {
+                    let n: u16 = id
+                    let renamed = skeyti.Publish {
+                        topic: m.topic.clone(), payload: m.payload.clone(),
+                        delivery: .ExactlyOnce { id: skeyti.PacketId(n % 1000 + 1000), dup: true },
+                    }
+                    s.to_broker.push(.Publish(move renamed))
+                } else {
+                    s.to_broker.push(move q)
+                }
+            },
+        }
+        continue()
+    }
+    loop {
+        match move s.client.take_event() {
+            .None => break,
+            .Some(e) => match e {
+                .Published { ticket, outcome } => {
+                    for i in 0..s.tickets.len() { if s.tickets[i] == ticket { s.outcomes[i] = .Some(outcome) } }
+                },
+                .Received { message, .. } => {
+                    let k = message.payload[0].to_u64()
+                    s.received[k] = s.received[k] + 1
+                },
+                _ => (),
+            },
+        }
+        continue()
+    }
+}
+
+fn broker_packet(o: BrokerOut, dup: bool) -> skeyti.Packet {
+    if o.released { return .PubRel(o.id) }
+    let id = o.id
+    let delivery: skeyti.Delivery = if o.qos == 1 { .AtLeastOnce { id, dup } } else { .ExactlyOnce { id, dup } }
+    .Publish(skeyti.Publish { topic: "t", payload: [o.k], delivery })
+}
+
+/// The broker takes one packet (4.3.2, 4.3.3 and 4.4, seen from the server).
+fn broker_takes(w: World, mut s: State, p: skeyti.Packet) {
+    match p {
+        .Connect(c) => {
+            if c.clean_session {
+                s.broker.has_session = false
+                s.broker.next_id = 500
+                s.broker.seen.clear()
+                s.broker.out.clear()
+            }
+            let present = s.broker.has_session || (w.broken == .BrokerLies && s.lost_session)
+            s.to_client.push(.ConnAck(.Accepted(present)))
+            s.broker.has_session = true
+            for o in s.broker.out { s.to_client.push(broker_packet(o, true)) }
+        },
+        .Publish(m) => {
+            let k = m.payload[0].to_u64()
+            match m.delivery {
+                .AtMostOnce => (),
+                .AtLeastOnce { id, .. } => {
+                    if w.broken != .BrokerDropsMessage { s.broker.delivered[k] = s.broker.delivered[k] + 1 }
+                    s.to_client.push(.PubAck(id))
+                },
+                .ExactlyOnce { id, .. } => {
+                    let n: u16 = id
+                    if !s.broker.seen.contains(n) {
+                        s.broker.delivered[k] = s.broker.delivered[k] + 1
+                        if w.broken != .BrokerForgetsIds { s.broker.seen.push(n) }
+                    }
+                    s.to_client.push(.PubRec(id))
+                },
+            }
+        },
+        .PubRel(id) => {
+            let n: u16 = id
+            s.broker.seen.retain { x => x != n }
+            s.to_client.push(.PubComp(id))
+        },
+        .PubRec(id) => {
+            for o in mut s.broker.out { if o.id == id { o.released = true } }
+            s.to_client.push(.PubRel(id))
+        },
+        .PubAck(id) | .PubComp(id) => {
+            for o in s.broker.out { if o.id == id { s.broker.completed[o.k.to_u64()] = true } }
+            s.broker.out.retain { o => o.id != id }
+        },
+        _ => (),
+    }
+}
+
+fn cut(mut s: State) {
+    s.linked = false
+    s.to_broker.clear()
+    s.to_client.clear()
+}
+
+impl verify.Model<State, Act> for World {
+    fn init(w: Self, mut out: Vec<State>) {
+        let .Some(client) = new_client(w) else { return }
+        let ups = w.up.len()
+        let downs = w.down.len()
+        out.push(State {
+            client, linked: false, to_broker: [], to_client: [],
+            broker: Broker {
+                has_session: false, next_id: 500, seen: [], out: [],
+                delivered: Vec.filled(ups, 0u8), completed: Vec.filled(downs, false),
+            },
+            tickets: [], outcomes: Vec.filled(ups, Option.None), received: Vec.filled(downs, 0u8),
+            sent_down: 0, cuts: w.cuts, doubles: w.doubles, losses: w.losses, lost_session: false, unanswered: false, refused: false,
+        })
+    }
+
+    fn actions(w: Self, s: State, mut out: Vec<Act>) {
+        if s.refused { return }
+        if s.tickets.len() < w.up.len() { out.push(.Publish) }
+        if s.broker.has_session && s.sent_down.to_u64() < w.down.len() { out.push(.BrokerPublish) }
+        if !s.linked {
+            out.push(.Dial)
+            if s.broker.has_session && s.losses > 0 { out.push(.LoseSession) }
+        } else {
+            if s.cuts > 0 { out.push(.Cut) }
+            if !s.to_broker.is_empty() { out.push(.ToBroker) }
+            if !s.to_client.is_empty() { out.push(.ToClient) }
+            if s.doubles > 0 && s.client.is_online() {
+                if !s.to_broker.is_empty() { out.push(.DoubleUp) }
+                if !s.to_client.is_empty() { out.push(.DoubleDown) }
+            }
+        }
+    }
+
+    fn step(w: Self, s: State, a: Act) -> Option<State> {
+        let n = s.clone()
+        match a {
+            .Publish => {
+                let k = n.tickets.len()
+                let m = skeyti.Message { topic: "t", payload: [k.to_u8()], qos: w.up[k] }
+                match (try { Option.Some(n.client.publish(m)?) } catch { _ => .None }) {
+                    .Some(t) => n.tickets.push(t),
+                    .None => return .None,
+                }
+            },
+            .BrokerPublish => {
+                let k = n.sent_down
+                let o = BrokerOut { k, id: skeyti.PacketId(n.broker.next_id), qos: w.down[k.to_u64()], released: false }
+                // Nothing may pass CONNACK on the way to the client.
+                if n.linked && n.client_attached() { n.to_client.push(broker_packet(o, false)) }
+                n.broker.next_id = n.broker.next_id + 1
+                n.broker.out.push(move o)
+                n.sent_down = k + 1
+            },
+            .Dial => {
+                n.linked = true
+                n.client.connected(0)
+            },
+            .Cut => {
+                if !n.client.is_online() { n.unanswered = true }
+                cut(mut n)
+                n.cuts = n.cuts - 1
+                if w.broken == .ClientRestarts {
+                    let .Some(fresh) = new_client(w) else { return .None }
+                    n.client = move fresh
+                } else {
+                    n.client.disconnected(.ServerClosed)
+                }
+            },
+            .LoseSession => {
+                n.losses = n.losses - 1
+                n.lost_session = true
+                n.broker.has_session = false
+                n.broker.next_id = 500
+                n.broker.seen.clear()
+                n.broker.out.clear()
+            },
+            .ToBroker => {
+                let p = n.to_broker[0].clone()
+                n.to_broker.drop_front(1)
+                broker_takes(w, mut n, p)
+            },
+            .ToClient => {
+                let p = n.to_client[0].clone()
+                n.to_client.drop_front(1)
+                try { n.client.receive(move p, 0)? } catch { _ => { n.refused = true } }
+            },
+            .DoubleUp => {
+                let p = n.to_broker[n.to_broker.len() - 1].clone()
+                n.to_broker.push(move p)
+                n.doubles = n.doubles - 1
+            },
+            .DoubleDown => {
+                let p = n.to_client[n.to_client.len() - 1].clone()
+                n.to_client.push(move p)
+                n.doubles = n.doubles - 1
+            },
+        }
+        pump(w, mut n)
+        .Some(n)
+    }
+
+    fn check(w: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        for k in 0..s.outcomes.len() {
+            let seen = s.broker.delivered[k]
+            let done = s.outcomes[k] == .Some(.Acknowledged)
+            if w.up[k] == 1 && done && seen == 0 { broken.push(verify.FailureId.invariant("at-least-once", .Custom("up"))) }
+            if w.up[k] == 2 && (seen > 1 || (done && seen == 0)) { broken.push(verify.FailureId.invariant("exactly-once", .Custom("up"))) }
+            if s.outcomes[k] == .Some(.Unknown) && !w.clean && !s.lost_session && !s.unanswered {
+                broken.push(verify.FailureId.invariant("known", .Custom("up")))
+            }
+        }
+        for k in 0..s.received.len() {
+            let got = s.received[k]
+            let done = s.broker.completed[k]
+            if w.down[k] == 1 && done && got == 0 { broken.push(verify.FailureId.invariant("at-least-once", .Custom("down"))) }
+            if w.down[k] == 2 && (got > 1 || (done && got == 0)) { broken.push(verify.FailureId.invariant("exactly-once", .Custom("down"))) }
+        }
+        let quiet = s.linked && s.to_broker.is_empty() && s.to_client.is_empty()
+        if quiet && (!s.client.is_online() || s.client.unfinished() > 0 || !s.broker.out.is_empty()) {
+            broken.push(verify.FailureId.invariant("progress", .Custom("stuck")))
+        }
+        if s.refused { broken.push(verify.FailureId.invariant("accepted", .Custom("refused"))) }
+    }
+}
+
+/// Whether the broker has taken this connection's CONNECT.
+fn State.client_attached(s: State) -> bool {
+    if s.to_broker.is_empty() { return true }
+    !(s.to_broker[0] is .Connect(_))
+}
+
+impl verify.Named<Act> for World {
+    fn action_name(_w: Self, a: Act) -> str { "$a" }
+}
+
+fn explored(w: World, name: str) -> verify.Proof<Act> {
+    let found = verify.spec<World, State, Act>(w.clone()).try_explore(verify.ExploreOptions { name: name.clone(), max_states: .Some(400000) })
+    match found.verdict {
+        .Violated { witness: .Trace { steps, .. }, .. } => { dbg("$name: $steps"); () },
+        .Proved { stats: .Graph { states, edges, depth, .. } } => { dbg("$name: $states states, $edges edges, depth $depth"); () },
+        _ => { dbg("$name: neither proved nor violated"); () },
+    }
+    found.verdict.clone()
+}
+
+test "model: one QoS 1 and one QoS 2 publish from the client" {
+    explored(World { up: [1, 2], down: [] }, "up").assert_proved()
+}
+
+test "model: two QoS 2 publishes from the client" {
+    explored(World { up: [2, 2], down: [] }, "up twice").assert_proved()
+}
+
+test "model: one QoS 1 and one QoS 2 publish from the broker" {
+    explored(World { up: [], down: [1, 2] }, "down").assert_proved()
+}
+
+test "model: two QoS 2 publishes from the broker that keeps its session" {
+    explored(World { up: [], down: [2, 2], losses: 0 }, "down twice").assert_proved()
+}
+
+test "model: two QoS 2 publishes and a lost session, with every CONNACK seen" {
+    explored(World { up: [], down: [2, 2], cuts: 1 }, "down twice, lost").assert_proved()
+}
+
+test "model: the one case MQTT 3.1.1 leaves open is the one in ADR 0004" {
+    // The broker loses its session, the next connection is cut before CONNACK arrives, and a new
+    // message under an old identifier is first seen as a resend.
+    caught(World { up: [], down: [2, 2] }, "exactly-once")
+}
+
+test "model: QoS 2 in both directions at once" {
+    explored(World { up: [2], down: [2] }, "both").assert_proved()
+}
+
+test "model: a clean session" {
+    explored(World { up: [1, 2], down: [2], clean: true, cuts: 1 }, "clean").assert_proved()
+}
+
+test "model: a cut before CONNACK three times over" {
+    explored(World { up: [2], down: [], cuts: 3, losses: 2, doubles: 0 }, "cuts").assert_proved()
+}
+
+/// Asserts that `w` breaks exactly the promise `op`.
+fn caught(w: World, op: str) needs { std.test.Asserts } {
+    verify.breaks("${w.broken}", explored(w, "${w.broken}"), verify.BreakOptions { op: .Some(op.clone()) }).assert_caught()
+}
+
+test "model: every broken variant is caught" {
+    caught(World { up: [2], down: [], broken: .BrokerForgetsIds }, "exactly-once")
+    caught(World { up: [1], down: [], broken: .BrokerDropsMessage }, "at-least-once")
+    caught(World { up: [2], down: [], broken: .BrokerLies }, "exactly-once")
+    caught(World { up: [2], down: [], broken: .ClientRenames }, "exactly-once")
+}
+
+test "model: QoS 2 does not survive a restart of the client process" {
+    // Not a defect to fix here but the limit in ADR 0003: the state is only in memory.
+    caught(World { up: [], down: [2], broken: .ClientRestarts }, "exactly-once")
+}
