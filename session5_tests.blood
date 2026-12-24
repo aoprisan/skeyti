@@ -50,7 +50,7 @@ test "MQTT 5 3.1.2.11.2: a session to keep is asked for, unless the caller said 
 }
 
 test "MQTT 5: what this client does not do is refused at once" {
-    let out: Vec<skeyti.Property> = [.TopicAliasMaximum(1), .AuthMethod("m")]
+    let out: Vec<skeyti.Property> = [.TopicAliasMaximum(1), .AuthMethod("m"), .AuthData([1])]
     for p in out {
         let e: Option<skeyti.EncodeError> = try { let _ = skeyti.Session.new(options5(true, [p.clone()]))?; .None } catch { e => .Some(e) }
         assert e is .Some(.NotSupported(_))

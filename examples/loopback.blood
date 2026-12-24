@@ -4,7 +4,7 @@
 /// messages at QoS 1 and 2 in turn, and exits 0 when every one was acknowledged and came back: QoS 2
 /// exactly once, QoS 1 at least once, unless the outcome was `Unknown`, when it may not come back. Exits 3 when the
 /// only thing wrong is that QoS 2 messages came twice, and names the client and how many. Every tenth payload is 20 kB. The connection may be cut at any time,
-/// as `interop/run.sh` does. The messages take turns on five topics; over MQTT 5 up to three of them go as
+/// as `interop/run.sh` does. With a SCRAM login from the environment it is repeated on the live connection now and then. The messages take turns on five topics; over MQTT 5 up to three of them go as
 /// aliases each way, and every message has to name the subscription it came for.
 namespace examples.loopback_cli
 
@@ -29,15 +29,16 @@ fn is_marked(m: skeyti.Message, n: u64) -> bool {
 fn topic(name: str, n: u64) -> str { "skeyti/$name/${n % 5}" }
 
 fn check(to: examples.Target, count: u64) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
 {
     // A session of its own for every run. Without a store, a second run in the session of the first would
     // get what that one left unfinished (ADR 0003), under the same numbers.
     let name = "loopback-${std.sys.Clock.now()}"
     let connect = skeyti.Connect { client_id: name.clone(), clean_session: false, keep_alive: 5, version: to.version }
     let backoff = skeyti.Backoff { first: skeyti.SECOND / 50, max: skeyti.SECOND / 5 }
-    let c = skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: to.aliases(), aliases_out: to.aliases() }, backoff, websocket: to.websocket()? })?
+    let auth = examples.auth()?
+    let c = skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: to.aliases(), aliases_out: to.aliases(), auth: auth.clone() }, backoff, websocket: to.websocket()? })?
     let received: Vec<u64> = Vec.filled(count, 0u64)
     // By number, and the tickets in the same order.
     let tickets: Vec<skeyti.Ticket> = []
@@ -49,6 +50,9 @@ fn check(to: examples.Target, count: u64) -> u8
     let unknown: u64 = 0
     let drops: u64 = 0
     let ready = false
+    // Logins repeated on a live connection, asked for and done.
+    let renewals: u64 = 0
+    let renewed: u64 = 0
     let end = std.sys.Clock.now() + 60 * skeyti.SECOND
     while std.sys.Clock.now() < end && !c.is_stopped() && (sent < count || c.unfinished() > 0 || missing > 0) {
         // A few at a time, so that cuts fall between and inside handshakes.
@@ -59,6 +63,10 @@ fn check(to: examples.Target, count: u64) -> u8
             if !ok { break }
             sent = sent + 1
         }
+        if auth.is_some() && ready && sent >= (renewals + 1) * 100 {
+            renewals = renewals + 1
+            try { c.reauthenticate()? } catch { _ => () }
+        }
         match move c.next(skeyti.SECOND / 10) {
             .Some(.Connected(_)) => if !ready {
                 let all: Vec<skeyti.Subscription> = [skeyti.Subscription { filter: "skeyti/$name/+", qos: 2 }]
@@ -68,6 +76,7 @@ fn check(to: examples.Target, count: u64) -> u8
                 } catch { _ => () }
             },
             .Some(.Subscribed { .. }) => { ready = true },
+            .Some(.Reauthenticated(_)) => { renewed = renewed + 1 },
             .Some(.Disconnected(_)) => { drops = drops + 1 },
             .Some(.Published { ticket, outcome }) => if outcome is .Acknowledged { acknowledged = acknowledged + 1 } else {
                 unknown = unknown + 1
@@ -96,6 +105,8 @@ fn check(to: examples.Target, count: u64) -> u8
     for n in 0..count { if n % 2 == 1 && received[n] > 1 { twice = twice + 1 } }
     let _ = c.close()
     examples.say("loopback: $count sent, $acknowledged acknowledged, $unknown unknown, $missing missing, $twice at QoS 2 received twice, $drops connections lost")
+    if auth.is_some() { examples.say("loopback: $renewed of $renewals logins renewed") }
+    if auth.is_some() && renewed == 0 { return 1 }
     // A cut between CONNECT and CONNACK makes a QoS 2 outcome Unknown (ADR 0004). Such a message may never
     // have left this machine, so it need not come back. If it does, once is still the limit.
     if acknowledged + unknown != count || missing > 0 { return 1 }

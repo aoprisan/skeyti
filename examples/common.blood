@@ -39,11 +39,17 @@ pub fn qos(text: str) -> Option<skeyti.Qos> {
     if text == "0" { .Some(0) } else if text == "1" { .Some(1) } else if text == "2" { .Some(2) } else { .None }
 }
 
+/// A SCRAM-SHA-256 login for MQTT 5, if `MQTT_SCRAM_USER` and `MQTT_SCRAM_PASSWORD` are there.
+pub fn auth() -> Option<skeyti.Auth> needs { std.sys.Random, std.sys.Env } fails { skeyti.ScramError, std.os.Errno } {
+    let .Some(user) = std.sys.Env.var("MQTT_SCRAM_USER") else { return .None }
+    .Some(.Scram(skeyti.Scram.new(user, std.sys.Env.var("MQTT_SCRAM_PASSWORD") ?? "")?))
+}
+
 /// A client with the usual options. The user name and password come from `MQTT_USER` and
-/// `MQTT_PASSWORD`, because arguments show up in process lists.
+/// `MQTT_PASSWORD`, because arguments show up in process lists. See also `auth`.
 pub fn connect(to: Target, client_id: str, clean: bool) -> skeyti.Client
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
 {
     let password: Option<Vec<u8>> = if std.sys.Env.var("MQTT_PASSWORD") is .Some(p) { .Some(std.bytes.of_str(p)) } else { .None }
     let connect = skeyti.Connect {
@@ -51,5 +57,5 @@ pub fn connect(to: Target, client_id: str, clean: bool) -> skeyti.Client
         version: to.version,
     }
     let aliases = to.aliases()
-    skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: aliases, aliases_out: aliases }, websocket: to.websocket()? })?
+    skeyti.Client.new(to.at, skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: aliases, aliases_out: aliases, auth: auth()? }, websocket: to.websocket()? })?
 }

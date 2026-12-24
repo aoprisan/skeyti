@@ -105,6 +105,15 @@ pub fn Client.connects(c: Client) -> u64 { c.connects }
 /// See `Session.set_will`. After `Disconnected`, no CONNECT goes out before the next call to `next`.
 pub fn Client.set_will(mut c: Client, will: Option<Will>) fails { EncodeError } { c.session.set_will(will)? }
 
+/// See `Session.set_auth`. After `Disconnected`, no CONNECT goes out before the next call to `next`.
+pub fn Client.set_auth(mut c: Client, auth: Option<Auth>) fails { EncodeError } { c.session.set_auth(auth)? }
+
+/// See `Session.answer`.
+pub fn Client.answer(mut c: Client, data: Vec<u8>) fails { AuthError } { c.session.answer(data)? }
+
+/// See `Session.reauthenticate`.
+pub fn Client.reauthenticate(mut c: Client) needs { std.sys.Clock } fails { AuthError } { c.session.reauthenticate(std.sys.Clock.now())? }
+
 /// Leaves the server as `close` does, and comes back after the usual wait. `next` gives
 /// `Disconnected(.Asked)`. Takes at most about a second.
 pub fn Client.reconnect(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
@@ -298,7 +307,7 @@ priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.
 
 /// The work that can be done without reading: writing, and a ping when one is due.
 priv fn Client.keep_up(mut c: Client, now: u64) needs { std.sys.Net, Store } fails { Down } {
-    if c.session.is_online() && !c.session.awaits_ping() { c.session.tick(now)? }
+    c.session.ping_if_due(now)
     c.write_out(now)?
 }
 

@@ -55,6 +55,11 @@ struct Server {
     heard_before: Vec<u64>,
     subscribes: u64,
     farewells: Vec<skeyti.Packet>,
+    /// Wants a SCRAM login from everybody: one at most. And how many were good.
+    peer: Vec<Peer>,
+    logins: u64,
+    /// The CONNECT that waits for the end of its login.
+    entering: Vec<skeyti.Connect>,
 }
 
 fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } { Server.start_at(PORT)? }
@@ -66,7 +71,7 @@ fn Server.start_at(port: u16) -> Server needs { std.sys.Net } fails { std.sys.Io
         listener: std.os.into_raw(move listener), conn: .None, manner: .Normal, decoder: skeyti.Decoder.new(100000), out: std.bytes.Bytes.new(),
         has_session: false, seen: [], delivered: Map.new(), dials: 0, goodbyes: 0, pings: 0,
         web: false, denial: .None, upgraded: false, raw: [], framed: std.bytes.Bytes.new(), closes: 0,
-        v5: false, said: [], flying: [], most: 0, listens: false, heard: [], wills: [], heard_before: [], subscribes: 0, farewells: [],
+        v5: false, said: [], flying: [], most: 0, listens: false, heard: [], wills: [], heard_before: [], subscribes: 0, farewells: [], peer: [], logins: 0, entering: [],
     }
 }
 
@@ -78,6 +83,7 @@ fn Server.hang_up(mut v: Server) needs { std.sys.Net } {
     v.raw.clear()
     v.framed.clear()
     v.flying.clear()
+    v.entering.clear()
     v.decoder = skeyti.Decoder.speaking(if v.v5 { .V5 } else { .V311 }, 100000)
 }
 
@@ -95,7 +101,37 @@ fn Server.stop(move v: Server) needs { std.sys.Net } {
 
 fn Server.say(mut v: Server, p: skeyti.Packet) { v.out.push_bytes(if v.v5 { wire5(p) } else { wire(p) }) }
 
+/// The SCRAM part of `p`, if there is one. Answers whether `p` is dealt with.
+fn Server.examine(mut v: Server, p: skeyti.Packet) -> bool {
+    if v.peer.is_empty() { return false }
+    let first = p is .Connect(_) || (p is .Auth { reason, .. } && reason.code == 0x19)
+    if p is .Connect(c) { v.entering.clear(); v.entering.push(c.clone()) } else if !(p is .Auth { .. }) { return false }
+    let said = data_in([p.clone()], if p is .Auth { reason, .. } { reason.code } else { 0 })
+    if first {
+        v.say(text_step(0x18, v.peer[0].challenged(said)))
+        return true
+    }
+    if v.peer[0].verdict(said) is .Some(last) {
+        v.logins = v.logins + 1
+        if v.entering.is_empty() { v.say(text_step(0, last)); return true }
+        let c = v.entering[0].clone()
+        v.entering.clear()
+        if v.listens && c.will is .Some(w) { v.heard_before.push(v.heard.len()); v.wills.push(w.clone()) }
+        let properties = v.said.clone()
+        properties.push(.AuthMethod("SCRAM-SHA-256"))
+        properties.push(.AuthData(std.bytes.of_str(last)))
+        v.say(.Welcome { session_present: v.has_session && !c.clean_session, properties })
+        v.has_session = !c.clean_session
+    } else if v.entering.is_empty() {
+        v.say(.DisconnectWith(skeyti.Reason { code: 0x87 }))
+    } else {
+        v.say(.ConnAck(.Refused(.NotAuthorized)))
+    }
+    true
+}
+
 fn Server.take(mut v: Server, p: skeyti.Packet) {
+    if v.examine(p) { return }
     if v.listens {
         match p {
             .Connect(c) => if c.will is .Some(w) { v.heard_before.push(v.heard.len()); v.wills.push(w.clone()) },
@@ -299,6 +335,17 @@ fn client5() -> skeyti.Client needs { std.sys.Poll, std.sys.Clock, skeyti.Store 
     client_of(skeyti.Connect { client_id: "sim", clean_session: false, keep_alive: 20, version: .V5 }, .None)?
 }
 
+/// A client of MQTT 5 that logs in with SCRAM.
+fn scram_client(password: str) -> skeyti.Client
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
+{
+    let session = auth_options(.Scram(login(password)?))
+    session.connect.keep_alive = 20
+    session.window = skeyti.Window(5)
+    skeyti.Client.new(std.sys.SocketAddr.localhost(PORT), skeyti.ClientOptions { session, backoff: skeyti.Backoff { first: 100 * MS, max: 1600 * MS }, dial_timeout: 2000 * MS, max_packet: 1000 })?
+}
+
 fn client_of(move connect: skeyti.Connect, move websocket: Option<skeyti.WebSocket>) -> skeyti.Client needs { std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
     let backoff = skeyti.Backoff { first: 100 * MS, max: 1600 * MS }
     skeyti.Client.new(
@@ -346,26 +393,32 @@ test "connect, subscribe, publish at every QoS, receive, unsubscribe, disconnect
 /// The server keeps its session, so everything has to end, and the counts have to be right.
 fn chaos(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool) -> str
     needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
 {
     chaos_in(seed, faults, cuts, web, false)?
 }
 
-/// `chaos`, with MQTT 5 and a server that takes two publishes at a time when `v5`.
+/// `chaos`, with MQTT 5, a server that takes two publishes at a time, and a SCRAM login that is repeated now
+/// and then, when `v5`.
 fn chaos_in(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: bool) -> str
     needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
 {
     std.sim.Env.seed(seed)
     let v = Server.start()?
     v.web = web
-    if v5 { v.speak5([.ReceiveMaximum(2)]) }
-    let c = if v5 { client5()? } else if web { web_client()? } else { client(false)? }
+    if v5 {
+        v.speak5([.ReceiveMaximum(2)])
+        v.peer = [Peer { password: PEPPER.clone() }]
+    }
+    let c = if v5 { scram_client(PEPPER)? } else if web { web_client()? } else { client(false)? }
     errdefer { let _ = c.close() }
     std.sim.Env.set_net_faults(faults)
     let tickets: Vec<skeyti.Ticket> = []
     let outcomes: Map<u64, skeyti.Outcome> = Map.new()
     let rng = std.rand.seeded(seed)
+    let wrong = ""
+    let renewed: u64 = 0
     let drops: u64 = 0
     let turn: u64 = 0
     while turn < 60000 && (tickets.len() < 40 || c.unfinished() > 0) {
@@ -379,6 +432,7 @@ fn chaos_in(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: boo
             let t: Option<skeyti.Ticket> = try { .Some(c.publish(numbered(n, skeyti.Qos((n % 2 + 1).to_u8())))?) } catch { _ => .None }
             if t is .Some(x) { tickets.push(x) }
         }
+        if v5 && turn % 50 == 0 { try { c.reauthenticate()? } catch { _ => () } }
         if cuts && turn < 3000 && rng.below(150) == 0 { v.hang_up() }
         v.serve()
         if move c.next(10 * MS) is .Some(e) {
@@ -386,12 +440,17 @@ fn chaos_in(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: boo
                 .Published { ticket, outcome } => {
                     for i in 0..tickets.len() { if tickets[i] == ticket { outcomes.insert(i, outcome) } }
                 },
-                .Disconnected(_) => { drops = drops + 1 },
+                .Disconnected(why) => {
+                    drops = drops + 1
+                    if why is .Login(_) || why is .Protocol(_) || why is .Refused(_) || why is .Told(_) { wrong.push("$why; ") }
+                },
+                .Reauthenticated(_) => { renewed = renewed + 1 },
                 _ => (),
             }
         }
     }
-    let wrong = ""
+    // With resets at random the client may never be online for long enough.
+    if v5 && faults.reset_one_in == 0 && renewed == 0 { wrong.push("no login was renewed; ") }
     if tickets.len() != 40 || outcomes.len() != 40 { wrong.push("${outcomes.len()} of ${tickets.len()} ended; ") }
     for n in 0u64..40 {
         let seen = v.delivered.lookup(n) ?? 0
@@ -798,6 +857,77 @@ test "MQTT 5: a client told that its session was taken over stays away, one told
     }
 }
 
+test "MQTT 5: SCRAM over the network, on every connection and again on a live one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore, std.sys.Random.Fixed } {
+        let v = Server.start()?
+        v.speak5([])
+        v.peer = [Peer { password: PEPPER.clone() }]
+        let c = scram_client(PEPPER)?
+        errdefer { let _ = c.close() }
+        let t = c.publish(numbered(1, 1))?
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        assert v.logins == 1 && v.delivered.lookup(1).is_none()
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Published { ticket: t, outcome: .Acknowledged })
+        c.reauthenticate()?
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Reauthenticated(skeyti.Secret { bytes: [] }))
+        assert v.logins == 2 && v.dials == 1
+        // The answer waited in the socket while the program was away for too long.
+        c.reauthenticate()?
+        for _ in 0..10 { v.serve(); assert c.next(MS).is_none(); if v.peer[0].asked == 3 { break } }
+        v.serve()
+        std.sim.Env.advance_ns(30 * skeyti.SECOND)
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Reauthenticated(skeyti.Secret { bytes: [] }))
+        v.hang_up()
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(true))
+        assert v.logins == 4
+        // A server that cannot sign is not believed, but asked again: the right one may come back.
+        v.hang_up()
+        v.peer[0].signs = false
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
+        assert run(mut c, mut v, 10 * skeyti.SECOND) == .Some(.Disconnected(.Login(.WrongServer)))
+        assert !c.is_stopped()
+        v.hang_up()
+        v.peer[0].signs = true
+        assert run(mut c, mut v, 10 * skeyti.SECOND) == .Some(.Connected(true))
+        // The password was changed there: no use in trying again.
+        v.hang_up()
+        v.peer[0].password = "crayon"
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
+        assert run(mut c, mut v, 10 * skeyti.SECOND) == .Some(.Disconnected(.Refused(.NotAuthorized)))
+        assert c.is_stopped()
+        assert c.close().is_empty()
+        v.stop()
+    }
+}
+
+test "MQTT 5: the program answers for a method of its own" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
+        let v = Server.start()?
+        v.speak5([])
+        v.manner = .Silent
+        let session = auth_options(own([1]))
+        let c = skeyti.Client.new(std.sys.SocketAddr.localhost(PORT), skeyti.ClientOptions { session })?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, 50 * MS) == .None
+        v.say(step(0x18, "m", [2]))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Challenged(skeyti.Secret { bytes: [2] }))
+        c.answer([3])?
+        assert run(mut c, mut v, 50 * MS) == .None
+        v.say(admits("m", [4]))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        assert c.server_properties() == [skeyti.Property.AuthMethod("m"), .AuthData([4])]
+        c.set_auth(.Some(own([5])))?
+        c.reauthenticate()?
+        // The server does not like the new token.
+        v.say(.DisconnectWith(skeyti.Reason { code: 0x87 }))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Told(skeyti.Reason { code: 0x87 })))
+        assert c.is_stopped()
+        let _ = c.close()
+        v.stop()
+    }
+}
+
 test "MQTT 5: a server that only knows 3.1.1 stops the client" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, skeyti.NoStore } {
         let v = Server.start()?
@@ -805,7 +935,8 @@ test "MQTT 5: a server that only knows 3.1.1 stops the client" {
         v.speak5([])
         let c = client5()?
         errdefer { let _ = c.close() }
-        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Malformed(.BadType { kind: 15 })))
+        // AUTH, which nobody may send to a client that named no method (4.12).
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Disconnected(.Protocol(.Unexpected)))
         // The CONNACK of 3.1.1 for a level it does not have (3.2.2.3 there).
         v.manner = .Silent
         for _ in 0..200 { v.serve(); if c.next(10 * MS).is_some() { break }; if v.dials == 2 { break } }

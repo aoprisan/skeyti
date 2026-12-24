@@ -31,13 +31,14 @@ The name: Icelandic for "message" or "telegram".
   kept alive between calls.
 - **WebSocket is `ws://` only.** There is no `wss://`, for the same reason as no TLS. The masks in a
   WebSocket hide nothing.
-- **MQTT 5 without enhanced authentication.** A `MessageExpiry`
-  does not count the time a message waited in the client's own queue.
+- **SCRAM hides the password, not the messages**, and without TLS whoever listens can still try passwords at
+  leisure: use a long one. Names and passwords for it have to be printable ASCII.
+- With MQTT 5 a `MessageExpiry` does not count the time a message waited in the client's own queue.
 - **Sparkplug without metadata and extensions.** An edge node can have several servers, a `HostApp` has one.
   The official test kit was not run. Values that change while the node is offline are lost, except the last
   of each metric, unless you keep them yourself.
 - No name lookup: `Client.new` takes an IP address and a port.
-- Tested on Linux, against the simulated network and Mosquitto 2.0.18. mochi-mqtt 2.7.9 was tried with MQTT 5
+- Tested on Linux, against the simulated network and Mosquitto 2.0.18, for SCRAM with a plugin of our own in it. mochi-mqtt 2.7.9 was tried with MQTT 5
   and an uncut connection only. It answers QoS 1 publishes with a reason code that MQTT 5 does not allow there, and
   this client hangs up on that; the test corrects it in the broker.
 - **Mosquitto 2.0.18 can itself send a QoS 2 message twice** when the connection drops twice in a row at a bad
@@ -95,7 +96,7 @@ skeyti.ClientOptions { session: options, websocket: .Some(skeyti.WebSocket.new("
 ```
 
 `Client.new` still takes the IP address and port to connect to. The host is for the request. `WebSocket.new`
-needs `std.sys.Random`, and so your package the `.Random` capability; nothing else does.
+needs `std.sys.Random`, and so your package the `.Random` capability; nothing else does but `Scram.new`.
 
 ## MQTT 5
 
@@ -128,6 +129,28 @@ MQTT 3.1.1 stays the default. With `version: .V5`:
   topics that is worth, and `aliases_in` to how many the server may shorten. Your code only ever sees topics.
 
 The decisions are in [ADR 0008](docs/adr/0008-mqtt-5.md) and [ADR 0011](docs/adr/0011-topic-aliases.md).
+
+### Proving who you are
+
+A server of MQTT 5 can ask for more than a password in the clear. With SCRAM-SHA-256 the password is never sent, and the
+server has to prove that it knows it too, before the client sends anything:
+
+```blood
+fn login(password: str) -> skeyti.Options needs { std.sys.Random } fails { skeyti.ScramError, std.os.Errno } {
+    let scram = skeyti.Scram.new("greenhouse-7", password)?
+    skeyti.Options { connect: skeyti.Connect { client_id: "greenhouse-7", version: .V5 }, auth: .Some(.Scram(scram)) }
+}
+```
+
+- The client logs in by itself on every connection. If the server is not the right one there is a
+  `Disconnected(.Login(.WrongServer))`, and it tries again later.
+- For any other method, such as a token, use `Auth.Own { method, data }`. If the server asks back, `next` gives
+  `Challenged { data }`: call `answer` within `reply_timeout`. Whether to believe the server is then up to you.
+- Before a token runs out, call `set_auth` with a new one and `reauthenticate`. `Reauthenticated` says that it worked.
+  A server that hangs up because the token ran out, as "not authorized", stops the client for good.
+- Behind `EdgeNode` and `HostApp` SCRAM works, and so does a method for which the server never asks back.
+
+The decisions are in [ADR 0014](docs/adr/0014-enhanced-authentication.md).
 
 ## Sparkplug
 
@@ -227,13 +250,15 @@ blood build examples.sub_cli.main -o sub
 ./pub 127.0.0.1:1883 greenhouse/7/temperature 21.5 1
 ```
 
-Instead of `127.0.0.1:1883` both take `ws://127.0.0.1:8080/mqtt`. Put `5:` in front for MQTT 5. A user name and password come from `MQTT_USER` and `MQTT_PASSWORD`.
+Instead of `127.0.0.1:1883` both take `ws://127.0.0.1:8080/mqtt`. Put `5:` in front for MQTT 5. A user name and password come from `MQTT_USER` and
+`MQTT_PASSWORD`, those for SCRAM from `MQTT_SCRAM_USER` and `MQTT_SCRAM_PASSWORD`.
 
 ## Inside
 
 | File | What it does | Needs |
 |---|---|---|
 | `lib.blood`, `packet.blood`, `codec.blood`, `properties.blood`, `codec5.blood`, `decoder.blood` | bytes to packets and back | nothing |
+| `auth.blood` | SCRAM-SHA-256, and how an exchange begins | `Random`, once, in `Scram.new` |
 | `session.blood`, `saved.blood` | identifiers, QoS, keep-alive, resending; the session as bytes | nothing; takes the time as an argument |
 | `websocket.blood` | MQTT bytes into a WebSocket and out of it | `Random`, once, in `WebSocket.new` |
 | `store.blood` | where the session is kept | `NoStore` nothing, `FileStore` `Fs` |
@@ -248,5 +273,6 @@ just setup     # install Blood 0.0.22
 just ci        # check and test
 just interop   # against a local Mosquitto on 127.0.0.1; needs mosquitto, its clients and python3
 just interop-mochi   # against a mochi-mqtt broker that it builds; needs go and python3
+just interop-scram   # a SCRAM login at Mosquitto; also needs a C compiler and the headers of mosquitto and OpenSSL
 just interop-sparkplug   # also needs paho-mqtt and pysparkplug for python3
 ```
