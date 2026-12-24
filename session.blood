@@ -189,15 +189,17 @@ pub struct Session {
     priv phase: Phase,
     priv next_ticket: u64,
     priv next_id: u16,
+    /// QoS 1 and 2 publishes whose `Event.Published` was not taken yet.
+    priv open: u64,
     /// Sent and unacknowledged, in the order first sent. At most `options.window`.
     priv outgoing: Vec<Outgoing>,
     /// Not sent yet, in order. At most `options.max_queue`.
-    priv queue: Vec<Queued>,
+    priv queue: Fifo<Queued>,
     /// QoS 2 identifiers delivered and not released by the server yet (4.3.3). At most 65535.
     priv incoming: Vec<Held>,
     priv requests: Vec<Request>,
-    priv outbox: Vec<Packet>,
-    priv events: Vec<Event>,
+    priv outbox: Fifo<Packet>,
+    priv events: Fifo<Event>,
     priv last_sent: u64,
     priv last_received: u64,
     priv ping_since: Option<u64>,
@@ -211,16 +213,16 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
     let connect = Packet.Connect(options.connect.clone())
     check_packet(connect)?
     Session {
-        options, phase: .Offline, next_ticket: 1, next_id: 1,
-        outgoing: [], queue: [], incoming: [], requests: [], outbox: [], events: [],
+        options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
+        outgoing: [], queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
         last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false,
     }
 }
 
 pub fn Session.is_online(s: Session) -> bool { s.phase is .Online }
 
-/// QoS 1 and 2 publishes whose outcome has not been reported yet.
-pub fn Session.unfinished(s: Session) -> u64 { s.outgoing.len() + s.queue.len() }
+/// QoS 1 and 2 publishes whose outcome `take_event` has not given yet.
+pub fn Session.unfinished(s: Session) -> u64 { s.open }
 
 /// Packets waiting in `take_packet`.
 pub fn Session.backlog(s: Session) -> u64 { s.outbox.len() }
@@ -230,11 +232,16 @@ pub fn Session.take_packet(mut s: Session, now: u64) -> Option<Packet> {
     if s.outbox.is_empty() { return .None }
     if s.phase is .Connecting { since, asked: false } { s.phase = .Connecting { since, asked: true } }
     s.last_sent = now
-    try { .Some(s.outbox.remove(0)?) } catch { std.NotFound {} => .None }
+    s.outbox.pop()
 }
 
+/// Whether `take_event` has something to give.
+pub fn Session.has_event(s: Session) -> bool { !s.events.is_empty() }
+
 pub fn Session.take_event(mut s: Session) -> Option<Event> {
-    try { .Some(s.events.remove(0)?) } catch { std.NotFound {} => .None }
+    let e = s.events.pop()
+    if e is .Some(.Published { .. }) { s.open = s.open - 1 }
+    e
 }
 
 priv fn Session.new_ticket(mut s: Session) -> Ticket {
@@ -266,8 +273,7 @@ priv fn publish_packet(o: Outgoing, dup: bool) -> Packet {
 /// Moves queued publishes into the window, oldest first.
 priv fn Session.fill_window(mut s: Session) {
     while s.phase is .Online && !s.queue.is_empty() && s.outgoing.len() < s.options.window.to_u64() {
-        let next: Option<Queued> = try { .Some(s.queue.remove(0)?) } catch { std.NotFound {} => .None }
-        let .Some(q) = next else { return }
+        let .Some(q) = s.queue.pop() else { return }
         let Queued { ticket, message } = move q
         let o = Outgoing { ticket, id: s.new_id(), stage: .Sent, message }
         s.outbox.push(publish_packet(o, false))
@@ -289,6 +295,7 @@ pub fn Session.publish(mut s: Session, m: Message) -> Ticket fails { PublishErro
     let direct = s.is_online() && s.queue.is_empty() && s.outgoing.len() < s.options.window.to_u64()
     if !direct && s.queue.len() >= s.options.max_queue { fail PublishError.QueueFull }
     let ticket = s.new_ticket()
+    s.open = s.open + 1
     s.queue.push(Queued { ticket, message: m.clone() })
     s.fill_window()
     ticket
@@ -369,7 +376,11 @@ pub fn Session.disconnect(mut s: Session) {
 /// Gives up: every publish still open gets its outcome, `Unknown` when it was sent.
 pub fn Session.finish(mut s: Session) {
     s.lose { _ => true }
-    for q in move std.mem.take(mut s.queue) { s.events.push(.Published { ticket: q.ticket, outcome: .NotSent }) }
+    loop {
+        let .Some(q) = s.queue.pop() else { return }
+        s.events.push(.Published { ticket: q.ticket, outcome: .NotSent })
+        continue()
+    }
 }
 
 priv fn Session.accepted(mut s: Session, session_present: bool) fails { ProtocolError } {
@@ -518,3 +529,39 @@ pub fn Session.tick(mut s: Session, now: u64) fails { Down } {
     s.outbox.push(.PingReq)
     s.ping_since = .Some(now)
 }
+
+/// A first-in, first-out queue that can be compared and hashed, which `std.VecDeque` cannot be in
+/// Blood 0.0.22. The model checker needs both to recognise a session state it has seen.
+priv struct Fifo<T> { items: std.VecDeque<T> }
+
+priv fn Fifo.new<T>() -> Fifo<T> { Fifo { items: std.VecDeque.new() } }
+priv fn Fifo.len<T>(f: Fifo<T>) -> u64 { f.items.len() }
+priv fn Fifo.is_empty<T>(f: Fifo<T>) -> bool { f.items.is_empty() }
+priv fn Fifo.push<T>(mut f: Fifo<T>, move x: T) { f.items.push_back(move x) }
+priv fn Fifo.pop<T>(mut f: Fifo<T>) -> Option<T> { f.items.pop_front() }
+priv fn Fifo.clear<T>(mut f: Fifo<T>) { f.items.clear() }
+
+impl<T: Eq> Eq for Fifo<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.items.len() != b.items.len() { return false }
+        for i in 0..a.items.len() {
+            let .Some(x) = a.items.get(i) else { return false }
+            let .Some(y) = b.items.get(i) else { return false }
+            if !same_item<T>(x, y) { return false }
+        }
+        true
+    }
+}
+
+impl<T: Hash> Hash for Fifo<T> {
+    fn hash(f: Self) -> u64 {
+        let h: u64 = f.items.len()
+        for i in 0..f.items.len() {
+            if f.items.get(i) is .Some(x) { h = Hash.hash((h, hash_item<T>(x))) }
+        }
+        h
+    }
+}
+
+priv fn same_item<T: Eq>(a: T, b: T) -> bool { a == b }
+priv fn hash_item<T: Hash>(x: T) -> u64 { Hash.hash(x) }
