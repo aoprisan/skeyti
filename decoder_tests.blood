@@ -1,0 +1,87 @@
+namespace skeyti.tests
+
+/// Every packet `d` can give now, and the error that stopped it.
+fn drain(mut d: skeyti.Decoder, mut out: Vec<skeyti.Packet>) -> Option<skeyti.DecodeError> {
+    loop {
+        let got = try { d.next()? } catch { e => return .Some(e) }
+        match move got {
+            .None => return .None,
+            .Some(p) => out.push(p),
+        }
+        continue()
+    }
+}
+
+/// Decodes `b` in one piece, then in pieces cut by `t`, and compares packets and final error.
+fn split_invariant(mut t: std.Tape, b: Vec<u8>, max: u64) -> bool {
+    let whole = skeyti.Decoder.new(max)
+    whole.feed(b)
+    let want: Vec<skeyti.Packet> = []
+    let want_end = drain(mut whole, mut want)
+
+    let d = skeyti.Decoder.new(max)
+    let got: Vec<skeyti.Packet> = []
+    let end: Option<skeyti.DecodeError> = .None
+    let at: u64 = 0
+    while at < b.len() {
+        // Mostly tiny pieces, empty ones included, so that every field gets cut somewhere.
+        let n = std.num.min(t.pick(if t.bool() { 4 } else { 200 }), b.len() - at)
+        d.feed(b.view_of()[at..at + n])
+        at = at + n
+        end = drain(mut d, mut got)
+        if n == 0 && at < b.len() {
+            d.feed(b.view_of()[at..at + 1])
+            at = at + 1
+            end = drain(mut d, mut got)
+        }
+        // One packet plus one feed is all it may hold.
+        if d.pending() > max + 200 { return false }
+    }
+    got == want && end == want_end
+}
+
+test "any split of a valid stream gives the same packets" {
+    verify.property(seed: 21, trials: 600) { mut t =>
+        let b: Vec<u8> = []
+        for _ in 0..t.pick(6) { b.push_bytes(wire(gen_packet(mut t))) }
+        split_invariant(mut t, b, 100000)
+    }
+}
+
+test "any split of a damaged stream gives the same packets and the same error" {
+    verify.property(seed: 22, trials: 1500) { mut t =>
+        let b: Vec<u8> = []
+        for _ in 0..t.pick(5) + 1 { b.push_bytes(wire(gen_packet(mut t))) }
+        let at = t.pick(b.len())
+        b[at] = t.pick(256).to_u8()
+        split_invariant(mut t, b, 200)
+    }
+}
+
+test "a packet over the limit fails before its body arrives" {
+    let d = skeyti.Decoder.new(10)
+    d.feed([0x30u8, 9])
+    let out: Vec<skeyti.Packet> = []
+    assert drain(mut d, mut out) == .Some(.TooLarge { size: 11, limit: 10 })
+    assert d.pending() == 0
+}
+
+test "a packet of exactly the limit passes" {
+    let d = skeyti.Decoder.new(5)
+    d.feed([0x30u8, 3, 0, 1, 97])
+    let out: Vec<skeyti.Packet> = []
+    assert drain(mut d, mut out) == .None
+    assert out.len() == 1
+}
+
+test "a broken decoder stays broken and stops storing" {
+    let d = skeyti.Decoder.new(100)
+    d.feed([0xC0u8, 0, 0x00, 0, 0xC0, 0])
+    let out: Vec<skeyti.Packet> = []
+    assert drain(mut d, mut out) == .Some(.BadType { kind: 0 })
+    assert out == [skeyti.Packet.PingReq]
+    d.feed([0xC0u8, 0])
+    assert drain(mut d, mut out) == .Some(.BadType { kind: 0 })
+    assert out.len() == 1
+    assert d.pending() == 0
+}

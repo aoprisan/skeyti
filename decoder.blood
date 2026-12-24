@@ -1,0 +1,53 @@
+/// Packets out of a byte stream that arrives in pieces of any size.
+namespace skeyti
+
+/// Holds the bytes of a packet that is still incomplete. After an error the stream has no known
+/// packet boundary any more, so a failed decoder keeps failing: close the connection and start
+/// again with `Decoder.new`.
+pub struct Decoder {
+    priv buffer: std.bytes.Bytes,
+    /// Bytes of `buffer` already handed out.
+    priv start: u64,
+    priv max_packet: u64,
+    priv broken: Option<DecodeError>,
+}
+
+/// A decoder that refuses any packet over `max_packet` bytes, header included.
+pub fn Decoder.new(max_packet: u64) -> Decoder {
+    Decoder { buffer: std.bytes.Bytes.new(), start: 0, max_packet, broken: .None }
+}
+
+/// Adds bytes as they came off the wire. Take every packet out with `next` before feeding more, and
+/// the decoder never holds more than one packet plus one feed.
+pub fn Decoder.feed(mut d: Decoder, bytes: [u8]) {
+    if d.broken.is_some() { return }
+    d.buffer.consume(d.start)
+    d.start = 0
+    d.buffer.push_bytes(bytes)
+}
+
+/// The next whole packet, or `None` until more bytes come.
+pub fn Decoder.next(mut d: Decoder) -> Option<Packet> fails { DecodeError } {
+    if d.broken is .Some(e) { fail e }
+    let end = d.buffer.len()
+    let got = try {
+        decode(d.buffer.view_range(d.start, end), d.max_packet)?
+    } catch {
+        e => {
+            d.broken = .Some(e)
+            d.buffer.clear()
+            d.start = 0
+            fail e
+        },
+    }
+    match move got {
+        .NeedMore => .None,
+        .Got { packet, used } => {
+            d.start = d.start + used
+            .Some(packet)
+        },
+    }
+}
+
+/// Bytes held and not yet part of a packet that was handed out.
+pub fn Decoder.pending(d: Decoder) -> u64 { d.buffer.len() - d.start }
