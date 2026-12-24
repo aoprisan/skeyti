@@ -1,12 +1,15 @@
 /// A session as bytes and back. Pure, like the session itself.
 ///
 /// The form, integers big-endian: "SKEYTI", version, client identifier, flags (1 clean session,
-/// 2 in doubt), next ticket, next identifier, then four lists, each a u32 count and its items:
-/// publishes in flight, queued publishes, QoS 2 identifiers held, events not taken yet. A CRC-32 of
-/// everything before it ends the file.
+/// 2 in doubt), next ticket, next identifier, then five lists, each a u32 count and its items:
+/// publishes in flight, queued publishes, QoS 2 identifiers held, events not taken yet, QoS 2
+/// identifiers the server has yet to free. A CRC-32 of everything before it ends the file.
 namespace skeyti
 
-priv const SAVED_VERSION: u8 = 2
+priv const SAVED_VERSION: u8 = 3
+
+/// The form without the last list. Still read.
+priv const SECOND_VERSION: u8 = 2
 
 /// The form before MQTT 5: messages without properties, and no refused outcomes. Still read.
 priv const FIRST_VERSION: u8 = 1
@@ -95,6 +98,8 @@ pub fn Session.save(s: Session) -> Vec<u8> {
             _ => (),
         }
     }
+    out.push_u32_be(s.freeing.len().to_u32())
+    for id in s.freeing { out.push_u16_be(id) }
     let sum = std.hash.crc32(out)
     out.push_u32_be(sum)
     out
@@ -175,6 +180,16 @@ priv fn read_lists(mut s: Session, mut r: std.bytes.Reader, form: u8) fails { De
             s.open = s.open + 1
         }
     }
+    if form == SAVED_VERSION {
+        let freeing = get_u32(mut r)?
+        if freeing > 1024 { fail DecodeError.BadLength }
+        for _ in 0..freeing {
+            let id: u16 = get_id(mut r)?
+            let used = s.freeing.contains(id) || s.outgoing.find_index { o => { let n: u16 = o.id; n == id } }.is_some()
+            if used { fail DecodeError.BadLength }
+            s.freeing.push(id)
+        }
+    }
     if !r.is_empty() { fail DecodeError.TrailingBytes }
 }
 
@@ -189,7 +204,7 @@ pub fn Session.restore(move options: Options, saved: Vec<u8>) -> Session fails {
     let named = if r.take(6) is .Some(name) { name == std.bytes.of_str("SKEYTI").view_of() } else { false }
     if !named { fail RestoreError.Damaged }
     let version = r.u8() ?? 0
-    if version != SAVED_VERSION && version != FIRST_VERSION { fail RestoreError.OtherVersion { found: version } }
+    if version != SAVED_VERSION && version != SECOND_VERSION && version != FIRST_VERSION { fail RestoreError.OtherVersion { found: version } }
     let end = saved.len() - 4
     let tail = std.bytes.Reader.new(saved.view_of()[end..saved.len()])
     if tail.u32_be() != .Some(std.hash.crc32(saved.view_of()[0..end])) { fail RestoreError.Damaged }

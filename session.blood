@@ -316,6 +316,9 @@ pub struct Session {
     priv open: u64,
     /// Sent and unacknowledged, in the order first sent. At most `options.window`.
     priv outgoing: Vec<Outgoing>,
+    /// QoS 2 identifiers of publishes we gave up, that the server may still hold. PUBREL goes out on every
+    /// connection until PUBCOMP comes. They count towards the window, as a server counts them.
+    priv freeing: Vec<u16>,
     /// Not sent yet, in order. At most `options.max_queue`.
     priv queue: Fifo<Queued>,
     /// QoS 2 identifiers delivered and not released by the server yet (4.3.3). At most 65535.
@@ -389,7 +392,7 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
     let limits = Limits { keep_alive: options.connect.keep_alive }
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
-        outgoing: [], queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
+        outgoing: [], freeing: [], queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
         last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, names_in: [], names_out: [],
         method: "", talk: [], auth_out: Fifo.new(), logins: 0, salted: [], unsaved: false,
     }
@@ -480,7 +483,7 @@ priv fn Session.new_id(mut s: Session) -> PacketId {
         let n = s.next_id
         s.next_id = if n == 65535 { 1 } else { n + 1 }
         if PacketId.check(n) is .Some(id) {
-            let used = s.outgoing.find_index { o => o.id == id }.is_some() || s.requests.find_index { r => r.id == id }.is_some()
+            let used = s.outgoing.find_index { o => o.id == id }.is_some() || s.freeing.contains(n) || s.requests.find_index { r => r.id == id }.is_some()
             if !used { return id }
         }
         continue()
@@ -495,13 +498,13 @@ priv fn publish_packet(o: Outgoing, dup: bool) -> Packet {
 
 /// Whether a new publish may go out now.
 priv fn Session.has_room(s: Session) -> bool {
-    s.outgoing.len() < std.num.min(s.options.window.to_u64(), s.limits.in_flight)
+    s.outgoing.len() + s.freeing.len() < std.num.min(s.options.window.to_u64(), s.limits.in_flight)
 }
 
 /// Sends again what waits for it, then moves queued publishes into the window, oldest first.
 priv fn Session.fill_window(mut s: Session) {
     if !s.is_online() { return }
-    let flying = s.outgoing.count { o => !(o.trip is .Waits) }
+    let flying = s.outgoing.count { o => !(o.trip is .Waits) } + s.freeing.len()
     for i in 0..s.outgoing.len() {
         if s.outgoing[i].trip is .Waits && flying < s.limits.in_flight {
             flying = flying + 1
@@ -824,11 +827,13 @@ priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<P
         // The server forgot which QoS 2 identifiers it had seen. Sending those publishes again could
         // deliver them twice, so they end here. QoS 1 may arrive twice and is sent again.
         s.incoming.clear()
+        if !s.freeing.is_empty() { s.unsaved = true }
+        s.freeing.clear()
         s.lose { o => o.message.qos == 2 }
     } else if s.in_doubt {
         // The session may be a new one that never saw our identifiers: same rule. In case it is the
         // old one after all, PUBREL frees them there.
-        for o in s.outgoing { if o.message.qos == 2 { s.outbox.push(.PubRel(o.id)) } }
+        for o in s.outgoing { if o.message.qos == 2 { let n: u16 = o.id; s.freeing.push(n) } }
         s.lose { o => o.message.qos == 2 }
         for h in mut s.incoming { h.stale = true }
     }
@@ -838,9 +843,10 @@ priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<P
         // What this server will not take cannot be sent again, and nobody can say what became of the
         // first copy. PUBREL frees the identifier in case it is known there.
         let limits = s.limits
-        for o in s.outgoing { if o.message.qos == 2 && is_hopeless(limits, o) { s.outbox.push(.PubRel(o.id)) } }
+        for o in s.outgoing { if o.message.qos == 2 && is_hopeless(limits, o) { let n: u16 = o.id; s.freeing.push(n) } }
         s.lose { o => is_hopeless(limits, o) }
     }
+    for n in s.freeing { if PacketId.check(n) is .Some(id) { s.outbox.push(.PubRel(id)) } }
     // Unfinished publishes go out again with their identifiers, in their first order (4.4, 4.6). With
     // MQTT 5 `fill_window` sends them, as many at a time as the server takes.
     for i in 0..s.outgoing.len() {
@@ -987,6 +993,13 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
             s.outbox.push(.PubRel(id))
         },
         .PubComp(id) => {
+            let n: u16 = id
+            if s.freeing.contains(n) {
+                s.unsaved = true
+                s.freeing.retain { f => f != n }
+                s.fill_window()
+                return
+            }
             let .Some(at) = s.find(id) else { return }
             if !(s.outgoing[at].stage is .Released) { fail ProtocolError.WrongAck { id } }
             s.ended(at, .Acknowledged)
