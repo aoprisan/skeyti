@@ -6,6 +6,8 @@ An MQTT 3.1.1 and MQTT 5 client for Blood, with a Sparkplug B edge node and host
 
 The name: Icelandic for "message" or "telegram".
 
+**[Tutorials and guides](docs/README.md)**: first messages, surviving crashes, TLS, Sparkplug, how it works, and what to do when it does not.
+
 ## Limits
 
 - **Blood's own TLS and cryptography are unaudited** and, in their authors' words, early pre-alpha and not for
@@ -317,6 +319,7 @@ session code against a reference broker, crashes of the client included. The dec
 ```sh
 just setup     # install Blood 0.0.22
 just ci        # check and test
+just docs      # does what the tutorials say; needs mosquitto, its clients, openssl 3 and python3
 just interop   # against a local Mosquitto on 127.0.0.1; needs mosquitto, its clients and python3
 just interop-mochi   # against a mochi-mqtt broker that it builds; needs go and python3
 just interop-scram   # a SCRAM login at Mosquitto; also needs a C compiler and the headers of mosquitto and OpenSSL

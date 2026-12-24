@@ -15,10 +15,8 @@ trap 'exit 1' INT TERM
 fail() { echo "tls: FAILED: $*" >&2; tail -n 5 "$work"/*.log >&2; exit 1; }
 until_in() { n=0; until grep -q "$2" "$1" 2>/dev/null; do n=$((n + 1)); [ $n -lt 100 ] || fail "no '$2' in $1"; sleep 0.05; done; }
 
-blood build examples.pub_cli.main -o "$work/pub" > /dev/null || fail "build of pub"
-builds=""
-for tool in sub loopback edge host; do blood build "examples.${tool}_cli.main" -o "$work/$tool" > /dev/null & builds="$builds $!"; done
-for b in $builds; do wait "$b" || fail "a build"; done
+# One at a time, as in interop/run.sh.
+for tool in pub sub loopback edge host; do blood build "examples.${tool}_cli.main" -o "$work/$tool" > /dev/null || fail "build of $tool"; done
 
 # authority NAME
 authority() {

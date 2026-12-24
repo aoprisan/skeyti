@@ -13,6 +13,8 @@ An MQTT 3.1.1 and MQTT 5 client for Blood.
 
 - One milestone from `PLAN.md` at a time. Show the public API first, then implement, then stop for review.
 - Tests come with the code: known cases, a property over random input, and a `verify` model where the plan asks for one.
+- The programs in `docs/tutorial/` are taken from the text and run by `just docs`. Run it after a change to the public API, and
+  after a merge let `rev` in tutorial 1 name a commit that has what the tutorials use.
 - Record each design decision in `docs/adr/NNNN-title.md`, one page at most.
 - When the compiler refuses something the design needs, reduce it to a few lines and note it under "Compiler findings" below. Do not work around it silently.
 - Commit messages say what changed and why. Never claim a test ran if it did not.
