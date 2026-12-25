@@ -15,6 +15,10 @@ test *args:
 
 ci: check test
 
+# What the pure layers cost for each message
+bench:
+    blood bench
+
 lint:
     blood lint
 

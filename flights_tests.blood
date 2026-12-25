@@ -1,0 +1,71 @@
+/// The session's list of publishes under way, and its choice of identifiers. In the namespace of the
+/// library, because neither is visible from outside.
+namespace skeyti
+
+priv fn flight(n: u64) -> Outgoing {
+    let ids: Vec<PacketId> = [1, 2, 3, 40000]
+    Outgoing { ticket: Ticket { n }, id: ids[n % 4], stage: .Sent, message: Message { topic: "t$n", payload: [1, 2], qos: 2 } }
+}
+
+test "publishes under way are the same as a plain list" {
+    verify.property(seed: 72, trials: 500) { mut t =>
+        let f = Flights {}
+        let want: Vec<Outgoing> = []
+        let same = true
+        for n in 0..(1 + t.pick(60)) {
+            let all = want.len()
+            // Mostly the first one goes, as with a real server.
+            let at = if all == 0 || t.pick(4) > 0 { 0 } else { t.pick(all) }
+            match t.pick(5) {
+                0 | 1 => { f.push(flight(n)); want.push(flight(n)) },
+                2 if all > 0 => { f.release(at); want[at].stage = .Released; want[at].message.payload = [] },
+                3 | 4 if all > 0 => { f.remove(at); let _ = try want.remove(at) },
+                _ => (),
+            }
+            let plain = Flights { items: want.clone() }
+            same = same && f.live() == want[0..] && f.len() == want.len() && f == plain && Hash.hash(f) == Hash.hash(plain)
+            // The empty places never outnumber the others.
+            same = same && f.gone * 2 <= f.items.len()
+        }
+        same && f.take() == want && f.is_empty()
+    }
+}
+
+test "steps go around from 65535 to 1" {
+    assert steps(1, 1) == 0
+    assert steps(1, 65535) == 65534
+    assert steps(65535, 1) == 1
+    assert steps(65530, 4) == 9
+}
+
+/// The identifier of the publish that goes out next.
+priv fn next_id_of(mut s: Session) -> u16 {
+    while s.take_packet(0) is .Some(p) {
+        if p is .Publish(x) && x.delivery is .AtLeastOnce { id, .. } { let n: u16 = id; return n }
+    }
+    0
+}
+
+test "an identifier in use is not given out again when the numbers start over (2.3.1)" {
+    let s = Session.new(Options { connect: Connect { client_id: "c" }, window: 4 })?
+    s.connected(0)
+    let _ = s.take_packet(0)
+    s.receive(.ConnAck(.Accepted(false)), 0)?
+    let m = Message { topic: "a", payload: [], qos: 1 }
+    // The first two are never answered, and neither is a subscription.
+    for id in [1u16, 2] {
+        let _ = s.publish(m)?
+        assert next_id_of(mut s) == id
+    }
+    let _ = s.subscribe([Subscription { filter: "x", qos: 0 }])?
+    for lap in 0..2 {
+        for n in 4u16..=65535 {
+            let _ = s.publish(m)?
+            let id = next_id_of(mut s)
+            assert id == n
+            if PacketId.check(id) is .Some(x) { s.receive(.PubAck(x), 0)? }
+            let _ = s.take_event()
+            let _ = s.take_event()
+        }
+    }
+}

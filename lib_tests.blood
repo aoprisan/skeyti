@@ -44,3 +44,36 @@ test "topic filters" {
     assert !skeyti.matches("+/monitor", "$$SYS/monitor")
     assert skeyti.matches("$$SYS/#", "$$SYS/uptime")
 }
+
+/// The rules of 4.7 on lists of levels, as they are written there.
+fn matches_by_level(filter: str, topic: str) -> bool {
+    let f = filter.split("/")
+    let t = topic.split("/")
+    if topic.starts_with("$$") && (f[0] == "+" || f[0] == "#") { return false }
+    for i in 0..f.len() {
+        if f[i] == "#" { return true }
+        if i >= t.len() { return false }
+        if f[i] != "+" && f[i] != t[i] { return false }
+    }
+    f.len() == t.len()
+}
+
+fn levels(mut t: std.Tape, from: [str]) -> str {
+    let out = ""
+    for i in 0..(1 + t.pick(4)) {
+        if i > 0 { out.push("/") }
+        out.push(from[t.pick(from.len())])
+    }
+    out
+}
+
+test "matching equals the version on lists of levels" {
+    let topics: Vec<str> = ["", "a", "ab", "$$a", "ä"]
+    let filters: Vec<str> = ["", "a", "ab", "$$a", "ä", "+"]
+    verify.property(seed: 71, trials: 5000) { mut t =>
+        let topic = levels(mut t, topics)
+        let filter = levels(mut t, filters)
+        if t.pick(3) == 0 { filter.push("/#") } else if t.pick(9) == 0 { filter = "#" }
+        skeyti.matches(filter, topic) == matches_by_level(filter, topic)
+    }
+}

@@ -44,13 +44,31 @@ pub fn read_length(b: [u8]) -> Length {
 /// Whether a valid `filter` selects a valid `topic`. `+` matches one level, a final `#` matches
 /// the parent and everything below it, and neither matches a first level that starts with `$`.
 pub fn matches(filter: str, topic: str) -> bool {
-    let f = filter.split("/")
-    let t = topic.split("/")
-    if topic.starts_with("$$") && (f[0] == "+" || f[0] == "#") { return false }
-    for i in 0..f.len() {
-        if f[i] == "#" { return true }
-        if i >= t.len() { return false }
-        if f[i] != "+" && f[i] != t[i] { return false }
+    let n = filter.len()
+    let m = topic.len()
+    if m > 0 && topic.byte(0) == '$' && n > 0 && (filter.byte(0) == '+' || filter.byte(0) == '#') { return false }
+    let i: u64 = 0
+    let j: u64 = 0
+    // Both stand at the start of a level here.
+    loop {
+        if i < n && filter.byte(i) == '#' { return true }
+        if i < n && filter.byte(i) == '+' {
+            i = i + 1
+            while j < m && topic.byte(j) != '/' { j = j + 1 }
+        } else {
+            while i < n && filter.byte(i) != '/' {
+                if j >= m || topic.byte(j) != filter.byte(i) { return false }
+                i = i + 1
+                j = j + 1
+            }
+        }
+        // The filter's level is over, so the topic's has to be.
+        if j < m && topic.byte(j) != '/' { return false }
+        if i == n { return j == m }
+        // `a/#` also selects `a` itself.
+        if j == m { return filter.byte(i) == '/' && i + 2 == n && filter.byte(i + 1) == '#' }
+        i = i + 1
+        j = j + 1
+        continue()
     }
-    f.len() == t.len()
 }

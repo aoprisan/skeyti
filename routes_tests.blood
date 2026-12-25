@@ -1,0 +1,87 @@
+namespace skeyti.tests
+
+test "routes give the values of every filter that selects the topic, in order" {
+    let r = skeyti.Routes.new<u64>()
+    r.add("plant/#", 1)?
+    r.add("plant/+/temperature", 2)?
+    r.add("plant/pump/temperature", 3)?
+    r.add("#", 4)?
+    r.add("plant/+", 5)?
+    r.add("plant/#", 6)?
+    assert r.len() == 6
+    assert r.find("plant/pump/temperature") == [1, 2, 3, 4, 6]
+    assert r.find("plant") == [1, 4, 6]
+    assert r.find("plant/pump") == [1, 4, 5, 6]
+    assert r.find("office") == [4]
+    assert r.remove("plant/#") == 2
+    assert r.remove("plant/#") == 0
+    assert r.find("plant/pump/temperature") == [2, 3, 4]
+    assert r.remove("#") == 1
+    assert r.find("office").is_empty()
+}
+
+test "wildcards at the start leave topics with a dollar sign alone (4.7.2)" {
+    let r = skeyti.Routes.new<u64>()
+    r.add("#", 1)?
+    r.add("+/uptime", 2)?
+    r.add("$$SYS/#", 3)?
+    r.add("$$SYS/+", 4)?
+    assert r.find("$$SYS/uptime") == [3, 4]
+    assert r.find("x/uptime") == [1, 2]
+}
+
+test "a shared subscription selects by its filter (MQTT 5, 4.8.2)" {
+    let r = skeyti.Routes.new<u64>()
+    r.add("$$share/crew/plant/+", 1)?
+    assert r.find("plant/pump") == [1]
+    assert r.find("$$share/crew/plant/pump").is_empty()
+    assert r.remove("$$share/crew/plant/+") == 1
+    assert r.is_empty()
+}
+
+test "routes refuse what is not a filter" {
+    let r = skeyti.Routes.new<u64>()
+    for bad in ["", "a/#/b", "a+", "$$share/crew", "$$share//a", "$$share/c+/a", "$$share/crew/", "$$share/crew/a/#/b"] {
+        let refused = try { r.add(bad, 1)?; false } catch { e => e == skeyti.EncodeError.InvalidFilter }
+        assert refused
+    }
+    assert r.is_empty()
+}
+
+test "routes agree with matches, also after some were removed" {
+    let topics: Vec<str> = ["", "a", "b", "$$a"]
+    let filters: Vec<str> = ["", "a", "b", "$$a", "+"]
+    verify.property(seed: 73, trials: 1000) { mut t =>
+        let r = skeyti.Routes.new<u64>()
+        let all: Vec<str> = []
+        let same = true
+        for n in 0..t.pick(12) {
+            let f = levels(mut t, filters)
+            if t.pick(3) == 0 { f.push("/#") } else if t.pick(9) == 0 { f = "#" }
+            if skeyti.valid_filter(f) {
+                same = same && (try { r.add(f, n)?; true } catch { _ => false })
+                all.push("$n $f")
+            }
+        }
+        for _ in 0..2 {
+            for _ in 0..5 {
+                let topic = levels(mut t, topics)
+                let want: Vec<u64> = []
+                for x in all {
+                    let cut = x.split(" ")
+                    if skeyti.matches(cut[1], topic) { want.push(std.text.parse_u64(cut[0]) ?? 99) }
+                }
+                same = same && r.find(topic) == want
+            }
+            // Then without one of them.
+            if !all.is_empty() {
+                let gone = all[t.pick(all.len())].split(" ")[1].clone()
+                let left: Vec<str> = []
+                for x in all { if x.split(" ")[1] != gone { left.push(x.clone()) } }
+                same = same && r.remove(gone) == all.len() - left.len()
+                all = move left
+            }
+        }
+        same
+    }
+}

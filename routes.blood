@@ -1,0 +1,130 @@
+/// Which subscriptions a message came for, for programs that have many. Pure, like the codec.
+///
+/// The server sends a message without saying which filter selected it, except with `subscribe_as` in
+/// MQTT 5. See docs/adr/0017-routes.md.
+namespace skeyti
+
+/// Filters and what belongs to each: a number, a name, an enum of the program's own.
+///
+/// ```text
+/// let routes = skeyti.Routes.new<Job>()
+/// routes.add("plant/+/temperature", .Record)?
+/// routes.add("plant/#", .Show)?
+/// for job in routes.find(message.topic) { ... }
+/// ```
+pub struct Routes<T> {
+    priv entries: Vec<Route<T>>,
+    /// A tree of levels. The first node is the root.
+    priv nodes: Vec<Fork>,
+}
+
+priv struct Route<T> { filter: str, value: T }
+
+/// What may follow after some levels of a filter.
+priv struct Fork {
+    named: Map<str, u64>,
+    /// The node behind `+`, 0 for none: nothing leads to the root.
+    any: u64 = 0,
+    /// The entries whose filter ends here, and those that go on with `#`.
+    ends: Vec<u64> = [],
+    below: Vec<u64> = [],
+}
+
+pub fn Routes.new<T: std.Storable>() -> Routes<T> { Routes { entries: [], nodes: [Fork { named: Map.new() }] } }
+
+/// How many filters were added.
+pub fn Routes.len<T: std.Storable>(r: Routes<T>) -> u64 { r.entries.len() }
+
+pub fn Routes.is_empty<T: std.Storable>(r: Routes<T>) -> bool { r.entries.is_empty() }
+
+/// Adds `filter`. The same filter can be added again, also with the same value: `find` then gives both.
+/// A shared subscription, `$share/group/filter`, stands for its filter.
+pub fn Routes.add<T: std.Storable>(mut r: Routes<T>, filter: str, move value: T) fails { EncodeError } {
+    let bare = without_share(filter)?
+    let at = r.entries.len()
+    plant(mut r.nodes, bare, at)
+    r.entries.push(Route { filter: filter.clone(), value: move value })
+}
+
+/// Takes `filter` out as often as it was added, and says how often that was. Give it as it was added.
+/// This builds the rest again, so it takes longer the more filters there are.
+pub fn Routes.remove<T: std.Storable>(mut r: Routes<T>, filter: str) -> u64 {
+    let before = r.entries.len()
+    r.entries.retain { e => e.filter != filter }
+    let gone = before - r.entries.len()
+    if gone == 0 { return 0 }
+    r.nodes = [Fork { named: Map.new() }]
+    for i in 0..r.entries.len() {
+        // It was valid when it was added.
+        plant(mut r.nodes, without_share(r.entries[i].filter) ?? "", i)
+    }
+    gone
+}
+
+/// The values of all filters that select `topic`, in the order they were added. Agrees with `matches`,
+/// but looks only at the levels of the topic, and not at every filter.
+pub fn Routes.find<T: std.Storable + std.Clone>(r: Routes<T>, topic: str) -> Vec<T> {
+    let hits = walk(r.nodes, topic)
+    // Each entry stands in one place, so there are no repeats.
+    hits.sort()
+    [r.entries[i].value.clone() for i in hits]
+}
+
+/// The filter of a shared subscription, or `filter` itself (MQTT 5, 4.8.2).
+priv fn without_share(filter: str) -> str fails { EncodeError } {
+    let bare = filter.clone()
+    if filter.starts_with("$$share/") {
+        let levels = filter.split("/")
+        if levels.len() < 3 || levels[1] == "" || levels[1].contains("+") || levels[1].contains("#") { fail EncodeError.InvalidFilter }
+        let start = 8 + levels[1].len()
+        bare = filter[start..].clone()
+    }
+    if !valid_filter(bare) { fail EncodeError.InvalidFilter }
+    bare
+}
+
+priv fn plant(mut nodes: Vec<Fork>, filter: str, entry: u64) {
+    let at: u64 = 0
+    for level in filter.split("/") {
+        if level == "#" {
+            nodes[at].below.push(entry)
+            return
+        }
+        let known = if level == "+" { nodes[at].any } else { nodes[at].named.get(level) ?? 0 }
+        if known == 0 {
+            known = nodes.len()
+            if level == "+" { nodes[at].any = known } else { nodes[at].named.insert(level.clone(), known) }
+            nodes.push(Fork { named: Map.new() })
+        }
+        at = known
+    }
+    nodes[at].ends.push(entry)
+}
+
+/// The topic may have come from the network. Each node is reached on one way only, so the work is
+/// bounded by the filters and the length of the topic, whatever the topic says.
+priv fn walk(nodes: Vec<Fork>, topic: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let here: Vec<u64> = [0]
+    // Neither `+` nor `#` selects a first level with `$` (4.7.2).
+    let special = topic.starts_with("$$")
+    for level in topic.split("/") {
+        let next: Vec<u64> = []
+        for at in here {
+            if !special || at != 0 {
+                for e in nodes[at].below { out.push(e) }
+                if nodes[at].any != 0 { next.push(nodes[at].any) }
+            }
+            let named = nodes[at].named.get(level) ?? 0
+            if named != 0 { next.push(named) }
+        }
+        here = move next
+        if here.is_empty() { return out }
+    }
+    for at in here {
+        for e in nodes[at].ends { out.push(e) }
+        // `a/#` also selects `a` itself (4.7.1.2).
+        for e in nodes[at].below { out.push(e) }
+    }
+    out
+}
