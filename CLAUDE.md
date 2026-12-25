@@ -6,7 +6,8 @@ An MQTT 3.1.1 and MQTT 5 client for Blood.
 
 - Blood is pinned to 0.0.23 in `workspace.blood` (the examples are a second package). It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
-- Run `blood check` and `blood test` after every edit (`just ci`).
+- Run `blood check` and `blood test` after every edit (`just ci`). GitHub runs both on every push, in dev and with `--release`
+  (`.github/workflows/ci.yml`), but not `just docs` or the interop runs. A version bump changes that file too.
 - No FFI and no `unsafe`.
 
 ## Ways of working
