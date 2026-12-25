@@ -15,7 +15,7 @@ any one level, and `#` at the end for everything below.
 ## What you need
 
 - Linux or macOS. skeyti was tested on Linux.
-- Blood 0.0.22. With [just](https://just.systems) and a clone of skeyti, `just setup` installs it. Then put `~/.blood/bin` on your `PATH`.
+- Blood 0.0.23. With [just](https://just.systems) and a clone of skeyti, `just setup` installs it. Then put `~/.blood/bin` on your `PATH`.
 - [Mosquitto](https://mosquitto.org), the broker, with its command line clients: `apt install mosquitto mosquitto-clients` or
   `brew install mosquitto`.
 

@@ -1160,7 +1160,7 @@ fn Session.ping_if_due(mut s: Session, now: u64) {
 }
 
 /// A first-in, first-out queue that can be compared and hashed, which `std.VecDeque` cannot be in
-/// Blood 0.0.22. The model checker needs both to recognise a session state it has seen.
+/// Blood 0.0.23. The model checker needs both to recognise a session state it has seen.
 priv struct Fifo<T> { items: std.VecDeque<T> }
 
 priv fn Fifo.new<T>() -> Fifo<T> { Fifo { items: std.VecDeque.new() } }
