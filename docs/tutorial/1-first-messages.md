@@ -48,7 +48,7 @@ Package {
     entry: "greenhouse.main"
     deps: [Dep {
         name: "skeyti",
-        source: .Git { url: "https://github.com/aoprisan/skeyti", rev: "1825ae20aa3394e2a84ffcf8c52ea2336c42a7d7" },
+        source: .Git { url: "https://github.com/aoprisan/skeyti", rev: "6bb4087bd3ee395d4084d0a91863d066475ab024" },
         caps: [.Net, .Clock, .Random, .Fs],
     }]
     grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }]
