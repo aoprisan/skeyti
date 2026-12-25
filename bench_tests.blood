@@ -1,0 +1,137 @@
+/// What the pure layers cost for each message, without a network. Run with `just bench`.
+namespace skeyti.bench
+
+const EACH: u64 = 1000
+
+fn publish(i: u64, qos: u64) -> skeyti.Packet {
+    let id: skeyti.PacketId = 7
+    let delivery: skeyti.Delivery = if qos == 0 { .AtMostOnce } else { .AtLeastOnce { id, dup: false } }
+    .Publish(skeyti.Publish { topic: "plant/line4/pump17/temperature", payload: [(i % 256).to_u8() for _ in 0..100], delivery, retain: false })
+}
+
+fn message(size: u64, qos: skeyti.Qos) -> skeyti.Message {
+    skeyti.Message { topic: "plant/line4/pump17/temperature", payload: [7u8 for _ in 0..size], qos }
+}
+
+/// A session that is connected, with room for `window` publishes under way.
+fn online(window: skeyti.Window) -> skeyti.Session fails { skeyti.EncodeError, skeyti.Down, skeyti.PublishError } {
+    let s = skeyti.Session.new(skeyti.Options { connect: skeyti.Connect { client_id: "bench" }, window })?
+    s.connected(0)
+    let _ = s.take_packet(0)
+    s.receive(.ConnAck(.Accepted(false)), 0)?
+    let _ = s.take_event()
+    s
+}
+
+pub fn bench_encode_1000(mut b: std.perf.Bencher) -> u64 {
+    let p = publish(1, 0)
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = []
+        for _ in 0..EACH { skeyti.encode(mut out, p) ?? () }
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_decode_1000(mut b: std.perf.Bencher) -> u64 {
+    let wire: Vec<u8> = []
+    for i in 0..EACH { skeyti.encode(mut wire, publish(i, 0)) ?? () }
+    let acc: u64 = 0
+    while b.step() {
+        let d = skeyti.Decoder.new(100000)
+        d.feed(wire)
+        loop {
+            let got = d.next() ?? .None
+            if got.is_none() { break }
+            acc = acc.wrapping_add(1)
+            continue()
+        }
+    }
+    acc
+}
+
+/// 1000 publishes at QoS 1 with `window` under way, each acknowledged in order.
+fn acknowledged(window: skeyti.Window, size: u64) -> u64 fails { skeyti.EncodeError, skeyti.Down, skeyti.PublishError } {
+    let s = online(window)?
+    let m = message(size, 1)
+    let done: u64 = 0
+    let acks: std.VecDeque<skeyti.PacketId> = std.VecDeque.new()
+    for _ in 0..window.to_u64() { let _ = s.publish(m)? }
+    while done < EACH {
+        while s.take_packet(0) is .Some(p) { if p is .Publish(x) && x.delivery is .AtLeastOnce { id, .. } { acks.push_back(id) } }
+        let .Some(id) = acks.pop_front() else { break }
+        s.receive(.PubAck(id), 0)?
+        while s.take_event().is_some() { done += 1 }
+        let _ = s.publish(m)?
+    }
+    done
+}
+
+pub fn bench_qos1_window_20(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(acknowledged(20, 100) ?? 0) }
+    acc
+}
+
+pub fn bench_qos1_window_1000(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(acknowledged(1000, 100) ?? 0) }
+    acc
+}
+
+pub fn bench_qos1_large_payload(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(acknowledged(20, 10000) ?? 0) }
+    acc
+}
+
+fn received() -> u64 fails { skeyti.EncodeError, skeyti.Down, skeyti.PublishError } {
+    let s = online(20)?
+    let got: u64 = 0
+    for i in 0..EACH {
+        s.receive(publish(i, 1), 0)?
+        while s.take_event().is_some() { got += 1 }
+        while s.take_packet(0).is_some() {}
+    }
+    got
+}
+
+pub fn bench_received(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(received() ?? 0) }
+    acc
+}
+
+pub fn bench_matches_1000(mut b: std.perf.Bencher) -> u64 {
+    let filters: Vec<str> = ["plant/line4/pump17/temperature", "plant/+/pump17/#", "plant/line5/#", "+/+/+/pressure"]
+    let topic = "plant/line4/pump17/temperature"
+    let acc: u64 = 0
+    while b.step() { for i in 0..EACH { if skeyti.matches(filters[i % 4], topic) { acc = acc.wrapping_add(1) } } }
+    acc
+}
+
+/// 1000 filters, two of which select the topic.
+fn filter(i: u64) -> str { if i == 500 { "plant/+/pump17/#" } else { "plant/line$i/pump17/temperature" } }
+
+pub fn bench_1000_filters_one_by_one(mut b: std.perf.Bencher) -> u64 {
+    let all = [filter(i) for i in 0..EACH]
+    let acc: u64 = 0
+    while b.step() { for f in all { if skeyti.matches(f, "plant/line4/pump17/temperature") { acc = acc.wrapping_add(1) } } }
+    acc
+}
+
+pub fn bench_1000_filters_routes(mut b: std.perf.Bencher) -> u64 {
+    let r = skeyti.Routes.new<u64>()
+    for i in 0..EACH { r.add(filter(i), i) ?? () }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(r.find("plant/line4/pump17/temperature").len()) }
+    acc
+}
+
+test "the benchmarks finish what they start" {
+    assert (acknowledged(1, 10) ?? 0) == EACH
+    assert (acknowledged(20, 10) ?? 0) == EACH
+    assert (acknowledged(1000, 10) ?? 0) == EACH
+    assert (received() ?? 0) == EACH
+}

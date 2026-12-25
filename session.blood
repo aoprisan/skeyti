@@ -295,6 +295,69 @@ priv struct Outgoing {
     trip: Trip = .First,
 }
 
+/// The publishes under way, in the order first sent. Servers mostly answer in that order (4.6), so
+/// taking the first one away has to be cheap: its place stays, empty, until half of the places are.
+struct Flights {
+    items: Vec<Outgoing> = [],
+    /// Empty places at the front of `items`.
+    gone: u64 = 0,
+}
+
+fn Flights.live(f: Flights) -> [Outgoing] { f.items[f.gone..] }
+fn Flights.len(f: Flights) -> u64 { f.items.len() - f.gone }
+fn Flights.is_empty(f: Flights) -> bool { f.len() == 0 }
+fn Flights.push(mut f: Flights, move o: Outgoing) { f.items.push(move o) }
+fn Flights.set_trip(mut f: Flights, at: u64, trip: Trip) { f.items[f.gone + at].trip = trip }
+
+/// PUBREC came: the message is not needed any more.
+fn Flights.release(mut f: Flights, at: u64) {
+    f.items[f.gone + at].stage = .Released
+    f.items[f.gone + at].message.payload = []
+}
+
+fn Flights.remove(mut f: Flights, at: u64) {
+    if at > 0 {
+        let _ = try f.items.remove(f.gone + at)
+    } else {
+        f.items[f.gone].message = Message { topic: "", payload: [], qos: 0 }
+        f.gone = f.gone + 1
+    }
+    if f.gone * 2 >= f.items.len() {
+        f.items.drop_front(f.gone)
+        f.gone = 0
+    }
+}
+
+/// Everything under way, which leaves none.
+fn Flights.take(mut f: Flights) -> Vec<Outgoing> {
+    f.items.drop_front(f.gone)
+    f.gone = 0
+    std.mem.take(mut f.items)
+}
+
+impl Eq for Flights { fn eq(a: Self, b: Self) -> bool { a.live() == b.live() } }
+
+impl Hash for Flights {
+    fn hash(f: Self) -> u64 {
+        let h: u64 = f.len()
+        for o in f.live() { h = Hash.hash((h, Hash.hash(o))) }
+        h
+    }
+}
+
+/// What the session could find out again by looking through everything under way. It changes how long
+/// something takes and not what happens, so all are equal, and the model checker does not tell them apart.
+@derive(Copy)
+priv struct Hints {
+    /// This many identifiers from `next_id` on are free. New exchanges only take from there.
+    free_ids: u64 = 0,
+    /// Some of `outgoing` may be `Waits`.
+    resending: bool = false,
+}
+
+impl Eq for Hints { fn eq(_a: Self, _b: Self) -> bool { true } }
+impl Hash for Hints { fn hash(_h: Self) -> u64 { 0 } }
+
 @derive(Eq, Hash)
 priv struct Queued { ticket: Ticket, message: Message }
 
@@ -318,10 +381,11 @@ pub struct Session {
     /// QoS 1 and 2 publishes whose `Event.Published` was not taken yet.
     priv open: u64,
     /// Sent and unacknowledged, in the order first sent. At most `options.window`.
-    priv outgoing: Vec<Outgoing>,
+    priv outgoing: Flights,
     /// QoS 2 identifiers of publishes we gave up, that the server may still hold. PUBREL goes out on every
     /// connection until PUBCOMP comes. They count towards the window, as a server counts them.
     priv freeing: Vec<u16>,
+    priv hints: Hints,
     /// Not sent yet, in order. At most `options.max_queue`.
     priv queue: Fifo<Queued>,
     /// QoS 2 identifiers delivered and not released by the server yet (4.3.3). At most 65535.
@@ -395,7 +459,7 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
     let limits = Limits { keep_alive: options.connect.keep_alive }
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
-        outgoing: [], freeing: [], queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
+        outgoing: Flights {}, freeing: [], hints: Hints {}, queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
         last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, names_in: [], names_out: [],
         method: "", talk: [], auth_out: Fifo.new(), logins: 0, salted: [], unsaved: false,
     }
@@ -483,14 +547,29 @@ priv fn Session.new_ticket(mut s: Session) -> Ticket {
 /// `MAX_REQUESTS` together stay far below 65535.
 priv fn Session.new_id(mut s: Session) -> PacketId {
     loop {
+        if s.hints.free_ids == 0 { s.hints.free_ids = s.count_free_ids() }
         let n = s.next_id
         s.next_id = if n == 65535 { 1 } else { n + 1 }
-        if PacketId.check(n) is .Some(id) {
-            let used = s.outgoing.find_index { o => o.id == id }.is_some() || s.freeing.contains(n) || s.requests.find_index { r => r.id == id }.is_some()
-            if !used { return id }
+        if s.hints.free_ids > 0 {
+            s.hints.free_ids = s.hints.free_ids - 1
+            if PacketId.check(n) is .Some(id) { return id }
         }
         continue()
     }
+}
+
+/// How many identifiers from `next_id` on are free, up to the first one in use.
+priv fn Session.count_free_ids(s: Session) -> u64 {
+    let free: u64 = 65535
+    for o in s.outgoing.live() { free = std.num.min(free, steps(s.next_id, o.id)) }
+    for id in s.freeing { free = std.num.min(free, steps(s.next_id, id)) }
+    for r in s.requests { free = std.num.min(free, steps(s.next_id, r.id)) }
+    free
+}
+
+/// How far `to` comes after `from`, where 1 follows 65535.
+priv fn steps(from: u16, to: u16) -> u64 {
+    if to >= from { (to - from).to_u64() } else { 65535 - (from - to).to_u64() }
 }
 
 priv fn publish_packet(o: Outgoing, dup: bool) -> Packet {
@@ -504,18 +583,28 @@ priv fn Session.has_room(s: Session) -> bool {
     s.outgoing.len() + s.freeing.len() < std.num.min(s.options.window.to_u64(), s.limits.in_flight)
 }
 
+/// Sends again what waits for it, as far as the server has room.
+priv fn Session.send_again(mut s: Session) {
+    let flying = s.freeing.len()
+    for o in s.outgoing.live() { if !(o.trip is .Waits) { flying = flying + 1 } }
+    s.hints.resending = false
+    for i in 0..s.outgoing.len() {
+        if !(s.outgoing.live()[i].trip is .Waits) { continue() }
+        if flying >= s.limits.in_flight {
+            s.hints.resending = true
+            return
+        }
+        flying = flying + 1
+        s.outgoing.set_trip(i, .Again)
+        let again = publish_packet(s.outgoing.live()[i], true)
+        s.outbox.push(move again)
+    }
+}
+
 /// Sends again what waits for it, then moves queued publishes into the window, oldest first.
 priv fn Session.fill_window(mut s: Session) {
     if !s.is_online() { return }
-    let flying = s.outgoing.count { o => !(o.trip is .Waits) } + s.freeing.len()
-    for i in 0..s.outgoing.len() {
-        if s.outgoing[i].trip is .Waits && flying < s.limits.in_flight {
-            flying = flying + 1
-            s.outgoing[i].trip = .Again
-            let again = publish_packet(s.outgoing[i], true)
-            s.outbox.push(move again)
-        }
-    }
+    if s.hints.resending { s.send_again() }
     while !s.queue.is_empty() && s.has_room() {
         let .Some(q) = s.queue.pop() else { return }
         let Queued { ticket, message } = move q
@@ -732,7 +821,7 @@ priv fn Session.has_exchanges(s: Session) -> bool { !s.outgoing.is_empty() || !s
 /// Reports every publish in `outgoing` that `gone` picks as `Unknown`, and forgets it.
 priv fn Session.lose(mut s: Session, gone: (Outgoing) -> bool) {
     let kept: Vec<Outgoing> = []
-    for o in move std.mem.take(mut s.outgoing) {
+    for o in move s.outgoing.take() {
         if gone(o) {
             s.unsaved = true
             s.events.push(.Published { ticket: o.ticket, outcome: .Unknown })
@@ -740,7 +829,7 @@ priv fn Session.lose(mut s: Session, gone: (Outgoing) -> bool) {
             kept.push(move o)
         }
     }
-    s.outgoing = move kept
+    s.outgoing = Flights { items: move kept }
 }
 
 /// The transport connection ended, or could not be made. With `clean_session` the session ends with
@@ -836,7 +925,7 @@ priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<P
     } else if s.in_doubt {
         // The session may be a new one that never saw our identifiers: same rule. In case it is the
         // old one after all, PUBREL frees them there.
-        for o in s.outgoing { if o.message.qos == 2 { let n: u16 = o.id; s.freeing.push(n) } }
+        for o in s.outgoing.live() { if o.message.qos == 2 { let n: u16 = o.id; s.freeing.push(n) } }
         s.lose { o => o.message.qos == 2 }
         for h in mut s.incoming { h.stale = true }
     }
@@ -846,40 +935,40 @@ priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<P
         // What this server will not take cannot be sent again, and nobody can say what became of the
         // first copy. PUBREL frees the identifier in case it is known there.
         let limits = s.limits
-        for o in s.outgoing { if o.message.qos == 2 && is_hopeless(limits, o) { let n: u16 = o.id; s.freeing.push(n) } }
+        for o in s.outgoing.live() { if o.message.qos == 2 && is_hopeless(limits, o) { let n: u16 = o.id; s.freeing.push(n) } }
         s.lose { o => is_hopeless(limits, o) }
     }
     for n in s.freeing { if PacketId.check(n) is .Some(id) { s.outbox.push(.PubRel(id)) } }
     // Unfinished publishes go out again with their identifiers, in their first order (4.4, 4.6). With
     // MQTT 5 `fill_window` sends them, as many at a time as the server takes.
     for i in 0..s.outgoing.len() {
-        if v5 && s.outgoing[i].stage is .Sent {
-            s.outgoing[i].trip = .Waits
+        if v5 && s.outgoing.live()[i].stage is .Sent {
+            s.outgoing.set_trip(i, .Waits)
+            s.hints.resending = true
             continue()
         }
-        let again: Packet = match s.outgoing[i].stage {
-            .Sent => publish_packet(s.outgoing[i], true),
-            .Released => .PubRel(s.outgoing[i].id),
+        let again: Packet = match s.outgoing.live()[i].stage {
+            .Sent => publish_packet(s.outgoing.live()[i], true),
+            .Released => .PubRel(s.outgoing.live()[i].id),
         }
         s.outbox.push(move again)
     }
     s.fill_window()
 }
 
-priv fn Session.find(s: Session, id: PacketId) -> Option<u64> { s.outgoing.find_index { o => o.id == id } }
+priv fn Session.find(s: Session, id: PacketId) -> Option<u64> { s.outgoing.live().find_index { o => o.id == id } }
 
 priv fn Session.ended(mut s: Session, at: u64, outcome: Outcome) {
-    let ticket = s.outgoing[at].ticket
-    let id = s.outgoing[at].id
+    let ticket = s.outgoing.live()[at].ticket
     s.unsaved = true
-    s.outgoing.retain { o => o.id != id }
+    s.outgoing.remove(at)
     s.events.push(.Published { ticket, outcome })
     s.fill_window()
 }
 
 /// The server refused the publish at `at`. If it was sent twice, the first copy may have got through.
 priv fn Session.turned_down(mut s: Session, at: u64, reason: Reason) {
-    s.ended(at, if s.outgoing[at].trip is .First { .Refused(reason) } else { .Unknown })
+    s.ended(at, if s.outgoing.live()[at].trip is .First { .Refused(reason) } else { .Unknown })
 }
 
 priv enum Answer { Grants { all: Vec<Grant> }, Dropped, Reasons { all: Vec<Reason> } }
@@ -969,28 +1058,27 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
         .Publish(m) => s.delivered(move m)?,
         .PubAck(id) => {
             let .Some(at) = s.find(id) else { return }
-            if s.outgoing[at].message.qos != 1 { fail ProtocolError.WrongAck { id } }
+            if s.outgoing.live()[at].message.qos != 1 { fail ProtocolError.WrongAck { id } }
             s.ended(at, .Acknowledged)
         },
         // The codec gives none of the next three to a client of MQTT 3.1.1.
         .PubAckFailed { id, reason } => {
             let .Some(at) = s.find(id) else { return }
-            if s.outgoing[at].message.qos != 1 { fail ProtocolError.WrongAck { id } }
+            if s.outgoing.live()[at].message.qos != 1 { fail ProtocolError.WrongAck { id } }
             s.turned_down(at, reason)
         },
         // The exchange ends here, without PUBREL (4.3.3).
         .PubRecFailed { id, reason } => {
             let .Some(at) = s.find(id) else { return }
-            if s.outgoing[at].message.qos != 2 || s.outgoing[at].stage is .Released { fail ProtocolError.WrongAck { id } }
+            if s.outgoing.live()[at].message.qos != 2 || s.outgoing.live()[at].stage is .Released { fail ProtocolError.WrongAck { id } }
             s.turned_down(at, reason)
         },
         .UnsubAckCodes { id, reasons } => s.answered(id, .Reasons(move reasons))?,
         .PubRec(id) => {
             if s.find(id) is .Some(at) {
-                if s.outgoing[at].message.qos != 2 { fail ProtocolError.WrongAck { id } }
+                if s.outgoing.live()[at].message.qos != 2 { fail ProtocolError.WrongAck { id } }
                 s.unsaved = true
-                s.outgoing[at].stage = .Released
-                s.outgoing[at].message.payload = []
+                s.outgoing.release(at)
             }
             // Answered even when unknown, or the server would hold the identifier for good.
             s.outbox.push(.PubRel(id))
@@ -1004,7 +1092,7 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
                 return
             }
             let .Some(at) = s.find(id) else { return }
-            if !(s.outgoing[at].stage is .Released) { fail ProtocolError.WrongAck { id } }
+            if !(s.outgoing.live()[at].stage is .Released) { fail ProtocolError.WrongAck { id } }
             s.ended(at, .Acknowledged)
         },
         .PubRel(id) => {

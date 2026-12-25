@@ -73,6 +73,17 @@ fn report() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyt
 `Client` is linear: a program that forgets to `close` it does not compile. `close` returns the outcome of
 everything still open.
 
+### Many subscriptions
+
+A message does not say which filter it came for. `Routes` tells you, however many there are:
+
+```blood
+let routes = skeyti.Routes.new<Job>()        // Job is an enum of yours
+routes.add("plant/+/temperature", .Record)?
+routes.add("plant/#", .Show)?
+for job in routes.find(message.topic) { ... }
+```
+
 ## Surviving a restart
 
 `skeyti.Store` is where the client keeps its session. By default that is nowhere. Provide a file, and
@@ -305,6 +316,7 @@ Instead of `127.0.0.1:1883` both take a name, as `localhost:1883`, or `ws://127.
 | File | What it does | Needs |
 |---|---|---|
 | `lib.blood`, `packet.blood`, `codec.blood`, `properties.blood`, `codec5.blood`, `decoder.blood` | bytes to packets and back | nothing |
+| `routes.blood` | which of many filters select a topic | nothing |
 | `auth.blood` | SCRAM-SHA-256, and how an exchange begins | `Random`, once, in `Scram.new` |
 | `session.blood`, `saved.blood` | identifiers, QoS, keep-alive, resending; the session as bytes | nothing; takes the time as an argument |
 | `websocket.blood` | MQTT bytes into a WebSocket and out of it | `Random`, once, in `WebSocket.new` |
@@ -319,6 +331,7 @@ session code against a reference broker, crashes of the client included. The dec
 ```sh
 just setup     # install Blood 0.0.22
 just ci        # check and test
+just bench     # what the pure layers cost for each message
 just docs      # does what the tutorials say; needs mosquitto, its clients, openssl 3 and python3
 just interop   # against a local Mosquitto on 127.0.0.1; needs mosquitto, its clients and python3
 just interop-mochi   # against a mochi-mqtt broker that it builds; needs go and python3

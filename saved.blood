@@ -63,7 +63,7 @@ pub fn Session.save(s: Session) -> Vec<u8> {
     out.push_u64_be(s.next_ticket)
     out.push_u16_be(s.next_id)
     out.push_u32_be(s.outgoing.len().to_u32())
-    for o in s.outgoing {
+    for o in s.outgoing.live() {
         out.push_u64_be(o.ticket.n)
         out.push_u16_be(o.id)
         put_bool(mut out, o.stage is .Released)
@@ -146,7 +146,7 @@ priv fn read_lists(mut s: Session, mut r: std.bytes.Reader, form: u8) fails { De
         let id = get_id(mut r)?
         let released = get_bool(mut r)?
         let message = get_message(mut r, form)?
-        let used = s.outgoing.find_index { o => o.id == id }.is_some()
+        let used = s.outgoing.live().find_index { o => o.id == id }.is_some()
         if used || (released && message.qos != 2) { fail DecodeError.BadLength }
         s.outgoing.push(Outgoing { ticket, id, stage: if released { .Released } else { .Sent }, message })
     }
@@ -185,7 +185,7 @@ priv fn read_lists(mut s: Session, mut r: std.bytes.Reader, form: u8) fails { De
         if freeing > 1024 { fail DecodeError.BadLength }
         for _ in 0..freeing {
             let id: u16 = get_id(mut r)?
-            let used = s.freeing.contains(id) || s.outgoing.find_index { o => { let n: u16 = o.id; n == id } }.is_some()
+            let used = s.freeing.contains(id) || s.outgoing.live().find_index { o => { let n: u16 = o.id; n == id } }.is_some()
             if used { fail DecodeError.BadLength }
             s.freeing.push(id)
         }
@@ -221,7 +221,7 @@ pub fn Session.restore(move options: Options, saved: Vec<u8>) -> Session fails {
     } catch { _ => fail RestoreError.Damaged }
     if !same { fail RestoreError.OtherClient }
     if s.options.connect.version is .V311 {
-        let needs = s.outgoing.find_index { o => !o.message.properties.is_empty() }.is_some()
+        let needs = s.outgoing.live().find_index { o => !o.message.properties.is_empty() }.is_some()
         for i in 0..s.queue.items.len() { if s.queue.items.get(i) is .Some(q) && !q.message.properties.is_empty() { needs = true } }
         if needs { fail RestoreError.NeedsMqtt5 }
     }

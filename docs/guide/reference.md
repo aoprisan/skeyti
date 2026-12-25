@@ -85,6 +85,20 @@ Times are in nanoseconds; `skeyti.SECOND` is one second.
 | `RequestLost { ticket }` | The connection ended before the answer to a subscribe or unsubscribe |
 | `Challenged { data }`, `Reauthenticated { data }` | MQTT 5: enhanced authentication |
 
+## `Routes`
+
+Tells which of your subscriptions a message came for. `T` is a type of your own.
+
+| | |
+|---|---|
+| `Routes.new<T>()` | |
+| `add(filter, value)` | Fails if it is not a filter |
+| `find(topic)` | The values of all filters that select the topic, in the order added |
+| `remove(filter)` | Says how many went |
+| `matches(filter, topic)` | For a single filter, without `Routes` |
+
+It does not subscribe: call `client.subscribe` as well.
+
 ## `Outcome`
 
 | | The broker has it? | |

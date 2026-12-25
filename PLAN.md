@@ -22,5 +22,7 @@ Milestones 1 to 6 are done. Of 7, the README and the examples are done; the tag 
 17. **Host names.** Done, waits for a review: `place.blood`, ADR 0015.
 18. **TLS, experimental.** Done, waits for a review: `tls.blood`, ADR 0016, `just interop-tls`. With it a correction of
     milestone 4: PUBREL for a given-up publish is repeated until it is answered (ADR 0004).
+19. **Many filters, many messages.** Done, waits for a review: `Routes` (ADR 0017), and a window whose size does not
+    matter for the speed (ADR 0018). `just bench` measures the pure layers.
 
 Out of scope: a broker.
