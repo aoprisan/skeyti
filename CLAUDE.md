@@ -4,7 +4,7 @@ An MQTT 3.1.1 and MQTT 5 client for Blood.
 
 ## Toolchain
 
-- Blood is pinned to 0.0.22 in `workspace.blood` (the examples are a second package). It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
+- Blood is pinned to 0.0.23 in `workspace.blood` (the examples are a second package). It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`).
 - No FFI and no `unsafe`.
@@ -43,7 +43,7 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - Never log payloads, passwords or authentication data (`Secret`).
 - Work from the OASIS specification and cite section numbers in tests. Do not copy code from another client.
 
-## Compiler and platform notes (0.0.22)
+## Compiler and platform notes (0.0.23)
 
 - `std.sim.NetEnv` simulates the network, with faults, for the connection tests.
 - Blood's own TLS and cryptography are unaudited. The README must say so before it mentions TLS.
@@ -57,7 +57,10 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - A trailing closure in an `if` condition needs parentheses: `if (v.find_index { x => x == 1 }).is_some() { ... }`.
 - A closure cannot be stored in a variable, only passed as an argument. Write a named function and call it from the closure.
 
-## Compiler findings (0.0.22)
+## Compiler findings (0.0.23)
+
+Those about types, `Option` and field defaults were retried on 0.0.23 and still hold. The ones about private methods
+and capabilities were not. The one about `errdefer` does not show with a plain `Channel`, on 0.0.22 or 0.0.23.
 
 - `@derive` is refused on a refined `type`, and `Show` is not taken over from the base type:
   `@derive(Show) pub type Small = u8 where self <= 2`. Write the `impl` by hand, as `packet.blood` does.

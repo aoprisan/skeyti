@@ -24,5 +24,6 @@ Milestones 1 to 6 are done. Of 7, the README and the examples are done; the tag 
     milestone 4: PUBREL for a given-up publish is repeated until it is answered (ADR 0004).
 19. **Many filters, many messages.** Done, waits for a review: `Routes` (ADR 0017), and a window whose size does not
     matter for the speed (ADR 0018). `just bench` measures the pure layers.
+20. **Blood 0.0.23.** Done. It repairs loops that 0.0.22 compiled wrongly. No code had to change.
 
 Out of scope: a broker.

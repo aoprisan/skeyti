@@ -15,7 +15,7 @@ any one level, and `#` at the end for everything below.
 ## What you need
 
 - Linux or macOS. skeyti was tested on Linux.
-- Blood 0.0.22. With [just](https://just.systems) and a clone of skeyti, `just setup` installs it. Then put `~/.blood/bin` on your `PATH`.
+- Blood 0.0.23. With [just](https://just.systems) and a clone of skeyti, `just setup` installs it. Then put `~/.blood/bin` on your `PATH`.
 - [Mosquitto](https://mosquitto.org), the broker, with its command line clients: `apt install mosquitto mosquitto-clients` or
   `brew install mosquitto`.
 
@@ -48,7 +48,7 @@ Package {
     entry: "greenhouse.main"
     deps: [Dep {
         name: "skeyti",
-        source: .Git { url: "https://github.com/aoprisan/skeyti", rev: "1825ae20aa3394e2a84ffcf8c52ea2336c42a7d7" },
+        source: .Git { url: "https://github.com/aoprisan/skeyti", rev: "6bb4087bd3ee395d4084d0a91863d066475ab024" },
         caps: [.Net, .Clock, .Random, .Fs],
     }]
     grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }]

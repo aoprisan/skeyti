@@ -329,7 +329,7 @@ Instead of `127.0.0.1:1883` both take a name, as `localhost:1883`, or `ws://127.
 session code against a reference broker, crashes of the client included. The decisions are in `docs/adr`.
 
 ```sh
-just setup     # install Blood 0.0.22
+just setup     # install Blood 0.0.23
 just ci        # check and test
 just bench     # what the pure layers cost for each message
 just docs      # does what the tutorials say; needs mosquitto, its clients, openssl 3 and python3
