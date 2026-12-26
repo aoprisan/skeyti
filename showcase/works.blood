@@ -123,7 +123,7 @@ pub fn run(readings: std.sync.Channel<kvisl.Stamped<Reading>>, outbox: std.sync.
         let mean = fork { averages(one, mailbox) }
         let quiet = fork { silences(two, mailbox) }
         let heart = fork {
-            let ticks = kvisl.every(WINDOW * NS_PER_MS, Nanoseconds {})
+            let ticks = kvisl.every_in(NS_PER_MS, WINDOW, Nanoseconds {})
             while ticks.next() is .Some(_) { let _ = mailbox.send(.Tick) }
         }
         let source = kvisl.from_channel(readings)

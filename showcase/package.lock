@@ -4,15 +4,15 @@ Lock {
       name: "kvisl"
       url: "https://github.com/aoprisan/kvisl"
       version: "0.1.0"
-      commit: "8e546ec45d381d6caf75d2303454902b6be98064"
-      hash: "blake3:d2345e55ac5437cf9886c452cabf6184d1b83bf5e5620d32ab3c22057ec1b2c4"
+      commit: "93e021c572aba83a16b1d21d98971fce7734a794"
+      hash: "blake3:a536747d29f4a44ca266309c88aef21d190a39485333ab20aa09a4413a37cf58"
     }
     LockedDep {
       name: "leikari"
       url: "https://github.com/aoprisan/leikari"
       version: "0.1.0"
-      commit: "bc4e236478f74bceb5a5e7af6fe2e420af285244"
-      hash: "blake3:182491a07da9f7976a8c7be9ca9b548412aee75e7b1e562a4e7143ef7e39c7ba"
+      commit: "dd26a23960ad8090f9eee605f00c2b42e0973347"
+      hash: "blake3:2919e2575ed0c406bc8d86b6fc2bca70302550fb52b482c2f7800853f566cca0"
       deps: ["sponn"]
       caps: [.Clock, .Random, .Scheduler]
     }
@@ -27,11 +27,10 @@ Lock {
     }
     LockedDep {
       name: "sponn"
-      url: "https://github.com/aoprisan/spoon.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "f6da102e2f7875f51ab60230778fd77af0f13051"
-      hash: "blake3:7616c4094d57eb6b70f3f31ec2ebf21694cacd4c29d227fbd292dbf2d7e50bee"
+      url: "https://github.com/aoprisan/sponn.git"
+      version: "0.1.1"
+      commit: "5f376137f050b277d994ab75f8b8cde57bcb06c0"
+      hash: "blake3:33dff4c45d7e4e488184fb68b6766acbd7de58bc73e1307c7c5b0e8038931215"
     }
     LockedDep {
       name: "tls"
