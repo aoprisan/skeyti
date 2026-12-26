@@ -8,7 +8,7 @@ All milestones are done.
 4. **Model.** Done: `model_tests.blood` drives the real session. It found the problem in ADR 0004.
 5. **Connection.** Done: `client.blood`, ADR 0005, on the simulated network.
 6. **Interop.** Done: `just interop`, against Mosquitto on 127.0.0.1 only. Ask before contacting any public broker.
-7. **Release.** Done: `v0.1.0`, under the MIT licence.
+7. **Release.** Done: `v0.1.0`, under the MIT licence, then `v0.2.0` with 24 to 26.
 
 8. **Session on disk.** Done: `saved.blood`, `store.blood`, ADR 0006.
 9. **WebSocket transport.** Done: `websocket.blood`, ADR 0007.

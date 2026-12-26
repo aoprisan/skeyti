@@ -93,7 +93,7 @@ no connection: Network { Connection refused }
 entry 4, unfinished 2
 ```
 
-The diary keeps writing. Entries wait in the queue, by default up to 1000; after that `publish` fails with
+The diary keeps writing. Entries wait in the queue, by default up to 1000 and 16 MiB; after that `publish` fails with
 `QueueFull`, so that a long night offline cannot fill your memory.
 
 ## Crash the program
@@ -142,7 +142,7 @@ the broker published it, maybe not. **skeyti tells you so instead of guessing.**
 
 ## When not to use a file
 
-Every change is written to disk and synced, the whole session each time. For readings every second that are soon out of date, use QoS 0 and
+Every change is written to disk and synced. For readings every second that are soon out of date, use QoS 0 and
 no store. The file holds your payloads unencrypted, readable only by you.
 
 One file belongs to one `client_id` and one broker. If you delete it, delete the session at the broker as well: connect once

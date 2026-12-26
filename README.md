@@ -10,7 +10,7 @@ The name: Icelandic for "message" or "telegram".
 
 ## Status
 
-Version 0.1, for Blood 0.0.23 only. Within the limits below it is meant to be complete and to stay up, and this is what is checked:
+Version 0.2, for Blood 0.0.23 only. Within the limits below it is meant to be complete and to stay up, and this is what is checked:
 
 - **On every push:** all tests in dev and release, also with the address and thread sanitizers; the tutorials, Mosquitto with cut
   connections and killed clients, TLS, SCRAM, and Sparkplug against another implementation.
@@ -177,7 +177,7 @@ Every program that depends on skeyti has to grant what the TLS package names, us
 
 ```blood
 caps: [.Net, .Clock, .Random, .Fs],
-deps: [Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", tag: "v0.1.0" }, caps: [.Net, .Clock, .Random, .Fs] }],
+deps: [Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", tag: "v0.2.0" }, caps: [.Net, .Clock, .Random, .Fs] }],
 grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }],
 ```
 

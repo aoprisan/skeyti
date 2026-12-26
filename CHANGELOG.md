@@ -2,7 +2,9 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0 a minor version may break something; it says so here.
 
-## Not released yet
+## 0.2.0 (2026-12-26)
+
+For Blood 0.0.23, as before. The three things marked **Breaking** are found by the compiler.
 
 - `Options.confirm` and `Client.confirm`: a message is acknowledged when the program is done with it, not when it is read. **Breaking:** `Event.Received`
   has a new field, `receipt`. A pattern without `..` has to name it.

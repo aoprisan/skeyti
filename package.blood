@@ -1,6 +1,6 @@
 Package {
     name: "skeyti"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Net, .Clock, .Random, .Fs]
     test_deps: [Dep { name: "verify", source: .Blood }]
     deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
