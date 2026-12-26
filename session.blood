@@ -373,8 +373,9 @@ impl Eq for Hints { fn eq(_a: Self, _b: Self) -> bool { true } }
 impl Hash for Hints { fn hash(_h: Self) -> u64 { 0 } }
 
 @derive(Eq, Hash)
-/// `size` is what it adds to `queued_bytes`. `since` is when its `MessageExpiry` was last brought up to date.
-priv struct Queued { ticket: Ticket, message: Message, size: u64, since: Option<u64> }
+/// `size` is what it adds to `queued_bytes`. `due` is when its `MessageExpiry` is over, in the time of `uptime`:
+/// the property itself is only brought up to date when the message leaves. `None` until `age` has seen it.
+priv struct Queued { ticket: Ticket, message: Message, size: u64, due: Option<u64> }
 
 priv fn expires(m: Message) -> bool { m.properties.find_index { p => p is .MessageExpiry(_) }.is_some() }
 
@@ -393,6 +394,11 @@ priv struct Held { id: PacketId, stale: bool }
 /// connection, `done` when the program confirmed it.
 @derive(Copy, Eq, Hash)
 priv struct Unconfirmed { receipt: Receipt, id: PacketId, qos: Qos, here: bool, done: bool }
+
+/// What the last save has. A publish with a ticket below `tickets` is in it, and so are the oldest `events`
+/// of those to be kept. `gone` and `taken` are the ones of them that left the queue, or were taken, since.
+@derive(Eq, Hash)
+priv struct Base { valid: bool = false, tickets: u64 = 0, gone: Vec<u64> = [], events: u64 = 0, taken: u64 = 0, uptime: u64 = 0 }
 
 @derive(Eq, Hash)
 pub struct Session {
@@ -413,7 +419,9 @@ pub struct Session {
     priv queued_bytes: u64,
     /// How many of them have a `MessageExpiry`, when `age` last went through them, and whether one came since.
     priv expiring: u64,
-    priv aged: u64,
+    priv aged: Option<u64>,
+    /// Nanoseconds that `age` has counted.
+    priv uptime: u64,
     priv fresh: bool,
     /// QoS 2 identifiers delivered and not released by the server yet (4.3.3). At most 65535.
     priv incoming: Vec<Held>,
@@ -447,6 +455,8 @@ pub struct Session {
     priv salted: Vec<Salted>,
     /// Something `save` writes has changed since `mark_saved`.
     priv unsaved: bool,
+    /// What the last save has, so that `changes` can leave it out.
+    priv base: Base,
 }
 
 /// The property `id` of a packet we would send that this client cannot live up to, if there is one.
@@ -490,9 +500,9 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
     let limits = Limits { keep_alive: options.connect.keep_alive }
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
-        outgoing: Flights {}, freeing: [], hints: Hints {}, queue: Fifo.new(), queued_bytes: 0, expiring: 0, aged: 0, fresh: false, incoming: [], unconfirmed: [], next_receipt: 1, requests: [], outbox: Fifo.new(), events: Fifo.new(),
+        outgoing: Flights {}, freeing: [], hints: Hints {}, queue: Fifo.new(), queued_bytes: 0, expiring: 0, aged: .None, uptime: 0, fresh: false, incoming: [], unconfirmed: [], next_receipt: 1, requests: [], outbox: Fifo.new(), events: Fifo.new(),
         last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, names_in: [], names_out: [],
-        method: "", talk: [], auth_out: Fifo.new(), logins: 0, salted: [], unsaved: false,
+        method: "", talk: [], auth_out: Fifo.new(), logins: 0, salted: [], unsaved: false, base: Base {},
     }
 }
 
@@ -518,7 +528,13 @@ priv fn Session.is_held(s: Session) -> bool { s.is_online() && !s.talk.is_empty(
 pub fn Session.needs_save(s: Session) -> bool { s.unsaved }
 
 /// The bytes `save` gave are safe, and nothing was called in between.
-pub fn Session.mark_saved(mut s: Session) { s.unsaved = false }
+pub fn Session.mark_saved(mut s: Session) {
+    s.unsaved = false
+    s.start_clocks()
+    let kept: u64 = 0
+    for i in 0..s.events.items.len() { if s.events.items.get(i) is .Some(e) && is_kept(e) { kept = kept + 1 } }
+    s.base = Base { valid: true, tickets: s.next_ticket, events: kept, uptime: s.uptime }
+}
 
 /// The next packet to write. `now` counts as the moment it is sent.
 pub fn Session.take_packet(mut s: Session, now: u64) -> Option<Packet> {
@@ -562,6 +578,7 @@ pub fn Session.take_event(mut s: Session) -> Option<Event> {
     // A QoS 2 message is struck off at once. The rest may be told twice after a crash, so one save
     // when the last event is gone will do.
     if e is .Some(x) && is_kept(x) {
+        if s.base.events > 0 { s.base.events = s.base.events - 1; s.base.taken = s.base.taken + 1 }
         let exact = x is .Received { message, .. } && message.qos == 2
         if exact || s.events.is_empty() { s.unsaved = true }
     }
@@ -671,54 +688,102 @@ priv fn Session.send_again(mut s: Session) {
 }
 
 /// A free function, as `saved.blood` needs it too.
-priv fn put_in_queue(mut s: Session, ticket: Ticket, move message: Message) {
+priv fn put_in_queue(mut s: Session, ticket: Ticket, move message: Message, due: Option<u64>) {
     let size = sized(s.options.connect.version, message)
     s.queued_bytes = s.queued_bytes + size
-    if expires(message) { s.expiring = s.expiring + 1; s.fresh = true }
-    s.queue.push(Queued { ticket, message: move message, size, since: .None })
+    if expires(message) { s.expiring = s.expiring + 1; s.fresh = s.fresh || due.is_none() }
+    s.queue.push(Queued { ticket, message: move message, size, due })
 }
 
 priv fn Session.next_in_queue(mut s: Session) -> Option<Queued> {
-    let q = s.queue.pop()
-    if q is .Some(x) {
-        s.queued_bytes = s.queued_bytes - x.size
-        if expires(x.message) { s.expiring = s.expiring - 1 }
+    match move s.queue.pop() {
+        .None => .None,
+        .Some(q) => {
+            s.leaves_queue(q)
+            if q.due is .Some(due) { set_expiry(mut q.message, seconds_left(due, s.uptime)) }
+            .Some(move q)
+        },
     }
-    q
 }
 
-/// Takes the time that queued messages have waited off their `MessageExpiry`, and ends those that have none
-/// left. Counts whole seconds from the first call after `publish`. Looks once a second, `at_once`, or when
-/// there is a new one.
-fn Session.age(mut s: Session, now: u64, at_once: bool) {
-    if s.expiring == 0 || now < s.aged || (!at_once && !s.fresh && now - s.aged < SECOND) { return }
-    s.aged = now
-    s.fresh = false
-    let n = s.queue.len()
-    for _ in 0..n {
-        let .Some(q) = s.next_in_queue() else { return }
-        let over = false
-        if q.since is .Some(then) && now >= then {
-            let waited = (now - then) / SECOND
-            for p in mut q.message.properties {
-                if p is .MessageExpiry(left) {
-                    if waited >= left.to_u64() { over = true } else { p = .MessageExpiry(left - waited.to_u32()) }
-                }
-            }
-            q.since = .Some(then + waited * SECOND)
-        } else {
-            q.since = .Some(now)
-        }
-        if over {
-            s.unsaved = true
-            s.events.push(.Published { ticket: q.ticket, outcome: .Expired })
-            continue()
-        }
-        s.queued_bytes = s.queued_bytes + q.size
-        if expires(q.message) { s.expiring = s.expiring + 1 }
-        s.queue.push(move q)
-    }
+priv fn Session.leaves_queue(mut s: Session, q: Queued) {
+    s.queued_bytes = s.queued_bytes - q.size
+    if expires(q.message) { s.expiring = s.expiring - 1 }
+    if q.ticket.n < s.base.tickets { s.base.gone.push(q.ticket.n) }
 }
+
+/// Never 0, which would mean something else: a part of a second counts as a whole one.
+priv fn seconds_left(due: u64, uptime: u64) -> u32 {
+    if due <= uptime { return 1 }
+    std.num.min((due - uptime - 1) / SECOND + 1, 4294967295).to_u32()
+}
+
+priv fn expiry_of(m: Message) -> Option<u32> {
+    for p in m.properties { if p is .MessageExpiry(n) { return .Some(n) } }
+    .None
+}
+
+priv fn set_expiry(mut m: Message, seconds: u32) {
+    for p in mut m.properties { if p is .MessageExpiry(_) { p = .MessageExpiry(seconds) } }
+}
+
+/// When a message with `m`'s expiry is over that starts to wait at `uptime`.
+priv fn due_of(m: Message, uptime: u64) -> Option<u64> {
+    if expiry_of(m) is .Some(n) { .Some(uptime + n.to_u64() * SECOND) } else { .None }
+}
+
+/// For each message that came to the queue since the last time, waiting begins now.
+priv fn Session.start_clocks(mut s: Session) {
+    if !s.fresh { return }
+    s.fresh = false
+    let waiting: Fifo<Queued> = Fifo.new()
+    loop {
+        match move s.queue.pop() {
+            .None => break,
+            .Some(q) => {
+                if q.due.is_none() { q.due = due_of(q.message, s.uptime) }
+                waiting.push(move q)
+            },
+        }
+        continue()
+    }
+    s.queue = move waiting
+}
+
+/// Ends the queued messages whose `MessageExpiry` is over. Their time begins with the first call after
+/// `publish`. Looks once a second, `at_once`, or when there is a new one.
+fn Session.age(mut s: Session, now: u64, at_once: bool) {
+    let .Some(last) = s.aged else {
+        s.aged = .Some(now)
+        s.start_clocks()
+        return
+    }
+    if now < last { s.aged = .Some(now); return }
+    if s.expiring == 0 || (!at_once && !s.fresh && now - last < SECOND) { return }
+    s.aged = .Some(now)
+    s.uptime = s.uptime + (now - last)
+    s.start_clocks()
+    let over = false
+    for i in 0..s.queue.len() { if s.queue.items.get(i) is .Some(q) && is_over(q, s.uptime) { over = true; break } }
+    if !over { return }
+    let waiting: Fifo<Queued> = Fifo.new()
+    loop {
+        match move s.queue.pop() {
+            .None => break,
+            .Some(q) => if is_over(q, s.uptime) {
+                s.leaves_queue(q)
+                s.unsaved = true
+                s.events.push(.Published { ticket: q.ticket, outcome: .Expired })
+            } else {
+                waiting.push(move q)
+            },
+        }
+        continue()
+    }
+    s.queue = move waiting
+}
+
+priv fn is_over(q: Queued, uptime: u64) -> bool { q.due is .Some(due) && due <= uptime }
 
 /// Sends again what waits for it, then moves queued publishes into the window, oldest first.
 priv fn Session.fill_window(mut s: Session) {
@@ -761,7 +826,7 @@ pub fn Session.publish(mut s: Session, m: Message) -> Ticket fails { PublishErro
     let ticket = s.new_ticket()
     s.open = s.open + 1
     s.unsaved = true
-    put_in_queue(mut s, ticket, m.clone())
+    put_in_queue(mut s, ticket, m.clone(), .None)
     s.fill_window()
     ticket
 }

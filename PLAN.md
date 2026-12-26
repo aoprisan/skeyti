@@ -30,5 +30,6 @@ All milestones are done.
 23. **Fit for daily use.** Done: sanitizers and all but one of the interop runs in CI, `just deep` every night with new input, changelog and security policy.
 24. **Long offline.** Done: a queue bounded in bytes, and messages that get too old, `queue_tests.blood`, ADR 0021.
 25. **Confirming.** Done: messages acknowledged when the program is done with them, `confirm_tests.blood`, ADR 0022.
+26. **A session file that grows by changes.** Done: `journal.blood`, `Store.append`, `journal_tests.blood`, ADR 0023.
 
 Out of scope: a broker.

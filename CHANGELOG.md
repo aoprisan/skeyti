@@ -9,6 +9,7 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0 a minor ve
 - `max_queue_bytes` bounds the queue in bytes as well, at 16 MiB. A program that queued more than that has to raise it.
 - MQTT 5: the time in the queue counts towards a `MessageExpiry`, and a publish that got too old ends as `Outcome.Expired`. **Breaking:** a `match` on
   `Outcome` without `_` needs an arm for it.
+- A `FileStore` adds what changed to its file instead of writing all of it each time. **Breaking:** a `Store` of your own needs `append`.
 - The session file has a new form. Older files are read; 0.1.0 refuses new ones.
 
 ## 0.1.0 (2026-12-26)

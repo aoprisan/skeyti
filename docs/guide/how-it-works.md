@@ -175,4 +175,5 @@ sequenceDiagram
 Confirm in any order you like, but do not forget one: the broker stops sending when too many are open (20 with Mosquitto).
 [ADR 0022](../adr/0022-confirming.md) says what happens to a receipt when the connection goes.
 
-This costs one synced write of the whole session for each step. [ADR 0006](../adr/0006-session-on-disk.md) has the details.
+This costs one synced write for each step. It adds what changed to the end of the file, and now and then the file is written anew.
+[ADR 0006](../adr/0006-session-on-disk.md) and [ADR 0023](../adr/0023-session-journal.md) have the details.

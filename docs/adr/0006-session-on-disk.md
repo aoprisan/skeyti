@@ -18,7 +18,7 @@ skeyti to grant `.Fs`, because it checks a fetched package where the layer is de
 **The whole state every time, not a journal.** `std.sys.Fs.write` replaces a file atomically and syncs
 it, so a save is there or not, and nothing has to be replayed or compacted. The price is that every save
 writes everything unfinished, including the queue: with many large queued messages that is a lot of
-writing. A journal could come later behind the same `Store`.
+writing. Since ADR 0023 most saves only add what changed.
 
 **A CONNECT without an answer** is saved as a doubt before it goes out, so ADR 0004 holds across a
 restart.

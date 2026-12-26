@@ -1,0 +1,199 @@
+/// What changed in a session since it was saved, as bytes to add to the saved ones (ADR 0023).
+///
+/// The body of a record: in doubt, next ticket, next identifier, nanoseconds gone by, tickets that left the
+/// queue, publishes new in it, all publishes in flight, all QoS 2 identifiers held, how many events were
+/// taken, the new events, and all identifiers to be freed. A list is a u32 count and its items, as in
+/// `saved.blood`. A publish that is saved already is there with its ticket only.
+namespace skeyti
+
+/// Larger changes are not worth a record.
+priv const MAX_RECORD: u64 = 1073741824
+
+/// The bytes to add to what was last saved, so that `restore` gives this session. `None` when all has to be
+/// saved with `save`: the first time, after `restore` too, and when the changes are very large. Call
+/// `mark_saved` once they are safe. If adding them failed, a part may be there: then save all.
+pub fn Session.changes(s: Session) -> Option<Vec<u8>> {
+    if !s.base.valid { return .None }
+    let body: Vec<u8> = []
+    put_bool(mut body, is_doubtful(s))
+    body.push_u64_be(s.next_ticket)
+    body.push_u16_be(s.next_id)
+    body.push_u64_be(s.uptime - s.base.uptime)
+    // Expired ones leave from the middle, so they are not in order yet.
+    let gone = s.base.gone.clone()
+    gone.sort()
+    body.push_u32_be(gone.len().to_u32())
+    for n in gone { body.push_u64_be(n) }
+    // Tickets go up, so the new ones are at the end.
+    let from = s.queue.items.len()
+    while from > 0 {
+        if s.queue.items.get(from - 1) is .Some(q) && q.ticket.n < s.base.tickets { break }
+        from = from - 1
+    }
+    body.push_u32_be((s.queue.items.len() - from).to_u32())
+    for i in from..s.queue.items.len() {
+        let .Some(q) = s.queue.items.get(i) else { break }
+        body.push_u64_be(q.ticket.n)
+        put_message(mut body, q.message, .None)
+        // Exact, where the property counts whole seconds. 0 without one.
+        let due = q.due ?? (due_of(q.message, s.uptime) ?? 0)
+        body.push_u64_be(if due > s.uptime { due - s.uptime } else { 0 })
+    }
+    body.push_u32_be(s.outgoing.len().to_u32())
+    for o in s.outgoing.live() {
+        body.push_u64_be(o.ticket.n)
+        body.push_u16_be(o.id)
+        put_bool(mut body, o.stage is .Released)
+        if o.ticket.n >= s.base.tickets {
+            body.push(0)
+            put_message(mut body, o.message, .None)
+        } else if expiry_of(o.message) is .Some(left) {
+            // It may have waited in the queue since.
+            body.push(2)
+            body.push_u32_be(left)
+        } else {
+            body.push(1)
+        }
+    }
+    put_held(mut body, s)
+    body.push_u32_be(s.base.taken.to_u32())
+    put_events(mut body, s, s.base.events)
+    put_freeing(mut body, s)
+    if body.len() > MAX_RECORD { return .None }
+    let out: Vec<u8> = []
+    let n = body.len().to_u32()
+    out.push_u32_be(n)
+    out.push_u32_be(4294967295 - n)
+    out.push_bytes(body)
+    let sum = std.hash.crc32(out)
+    out.push_u32_be(sum)
+    .Some(out)
+}
+
+/// Where the whole record that starts at `at` ends, and `None` if there is none.
+priv fn record_end(all: [u8], at: u64) -> Option<u64> {
+    let .Some(end) = claimed_end(all, at) else { return .None }
+    if end > all.len() { return .None }
+    let r = std.bytes.Reader.new(all[end - 4..end])
+    if r.u32_be() == .Some(std.hash.crc32(all[at..end - 4])) { .Some(end) } else { .None }
+}
+
+/// Where a record that starts at `at` ends by its length, if that agrees with itself.
+priv fn claimed_end(all: [u8], at: u64) -> Option<u64> {
+    if all.len() - at < 8 { return .None }
+    let r = std.bytes.Reader.new(all[at..at + 8])
+    let n = (r.u32_be() ?? 0).to_u64()
+    let other = (r.u32_be() ?? 0).to_u64()
+    if n + other == 4294967295 { .Some(at + 8 + n + 4) } else { .None }
+}
+
+/// Applies the records in `all` from `at` on. Each is added in one go and is safe before the next, so only the
+/// last can be there in part. Nothing was said to the server that depends on it.
+priv fn read_records(mut s: Session, all: [u8], at: u64) fails { DecodeError } {
+    let pos = at
+    while pos < all.len() {
+        let .Some(end) = record_end(all, pos) else {
+            if is_last(all, pos) { return }
+            fail DecodeError.BadLength
+        }
+        let r = std.bytes.Reader.new(all[pos + 8..end - 4])
+        apply(mut s, mut r)?
+        if !r.is_empty() { fail DecodeError.TrailingBytes }
+        pos = end
+    }
+}
+
+/// Whether what is broken at `at` can be the one record that was being added.
+priv fn is_last(all: [u8], at: u64) -> bool {
+    if claimed_end(all, at) is .Some(end) { return end >= all.len() }
+    // Not even its length got there, though later parts may have. A whole record after it says that this is
+    // damage of another kind.
+    for i in at + 1..all.len() { if record_end(all, i).is_some() { return false } }
+    true
+}
+
+priv fn get_u64(mut r: std.bytes.Reader) -> u64 fails { DecodeError } {
+    let .Some(n) = r.u64_be() else { fail DecodeError.Truncated }
+    n
+}
+
+priv fn apply(mut s: Session, mut r: std.bytes.Reader) fails { DecodeError } {
+    s.in_doubt = get_bool(mut r)?
+    let known = s.next_ticket
+    let next = get_u64(mut r)?
+    if next < known { fail DecodeError.BadLength }
+    s.next_ticket = next
+    let next_id: u16 = get_id(mut r)?
+    s.next_id = next_id
+    let passed = get_u64(mut r)?
+    if passed > 18446744073709551615 / 2 - s.uptime { fail DecodeError.BadLength }
+    // What left the queue. Some of it may be in flight now.
+    let left: Vec<Outgoing> = s.outgoing.take()
+    let gone = get_u32(mut r)?
+    let tickets: Vec<u64> = []
+    for _ in 0..gone { tickets.push(get_u64(mut r)?) }
+    take_out(mut s, mut left, tickets)?
+    s.uptime = s.uptime + passed
+    let fresh = get_u32(mut r)?
+    let last = known
+    for _ in 0..fresh {
+        let ticket = get_ticket(mut r, next)?
+        if ticket.n < last { fail DecodeError.BadLength }
+        last = ticket.n + 1
+        let message = get_message(mut r, SAVED_VERSION)?
+        let time = get_u64(mut r)?
+        if time > 18446744073709551615 / 4 { fail DecodeError.BadLength }
+        let due: Option<u64> = if expires(message) { .Some(s.uptime + time) } else { .None }
+        put_in_queue(mut s, ticket, move message, due)
+    }
+    let flying = get_u32(mut r)?
+    if flying > 1024 { fail DecodeError.BadLength }
+    for _ in 0..flying {
+        let ticket = get_ticket(mut r, next)?
+        let id = get_id(mut r)?
+        let released = get_bool(mut r)?
+        let how = get_u8(mut r)?
+        let message = if how == 0 {
+            if ticket.n < known { fail DecodeError.BadLength }
+            get_message(mut r, SAVED_VERSION)?
+        } else {
+            let .Some(at) = left.find_index { o => o.ticket == ticket } else { fail DecodeError.BadLength }
+            let m = std.mem.replace(mut left[at], Outgoing { ticket: Ticket { n: 0 }, id, stage: .Sent, message: Message { topic: "", payload: [] } })
+            if how == 2 { set_expiry(mut m.message, get_u32(mut r)?) } else if how != 1 { fail DecodeError.BadLength }
+            m.message
+        }
+        if released { message.payload = [] }
+        let used = s.outgoing.live().find_index { o => o.id == id }.is_some()
+        if used || (released && message.qos != 2) { fail DecodeError.BadLength }
+        s.outgoing.push(Outgoing { ticket, id, stage: if released { .Released } else { .Sent }, message })
+    }
+    s.incoming.clear()
+    read_held(mut s, mut r)?
+    let taken = get_u32(mut r)?
+    for _ in 0..taken { if s.events.items.pop_front().is_none() { fail DecodeError.BadLength } }
+    read_events(mut s, mut r, SAVED_VERSION)?
+    s.freeing.clear()
+    read_freeing(mut s, mut r)?
+}
+
+/// Moves the queued publishes with these tickets to `left`. They are in the order of the queue.
+priv fn take_out(mut s: Session, mut left: Vec<Outgoing>, tickets: Vec<u64>) fails { DecodeError } {
+    let at: u64 = 0
+    let n = s.queue.items.len()
+    let turned: u64 = 0
+    while at < tickets.len() {
+        // All looked at: that ticket is not there.
+        if turned == n { fail DecodeError.BadLength }
+        let .Some(q) = s.queue.items.pop_front() else { fail DecodeError.BadLength }
+        turned = turned + 1
+        if q.ticket.n != tickets[at] { s.queue.items.push_back(move q); continue() }
+        s.queued_bytes = s.queued_bytes - q.size
+        if expires(q.message) { s.expiring = s.expiring - 1 }
+        // The identifier is a stand-in: only the message counts.
+        left.push(Outgoing { ticket: q.ticket, id: PacketId(1), stage: .Sent, message: q.message })
+        at = at + 1
+    }
+    // From the front, as nearly always, nothing has to be turned further.
+    if turned == tickets.len() { return }
+    for _ in turned..n { if s.queue.items.pop_front() is .Some(q) { s.queue.items.push_back(move q) } }
+}

@@ -31,8 +31,8 @@ version numbers work is in the [changelog](CHANGELOG.md), how to report a weakne
   client identifier and `clean_session: false`, QoS 2 is no longer exactly once.
 - **The session file is not encrypted.** It holds topics and payloads, readable by its owner. It never
   holds the user name or the password.
-- **Every save rewrites and syncs the whole session**, the queue included. That is slow with many large
-  queued messages, and hard on flash memory.
+- **Every save is a synced write**, of what changed. That limits how many messages a second can be saved one by one; those published
+  between two calls of `next` share one ([ADR 0023](docs/adr/0023-session-journal.md)).
 - **`Acknowledged` means the server has it**, not that a subscriber does.
 - **An outcome can be `Unknown`**: sent, and the connection's session ended before the answer. Nothing can
   tell whether the message was published. Sending it again may publish it twice.
@@ -348,7 +348,7 @@ Instead of `127.0.0.1:1883` both take a name, as `localhost:1883`, or `ws://127.
 | `lib.blood`, `packet.blood`, `codec.blood`, `properties.blood`, `codec5.blood`, `decoder.blood` | bytes to packets and back | nothing |
 | `routes.blood` | which of many filters select a topic | nothing |
 | `auth.blood` | SCRAM-SHA-256, and how an exchange begins | `Random`, once, in `Scram.new` |
-| `session.blood`, `saved.blood` | identifiers, QoS, keep-alive, resending; the session as bytes | nothing; takes the time as an argument |
+| `session.blood`, `saved.blood`, `journal.blood` | identifiers, QoS, keep-alive, resending; the session, and what changed in it, as bytes | nothing; takes the time as an argument |
 | `websocket.blood` | MQTT bytes into a WebSocket and out of it | `Random`, once, in `WebSocket.new` |
 | `tls.blood` | TLS 1.3, by Blood's package `tls` | `Random`, once, when a `Tls` is made |
 | `store.blood` | where the session is kept | `NoStore` nothing, `FileStore` `Fs` |

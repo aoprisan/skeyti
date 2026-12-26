@@ -33,6 +33,9 @@ priv const READ_SIZE: u64 = 16384
 /// How long `close` waits for the server to take DISCONNECT and hang up.
 priv const LINGER: u64 = 1000000000
 
+/// Changes up to this many bytes are added even to a session that is smaller.
+priv const FEW_CHANGES: u64 = 65536
+
 @derive(Copy, Eq)
 priv enum Link {
     Waiting { until: u64 },
@@ -83,6 +86,10 @@ pub linear struct Client {
     /// A `waker` was used since `next` last looked, and whether that is why it last came back.
     priv roused: bool,
     priv rose: bool,
+    /// How long the last whole save was, and what was added to it since. `std.u64.MAX`, or the first save, asks for
+    /// a whole one.
+    priv whole: u64,
+    priv added: u64,
 }
 
 /// A client for the server at `place`. It connects on the first `next`. When the `Store` holds a
@@ -110,7 +117,7 @@ pub fn Client.new(move place: Place, move options: ClientOptions) -> Client need
         session, websocket, channel, decoder: Decoder.speaking(version, max_packet), version, place, addresses: [], address: .None, avoid: .None, max_packet, dial_timeout, backoff, poller, ready: [],
         link: .Waiting(now), fd: .None, watching: (false, false),
         out: std.bytes.Bytes.new(), out_at: 0, scratch: std.bytes.Bytes.new(),
-        last_wait: 0, wait_before: 0, online_since: .None, connects: 0, rng: if rng == 0 { 1 } else { rng }, roused: false, rose: false,
+        last_wait: 0, wait_before: 0, online_since: .None, connects: 0, rng: if rng == 0 { 1 } else { rng }, roused: false, rose: false, whole: 0, added: 0,
     }
 }
 
@@ -217,6 +224,7 @@ pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys
         // An event that is already waiting comes first. Nothing more is read before the application
         // has taken them all, which bounds how many there can be.
         let now = std.sys.Clock.now()
+        c.session.age(now, false)
         let busy = c.session.has_event()
         // Offline, a failure can wait: it is reported before the next dial.
         if !(c.link is .Open) { c.record() ?? () }
@@ -283,7 +291,20 @@ priv fn Client.leave(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.C
 /// a packet at once, and a client that comes back without knowing it said so breaks QoS 2.
 priv fn Client.record(mut c: Client) needs { Store } fails { Down } {
     if !c.session.needs_save() || !Store.keeps() { return }
-    try { Store.save(c.session.save())? } catch { e => fail Down.Storage { kind: e.kind } }
+    // Written anew when the changes are as long as what they change, so that both cost about the same.
+    if c.added <= std.num.max(c.whole, FEW_CHANGES) && c.session.changes() is .Some(more) {
+        if try { Store.append(more)?; true } catch { _ => false } {
+            c.added = c.added + more.len()
+            c.session.mark_saved()
+            return
+        }
+    }
+    // Until this works the file may end in a part of a record, and nothing may be added.
+    c.added = std.u64.MAX
+    let all = c.session.save()
+    try { Store.save(all)? } catch { e => fail Down.Storage { kind: e.kind } }
+    c.whole = all.len()
+    c.added = 0
     c.session.mark_saved()
 }
 
@@ -322,7 +343,6 @@ priv fn add(a: u64, b: u64) -> u64 { if a > 18446744073709551615 - b { 184467440
 
 /// One wait, ending at `end` or when a timer is due, and the work it brought.
 priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Store } fails { Down } {
-    c.session.age(now, false)
     match c.link {
         .Stopped => { let _ = c.wait_for(false, false, left(now, end))? },
         .Waiting(until) => if now >= until { c.record()?; c.look_up()?; c.dial()? } else { let _ = c.wait_for(false, false, left(now, std.num.min(until, end)))? },

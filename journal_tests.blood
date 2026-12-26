@@ -1,0 +1,255 @@
+/// `Session.changes`: what is added to the saved bytes says the same as saving all (ADR 0023).
+namespace skeyti.tests
+
+/// One random call or packet, at the second `now`. Not all of them are welcome.
+fn roam(mut t: std.Tape, mut s: skeyti.Session, now: u64) {
+    let id = skeyti.PacketId((t.pick(5) + 1).to_u16())
+    let at = now * skeyti.SECOND
+    let answer: Option<skeyti.Packet> = match t.pick(15) {
+        0 | 1 | 2 => {
+            let m = skeyti.Message { topic: gen_topic(mut t), payload: t.bytes(20), qos: skeyti.Qos((t.pick(2) + 1).to_u8()), retain: t.bool() }
+            if t.bool() { m.properties.push(.MessageExpiry((t.pick(8) + 1).to_u32())) }
+            if t.bool() { m.properties.push(.ContentType("x")) }
+            try { let _ = s.publish(m)?; () } catch { _ => () }
+            .None
+        },
+        3 | 4 => { let _ = s.take_event(); .None },
+        5 => { let _ = s.take_packet(at); .None },
+        6 => { s.disconnected(.ServerClosed); .None },
+        7 | 8 => if s.is_online() { .None } else {
+            s.connected(at)
+            let _ = s.take_packet(at)
+            if t.pick(4) == 0 { .None } else { .Some(welcome(t.pick(4) != 0, [])) }
+        },
+        9 => .Some(.PubAck(id)),
+        10 => .Some(.PubRec(id)),
+        11 => .Some(.PubComp(id)),
+        12 => .Some(.PubRel(id)),
+        13 => .Some(.PubRecFailed { id, reason: gen_failure(mut t) }),
+        _ => .Some(publish_of("t", if t.bool() { .AtLeastOnce { id, dup: t.bool() } } else { .ExactlyOnce { id, dup: t.bool() } })),
+    }
+    if answer is .Some(p) { try { s.receive(p, at)? } catch { _ => () } }
+    try { s.tick(at)? } catch { _ => () }
+}
+
+fn roamer(confirm: bool) -> skeyti.Options {
+    let o = options5(false, [])
+    o.window = skeyti.Window(3)
+    o.confirm = confirm
+    o
+}
+
+fn read_back(b: Vec<u8>) -> Option<skeyti.Session> {
+    try { .Some(skeyti.Session.restore(roamer(false), b)?) } catch { _ => .None }
+}
+
+/// The saved bytes after a walk, and where each part ends. The first is a whole save.
+fn walked(mut t: std.Tape, saves: u64) -> Option<(Vec<u8>, Vec<u64>, Vec<Vec<u8>>)> {
+    let s = try { skeyti.Session.new(roamer(t.bool()))? } catch { _ => return .None }
+    let disk: Vec<u8> = []
+    let ends: Vec<u64> = []
+    let states: Vec<Vec<u8>> = []
+    let now: u64 = 0
+    for _ in 0..saves {
+        for _ in 0..t.pick(12) {
+            now = now + (if t.pick(4) == 0 { t.pick(4) } else { 0 })
+            roam(mut t, mut s, now)
+        }
+        match s.changes() {
+            .None => disk.push_bytes(s.save()),
+            .Some(more) => disk.push_bytes(more),
+        }
+        s.mark_saved()
+        ends.push(disk.len())
+        states.push(s.save())
+    }
+    .Some((disk, ends, states))
+}
+
+test "a whole save and the changes since then give the same session as saving all" {
+    verify.property(seed: 91, trials: 1500) { mut t =>
+        let s = try { skeyti.Session.new(roamer(t.bool()))? } catch { _ => return false }
+        let disk: Vec<u8> = []
+        let now: u64 = 0
+        for _ in 0..30 {
+            for _ in 0..t.pick(8) {
+                now = now + (if t.pick(4) == 0 { t.pick(4) } else { 0 })
+                roam(mut t, mut s, now)
+            }
+            if s.changes() is .Some(more) && t.pick(12) != 0 { disk.push_bytes(more) } else { disk = s.save() }
+            s.mark_saved()
+            let .Some(back) = read_back(disk) else { return false }
+            if back.save() != s.save() || back.unfinished() != s.unfinished() || back.changes().is_some() { return false }
+            // The next life of the client, now and then.
+            if t.pick(15) == 0 { s = move back; now = 0 }
+        }
+        true
+    }
+}
+
+test "a last part that did not get there whole is left out" {
+    verify.property(seed: 92, trials: 600) { mut t =>
+        let .Some((disk, ends, states)) = walked(mut t, 6) else { return false }
+        let from = ends[ends.len() - 2]
+        let last = disk.len() - from
+        // Cut short, with garbage or nothing in its place, or with a hole in it.
+        match t.pick(3) {
+            0 => disk.truncate(from + t.pick(last)),
+            1 => { let at = from + t.pick(last); for i in at..disk.len() { disk[i] = 0 } },
+            _ => { let to = from + t.pick(last); for i in from..to { disk[i] = 0 } },
+        }
+        let .Some(back) = read_back(disk) else { return false }
+        let got = back.save()
+        // Zeros can be what was there.
+        got == states[states.len() - 2] || got == states[states.len() - 1]
+    }
+}
+
+test "damage before the last part is found" {
+    verify.property(seed: 93, trials: 1000) { mut t =>
+        let .Some((disk, ends, _)) = walked(mut t, 5) else { return false }
+        let at = t.pick(ends[ends.len() - 2])
+        disk[at] = disk[at] ^ (t.pick(255) + 1).to_u8()
+        read_back(disk).is_none()
+    }
+}
+
+test "changes with a matching checksum that make no sense never trap" {
+    verify.property(seed: 94, trials: 3000) { mut t =>
+        let .Some((disk, ends, _)) = walked(mut t, 3) else { return false }
+        let from = ends[ends.len() - 2]
+        let end = disk.len() - 4
+        for _ in 0..t.pick(4) + 1 {
+            let at = from + 8 + t.pick(end - from - 8)
+            disk[at] = if t.bool() { 0xFF } else { t.pick(256).to_u8() }
+        }
+        let sum = std.hash.crc32(disk.view_of()[from..end])
+        disk.truncate(end)
+        disk.push_u32_be(sum)
+        if move read_back(disk) is .Some(s) {
+            greet(mut s, true, [])
+            let _ = sent(mut s)
+            let _ = events(mut s)
+            let _ = s.save()
+        }
+        true
+    }
+}
+
+test "the form of a change, byte by byte" {
+    let s = skeyti.Session.new(options5(false, []))?
+    assert s.changes() == .None
+    let _ = s.publish(skeyti.Message { topic: "a", payload: [7], qos: 1 })?
+    let before = s.save()
+    s.mark_saved()
+    greet(mut s, false, [])
+    let _ = s.publish(skeyti.Message { topic: "b", payload: [8], qos: 2 })?
+    let body: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 3]                 // no doubt, next ticket, next identifier
+    body.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0])                            // time gone by
+    body.push_bytes([0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1])                // left the queue
+    body.push_bytes([0u8, 0, 0, 0])                                        // new in the queue
+    body.push_bytes([0u8, 0, 0, 2])                                        // in flight:
+    body.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1])                // the first, which is known
+    body.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 0, 0, 1, 'b', 0, 0, 0, 1, 8, 0])
+    body.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])    // held, taken, events, to be freed
+    let want: Vec<u8> = [0, 0, 0, body.len().to_u8(), 255, 255, 255, 255 - body.len().to_u8()]
+    want.push_bytes(body)
+    let sum = std.hash.crc32(want)
+    want.push_u32_be(sum)
+    assert s.changes() == .Some(want.clone())
+    before.push_bytes(want)
+    assert skeyti.Session.restore(options5(false, []), before)?.save() == s.save()
+}
+
+test "a change is small, however much waits" {
+    let s = skeyti.Session.new(options5(false, []))?
+    for _ in 0..900 { let _ = s.publish(fading("greenhouse/7/temperature", 1000, 600))? }
+    let _ = ticks(mut s, 0)
+    s.mark_saved()
+    assert s.save().len() > 900000
+    let _ = ticks(mut s, 5 * skeyti.SECOND)
+    let _ = s.publish(msg("a", 1))?
+    assert (s.changes() ?? []).len() < 120
+}
+
+/// What a client does with its store: whole saves and additions. With each, the state it stands for.
+fn script() -> Vec<(bool, Vec<u8>, Vec<u8>)> {
+    let all: Vec<(bool, Vec<u8>, Vec<u8>)> = []
+    let s = try { skeyti.Session.new(options5(false, []))? } catch { _ => return all }
+    for i in 0u64..7 {
+        // The third is longer than a sector.
+        let m = skeyti.Message { topic: "t", payload: Vec.filled(if i == 2 { 1300 } else { 9 }, i.to_u8()), qos: 1 }
+        try { let _ = s.publish(m)?; () } catch { _ => () }
+        let part: (bool, Vec<u8>) = if i != 4 && s.changes() is .Some(more) { (false, move more) } else { (true, s.save()) }
+        s.mark_saved()
+        all.push((part.0, part.1.clone(), s.save()))
+    }
+    all
+}
+
+layer SaveSweep: std.sim.CutSweepTarget needs { std.sys.Fs, skeyti.Store } {
+    fn setup() fails { std.sys.IoError } { std.sys.Fs.write("said", [0])? }
+    fn run() fails { std.sys.IoError } {
+        let n: u8 = 0
+        for step in script() {
+            if step.0 { skeyti.Store.save(step.1)? } else { skeyti.Store.append(step.1)? }
+            n = n + 1
+            // From here on the server may have been told.
+            std.sys.Fs.write("said", [n])?
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let said = std.sys.Fs.read("said")?[0].to_u64()
+        let .Some(disk) = skeyti.Store.load()? else { return said == 0 }
+        let .Some(back) = read_back(disk) else { return false }
+        let steps = script()
+        let got = back.save()
+        // Nothing that was said is lost. The step after it may be there or not.
+        (said > 0 && steps[said - 1].2 == got) || (said < steps.len() && steps[said].2 == got)
+    }
+}
+
+test "the power can go at any write, and nothing that was said is lost" {
+    provide { std.sim.SimDisk, std.sys.SimFs, skeyti.FileStore("session"), SaveSweep } {
+        let swept = std.sim.sim_fs_cut_sweep()?
+        assert swept.baseline() && swept.passed()
+        assert swept.edges() > 20
+    }
+}
+
+test "a file that is gone or a disk that was full is written anew" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.MemFs, skeyti.FileStore("session") } {
+        let c = client(false)?
+        errdefer { let _ = c.close() }
+        let _ = c.publish(numbered(1, 1))?
+        let _ = c.next(0)
+        let first = std.sys.Fs.read("session")?.len()
+        let _ = c.publish(numbered(2, 1))?
+        let _ = c.next(0)
+        assert c.is_saved() && std.sys.Fs.read("session")?.len() > first
+        std.sys.Fs.remove_tree("session")?
+        let _ = c.publish(numbered(3, 1))?
+        let _ = c.next(0)
+        assert c.is_saved()
+        let back = skeyti.Session.restore(skeyti.Options { connect: skeyti.Connect { client_id: "sim", clean_session: false } }, std.sys.Fs.read("session")?)?
+        assert back.unfinished() == 3
+        let _ = c.close()
+    }
+}
+
+test "the file does not grow for ever" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.MemFs, skeyti.FileStore("session") } {
+        let v = Server.start()?
+        let c = client(false)?
+        errdefer { let _ = c.close() }
+        let most: u64 = 0
+        for n in 0u64..1500 {
+            let _ = c.publish(numbered(n, 2))?
+            for _ in 0..20 { if run(mut c, mut v, skeyti.SECOND) is .Some(.Published { .. }) { break } }
+            most = std.num.max(most, std.sys.Fs.read("session")?.len())
+        }
+        assert c.unfinished() == 0 && most > 60000 && most < 70000
+        let _ = c.close()
+        v.stop()
+    }
+}

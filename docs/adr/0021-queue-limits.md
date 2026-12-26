@@ -15,6 +15,8 @@ still to go.
 - **The session still gets the time as an argument.** `publish` takes none, so the count begins at the first call of `next` after it. The queue is
   gone through once a second, when a message with an expiry has come, and right before it goes out.
 
+**Changed with ADR 0023.** The property itself is only brought up to date when the message leaves the queue. Until then the session knows when each is over.
+
 **Limits.**
 
 - What was sent once keeps its expiry, also for the second copy. It may have arrived, so it has to end with an answer (4.4), and from then

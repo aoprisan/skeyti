@@ -119,6 +119,7 @@ It does not subscribe: call `client.subscribe` as well.
 |---|---|
 | nothing, or `skeyti.NoStore` | The session ends with the program |
 | `provide { skeyti.FileStore("path") } { ... }` | It survives. Needs `std.sys.Fs` |
+| a layer of your own | Has `keeps`, `load`, `save` and `append` |
 
 ## What a program needs
 

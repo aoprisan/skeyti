@@ -18,6 +18,7 @@
 ///   refused        with MQTT 5, a publish reported as `Refused` was not delivered
 ///   handled        when the application confirms (ADR 0022): what the broker may forget was dealt with, and a
 ///                  QoS 2 message is confirmed once at most. It comes twice only if the process ended between
+///   journal        what the client adds to the saved bytes says the same as saving all (ADR 0023)
 ///   accepted       the client never refuses what a correct broker sends
 namespace skeyti.tests
 
@@ -104,6 +105,7 @@ struct State {
     lost_session: bool,
     unanswered: bool,
     refused: bool,
+    unlike: bool,
     refusals: u8,
     /// Identifiers of publishes the client sent on this connection that were not answered for good.
     flying: Vec<u16>,
@@ -115,7 +117,18 @@ enum Act { Finish, FinishLast, Publish, BrokerPublish, Dial, Cut, LoseSession, C
 /// Saves when the session asks for it.
 fn record(w: World, mut s: State) {
     if !s.client.needs_save() { return }
-    if w.crashes > 0 { s.disk = s.client.save() }
+    if w.crashes > 0 {
+        let all = s.client.save()
+        if s.client.changes() is .Some(more) {
+            let there = s.disk.clone()
+            there.push_bytes(more)
+            // Both read back: with a clean session that ends what was in flight.
+            let same = if move reborn(w, there) is .Some(a) { if move reborn(w, all) is .Some(b) { a.save() == b.save() } else { false } } else { false }
+            if !same { s.unlike = true }
+        }
+        // Never the record itself, or no two ways would lead to the same state.
+        s.disk = move all
+    }
     s.client.mark_saved()
 }
 
@@ -296,7 +309,7 @@ impl verify.Model<State, Act> for World {
                 delivered: Vec.filled(ups, 0u8), completed: Vec.filled(downs, false),
             },
             tickets: [], outcomes: Vec.filled(ups, Option.None), received: Vec.filled(downs, 0u8), hands: [], handled: Vec.filled(downs, 0u8),
-            sent_down: 0, cuts: w.cuts, doubles: w.doubles, losses: w.losses, crashes: w.crashes, lost_session: false, unanswered: false, refused: false, refusals: w.refusals, flying: [],
+            sent_down: 0, cuts: w.cuts, doubles: w.doubles, losses: w.losses, crashes: w.crashes, lost_session: false, unanswered: false, refused: false, unlike: false, refusals: w.refusals, flying: [],
         })
     }
 
@@ -452,6 +465,7 @@ impl verify.Model<State, Act> for World {
             broken.push(verify.FailureId.invariant("progress", .Custom("stuck")))
         }
         if w.broken == .None && quiet && !s.broker.seen.is_empty() { broken.push(verify.FailureId.invariant("freed", .Custom("held"))) }
+        if s.unlike { broken.push(verify.FailureId.invariant("journal", .Custom("unlike"))) }
         if s.refused { broken.push(verify.FailureId.invariant("accepted", .Custom("refused"))) }
     }
 }

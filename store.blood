@@ -2,14 +2,18 @@
 /// service, so a program that keeps nothing never needs access to files.
 namespace skeyti
 
-/// One session's saved state. The bytes are `Session.save`'s and mean nothing to the store.
+/// One session's saved state. The bytes are `Session.save`'s and `Session.changes`' and mean nothing to the store.
 pub service Store default NoStore {
     /// Whether anything is kept at all.
     fn keeps() -> bool;
-    /// What the last `save` that succeeded was given, or `None` when there was none.
+    /// What the last `save` that succeeded was given, with what `append` added since, or `None` when there was
+    /// none. A crash can leave the last addition there in part.
     fn load() -> Option<Vec<u8>> fails { std.sys.IoError };
     /// Replaces the saved state, all or nothing, and returns only once it would survive a power cut.
     fn save(bytes: Vec<u8>) fails { std.sys.IoError };
+    /// Adds to the end of what is saved, and returns only once that would survive a power cut. After a failure
+    /// the client saves all anew.
+    fn append(bytes: Vec<u8>) fails { std.sys.IoError };
 }
 
 /// Keeps nothing: the session ends with the process.
@@ -17,9 +21,11 @@ pub layer NoStore(): Store {
     fn keeps() -> bool { false }
     fn load() -> Option<Vec<u8>> { .None }
     fn save(_bytes: Vec<u8>) { () }
+    fn append(_bytes: Vec<u8>) { () }
 }
 
-/// Keeps the session in the file at `path`, replaced as a whole and synced on every save. It holds
+/// Keeps the session in the file at `path`. Changes are added at its end, and now and then it is replaced as a
+/// whole; both are synced. It holds
 /// topics and payloads in the clear, readable by the owner only. Use one file for each pair of
 /// client identifier and server, from one process at a time.
 pub layer FileStore(move path: str): Store needs { std.sys.Fs } {
@@ -29,4 +35,12 @@ pub layer FileStore(move path: str): Store needs { std.sys.Fs } {
         .Some(std.sys.Fs.read(path)?)
     }
     fn save(bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn append(bytes: Vec<u8>) fails { std.sys.IoError } {
+        // `Append` would make a new file, without what this belongs to.
+        let _ = std.sys.Fs.stat(path)?
+        let file = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, bytes)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
 }
