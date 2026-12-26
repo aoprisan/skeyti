@@ -11,7 +11,7 @@ runs:
         INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
       run: |
         grep -q "toolchain: \"$BLOOD_VERSION\"" workspace.blood
-        curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+        curl -fsSL --retry 6 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
         echo "$INSTALLER_SHA256  $RUNNER_TEMP/install.sh" | sha256sum --check
         sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

@@ -133,16 +133,20 @@ run = subprocess.Popen([host, address, group, str(seconds), group], stdout=subpr
 other = edge and subprocess.Popen([edge, f"127.0.0.1:{port}", group, "blood", str(seconds - 2), group], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 start = time.time()
 turn = 0
+due = False
 while time.time() - start < seconds - 3:
     time.sleep(0.02)
     turn += 1
+    # With cuts the node can be offline in just that turn: then the next one it is there for.
+    due = due or turn % 150 == 0
     with lock:
         n.count += 1
         n.level += 0.5
         n.bad = turn % 2 == 1
         if n.alive:
             # Not at the end: the host needs up to 7 seconds to get over it.
-            if turn % 150 == 0 and time.time() - start < seconds - 8:
+            if due and time.time() - start < seconds - 8:
+                due = False
                 n.seq = (n.seq + 1) % 256
                 n.skips += 1
             send("NDATA", [dict(alias=1, int_value=n.count)])
