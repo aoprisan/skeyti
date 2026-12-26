@@ -27,7 +27,7 @@ fn reading(m: skeyti.Message) -> Option<showcase.works.Reading> {
 }
 
 /// What the MQTT side has seen.
-struct Tally { readings: u64 = 0, odd: u64 = 0, no_room: u64 = 0, posts: u64 = 0, unknown: u64 = 0 }
+struct Tally { readings: u64 = 0, odd: u64 = 0, no_room: u64 = 0, late: u64 = 0, posts: u64 = 0, unknown: u64 = 0 }
 
 fn heed(mut c: skeyti.Client, move event: skeyti.Event, readings: std.sync.Channel<kvisl.Stamped<showcase.works.Reading>>, mut t: Tally) needs { std.sys.Stdio } {
     match move event {
@@ -41,7 +41,11 @@ fn heed(mut c: skeyti.Client, move event: skeyti.Event, readings: std.sync.Chann
         .Received { message, .. } => match reading(message) {
             .None => { t.odd += 1 },
             // Never wait here: this thread keeps the connection alive.
-            .Some(r) => if readings.try_send(kvisl.Stamped { at: showcase.works.now(), value: r }) is .Ok { t.readings += 1 } else { t.no_room += 1 },
+            .Some(r) => match readings.try_send(kvisl.Stamped { at: showcase.works.now(), value: r }) {
+                .Ok(_) => { t.readings += 1 },
+                // Closed: our time was up already.
+                .Err(why) => { if why is .Closed(_) { t.late += 1 } else { t.no_room += 1 } },
+            },
         },
         _ => (),
     }
@@ -118,7 +122,7 @@ fn watch(address: str, seconds: u64) -> u8
     std.sys.Waker.release(move waker)
     let stopped = c.is_stopped()
     let _ = c.close()
-    say("readings: ${t.readings}, odd: ${t.odd}, no room: ${t.no_room}, posts: ${t.posts}, unknown: ${t.unknown}")
+    say("readings: ${t.readings}, odd: ${t.odd}, no room: ${t.no_room}, late: ${t.late}, posts: ${t.posts}, unknown: ${t.unknown}")
     say("keeper: $exit")
     if stopped { 1 } else { 0 }
 }
