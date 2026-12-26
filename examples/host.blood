@@ -4,6 +4,8 @@
 /// standard error and once a second flips the switch `pump` of every device that has one, as
 /// `examples/edge.blood` does, in turns by itself and as a member of the template `state`. At the end it prints the last value of everything as
 /// `GROUP/NODE/DEVICE NAME VALUE`, with `bad` when the node says so and `stale` when it can no longer be trusted.
+/// ADDRESS can be a list, `127.0.0.1:1883,ws://127.0.0.1:8080/mqtt`: the host is on all of these servers at once. The first
+/// one says which version of MQTT to speak. Either all of them use TLS or none does.
 namespace examples.host_cli
 
 struct Seen { node: skeyti.sparkplug.NodeId, device: Option<str>, name: str }
@@ -26,7 +28,7 @@ fn text(v: skeyti.sparkplug.Value) -> str {
     }
 }
 
-fn watch(to: examples.Target, id: str, seconds: u64, groups: Vec<str>) -> u8
+fn watch(to: examples.Target, others: Vec<examples.Target>, id: str, seconds: u64, groups: Vec<str>) -> u8
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, skeyti.Store }
     fails { skeyti.sparkplug.HostError, skeyti.TlsError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, std.os.Errno, std.sys.IoError }
 {
@@ -36,7 +38,9 @@ fn watch(to: examples.Target, id: str, seconds: u64, groups: Vec<str>) -> u8
         session: skeyti.Options { connect: move connect }, websocket: to.websocket()?, tls: to.tls()?,
         backoff: skeyti.Backoff { first: skeyti.SECOND / 5, max: 5 * skeyti.SECOND },
     }
-    let h = skeyti.sparkplug.HostApp.new(to.at.clone(), skeyti.sparkplug.HostOptions { id: id.clone(), groups: groups.clone(), client: move client })?
+    let options = skeyti.sparkplug.HostOptions { id: id.clone(), groups: groups.clone(), client: move client }
+    for t in others { options.others.push(skeyti.sparkplug.Server { place: t.at.clone(), websocket: t.websocket()? }) }
+    let h = skeyti.sparkplug.HostApp.new(to.at.clone(), move options)?
     errdefer { h.close() }
     let seen: Vec<Seen> = []
     let start = std.sys.Clock.now()
@@ -92,8 +96,14 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Cloc
     if a.len() == 3 || a.len() == 4 {
         let seconds: Option<u64> = try { .Some(std.num.parse_u64(a[2])?) } catch { _ => .None }
         let groups: Vec<str> = if a.len() == 4 { [a[3].clone()] } else { [] }
-        if examples.target(a[0]) is .Some(to) && seconds is .Some(s) {
-            return try { watch(to, a[1], s, groups)? } catch {
+        let all: Vec<examples.Target> = []
+        let texts = a[0].split(",")
+        for one in texts { if examples.target(one) is .Some(t) { all.push(t.clone()) } }
+        let mixed = all.len() > 0 && all.count { t => t.secure != all[0].secure } > 0
+        if all.len() == texts.len() && !mixed && seconds is .Some(s) {
+            let to = all[0].clone()
+            all.drop_front(1)
+            return try { watch(to, all, a[1], s, groups)? } catch {
                 std.sys.IoError { kind, .. } => { examples.complain("host: ${kind.message()}"); 1 },
                 _ => { examples.complain("host: these options cannot be used"); 1 },
             }

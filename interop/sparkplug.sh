@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs examples/edge.blood and examples/host.blood against a Mosquitto of our own on 127.0.0.1, each with a
 # Sparkplug host or edge node in Python that uses Google's Protocol Buffers library, and with each other.
-# Uses PORT to PORT + 8, and PORT + 20 to PORT + 32.
+# Uses PORT to PORT + 8, and PORT + 20 to PORT + 32, and PORT + 40 to PORT + 52.
 # Needs mosquitto, and python3 with paho-mqtt and pysparkplug (PYTHON names another one).
 set -eu
 cd "$(dirname "$0")/.."
@@ -55,6 +55,10 @@ done
 # With two servers of their own each, of which they kill one.
 for run in 20:"" 30:5:; do
     "$python" interop/sparkplug_walk.py "$work/edge" $((port + ${run%%:*})) "${run#*:}" & running="$running $!"; pids="$pids $!"
+done
+# One host on two servers of its own, of which it loses one.
+for run in 40:"" 50:5:; do
+    "$python" interop/sparkplug_sites.py "$work/host" "$work/edge" $((port + ${run%%:*})) "${run#*:}" & running="$running $!"; pids="$pids $!"
 done
 failed=0
 for p in $running; do wait "$p" || failed=1; done

@@ -30,4 +30,5 @@ and to know which of them to write to.
 - `close` says goodbye everywhere first, but then waits up to a second for each server that does not hang up.
 
 **Checked by** `sparkplug_sites_tests.blood`: the rules by themselves; a real `EdgeNode` and a real `HostApp` with three servers between them that fail, lose
-messages and publish wills late; and long waits. `examples/threads_tests.blood` cancels one with real sockets. Not yet tried with Mosquitto.
+messages and publish wills late; and long waits. `examples/threads_tests.blood` cancels one with real sockets. `interop/sparkplug_sites.py` has a host on two
+Mosquittos, one over WebSocket, of which one is killed and comes back while a node moves between them.
