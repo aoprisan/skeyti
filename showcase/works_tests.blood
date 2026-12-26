@@ -49,3 +49,18 @@ test "averages, a silent bed, and a journal that breaks, all at their times" (se
         assert posts.len() >= 12 + 7
     }
 }
+
+/// On real threads, as only they cancel a whole scope with one of its tasks.
+test "a journal that breaks at the very end still gets its new start" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let readings: std.sync.Channel<kvisl.Stamped<Reading>> = kvisl.channel(16)
+        let outbox: std.sync.Channel<Post> = kvisl.channel(64)
+        // Six beds, so six averages when the readings end, and the journal breaks at the last.
+        for bed in 1u64..=6 { let _ = readings.send(kvisl.Stamped { at: now(), value: Reading { bed, degrees: 20 } }) }
+        std.sync.Channel.close(readings)
+        let exit = scope { let all = fork { run(readings, outbox) }; std.tasks.Task.join_ok(move all) }
+        std.sync.Channel.release(move readings)
+        std.sync.Channel.release(move outbox)
+        assert exit == .Closed { restarts: 1 }
+    }
+}

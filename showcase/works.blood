@@ -134,9 +134,11 @@ pub fn run(readings: std.sync.Channel<kvisl.Stamped<Reading>>, outbox: std.sync.
         // The readings have ended, and with them the pipelines. The ticks never end by themselves.
         std.tasks.Task.join_ok(move mean)
         std.tasks.Task.join_ok(move quiet)
-        std.tasks.Task.cancel(move heart)
         std.sync.Channel.close(mailbox)
-        std.tasks.Task.join_ok(move keeper)
+        let exit = std.tasks.Task.join_ok(move keeper)
+        // Last, as this cancels the whole scope: the keeper would give up its restart.
+        std.tasks.Task.cancel(move heart)
+        exit
     }
     std.sync.Channel.close(outbox)
     std.sync.Channel.release(move one)

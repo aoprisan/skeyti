@@ -10,5 +10,8 @@
 - `Client.next` waits for the network only. Nothing can wake it for a message to publish, so the program looks at its outbox every 50 ms.
 - A `Client` is linear, and the state of a leikari actor may not be. So the client is not supervised. It connects again by itself, so little is lost.
 - kvisl counts time in the caller's unit, but what waits counts nanoseconds. The program needs two clocks.
+- `Task.cancel` cancels the whole scope, not one task. The first version stopped its heartbeat before the keeper had ended, and
+  a keeper that had just crashed then gave up its restart. The simulated scheduler does not show this. What never ends by itself is
+  cancelled last.
 
-**Checked by** a test of all but the network in virtual time, and by `showcase/check.sh` against Mosquitto, with a restart of the broker.
+**Checked by** a test of all but the network in virtual time, one on real threads for the end, and by `showcase/check.sh` against Mosquitto, with a restart of the broker.
