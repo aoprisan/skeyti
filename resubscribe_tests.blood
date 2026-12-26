@@ -341,3 +341,38 @@ test "closing with a store that keeps the session: a subscribe is not kept, and 
         assert c.close() == [skeyti.Event.RequestLost(t)]
     }
 }
+
+test "MQTT 5: what the limits forbade is tried on the next connection, also when the session is still there" {
+    let o = options5(false, [])
+    o.resubscribe = true
+    let s = skeyti.Session.new(move o)?
+    let plain = s.subscribe([sub("a", 1)])?
+    let wild = s.subscribe([sub("b/#", 1)])?
+    let no = skeyti.Event.Subscribed { ticket: wild, grants: [.Refused(skeyti.Reason { code: 0xA2 })] }
+    greet(mut s, false, [.WildcardsAvailable(false)])
+    let first = sent(mut s)
+    assert topics_of(first) == ["a"]
+    grant(mut s, first)
+    assert events(mut s) == [skeyti.Event.Connected(false), no.clone(), .Subscribed { ticket: plain, grants: [.Granted(1)] }]
+    // Still forbidden: said again, once for each connection, and nothing is sent.
+    s.disconnected(.ServerClosed)
+    let _ = events(mut s)
+    greet(mut s, true, [.WildcardsAvailable(false)])
+    assert sent(mut s) == [] && events(mut s) == [skeyti.Event.Connected(true), no]
+    // The same filter again, while offline: from the next answer on only the later one counts.
+    s.disconnected(.ServerClosed)
+    let last = s.subscribe([sub("b/#", 0)])?
+    greet(mut s, true, [.WildcardsAvailable(false)])
+    assert sent(mut s) == []
+    s.disconnected(.ServerClosed)
+    greet(mut s, true, [])
+    let _ = events(mut s)
+    let again = sent(mut s)
+    assert topics_of(again) == ["b/#"]
+    grant(mut s, again)
+    assert events(mut s) == [skeyti.Event.Subscribed { ticket: last, grants: [.Granted(0)] }]
+    // Allowed and granted: an intact session is left alone from now on.
+    s.disconnected(.ServerClosed)
+    greet(mut s, true, [])
+    assert sent(mut s) == []
+}

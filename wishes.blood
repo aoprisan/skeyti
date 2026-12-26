@@ -3,9 +3,9 @@
 namespace skeyti
 
 /// `Waits` to be asked for on the next occasion, `Asked` on this connection, `Answered` by a session that the
-/// server still has as far as we know.
+/// server still has as far as we know, `Barred` by the limits this server named: the next CONNACK may name others.
 @derive(Copy, Eq, Hash)
-enum Standing { Waits, Asked, Answered }
+enum Standing { Waits, Asked, Answered, Barred }
 
 /// One call to `subscribe`, less the filters that were dropped or replaced since. `told` once the program had an
 /// answer to it, and `good` when the last one granted everything.
@@ -36,6 +36,15 @@ fn Wishes.again(mut w: Wishes, ticket: Ticket) -> bool {
 /// The server may have none of them any more.
 fn Wishes.lost(mut w: Wishes) { for x in mut w.all { x.standing = .Waits } }
 
+/// A new connection to a session that is still there: only what its limits forbade is worth another try.
+fn Wishes.unbar(mut w: Wishes) { for x in mut w.all { if x.standing is .Barred { x.standing = .Waits } } }
+
+/// The limits of this server forbid it, so it was not asked.
+fn Wishes.barred(mut w: Wishes, ticket: Ticket) {
+    w.answered(ticket, false)
+    if w.all.find_index({ x => x.ticket == ticket }) is .Some(at) { w.all[at].standing = .Barred }
+}
+
 /// The server answered, and granted everything if `good`. A filter that was asked for twice is kept once: the later
 /// one replaced the earlier, unless only the earlier was granted.
 fn Wishes.answered(mut w: Wishes, ticket: Ticket, good: bool) {
@@ -46,7 +55,7 @@ fn Wishes.answered(mut w: Wishes, ticket: Ticket, good: bool) {
     let mine = filters_of(w.all[at].filters)
     let replaced: Vec<str> = []
     for i in 0..w.all.len() {
-        if i == at || !(w.all[i].standing is .Answered) { continue() }
+        if i == at || w.all[i].standing is .Waits || w.all[i].standing is .Asked { continue() }
         if i < at {
             if good || !w.all[i].good { w.all[i].filters.retain { f => !has_name(mine, f.filter) } }
         } else if w.all[i].good || !good {

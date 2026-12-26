@@ -902,7 +902,7 @@ priv fn Session.ask_wishes(mut s: Session) {
         // It was taken in before this server named its limits.
         let size = checked_size(s.options.connect.version, probe) ?? MAX_REMAINING
         if s.limits.forbids(probe, size) is .Some(reason) {
-            s.wishes.answered(ticket, false)
+            s.wishes.barred(ticket)
             s.events.push(.Subscribed { ticket, grants: Vec.filled(count, Grant.Refused(reason)) })
             continue()
         }
@@ -1155,7 +1155,7 @@ priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<P
     s.events.push(.Connected(session_present))
     if s.has_exchanges() { s.unsaved = true }
     // In doubt, a session that is present may be one that never saw our subscriptions (ADR 0004).
-    if !session_present || s.in_doubt { s.wishes.lost() }
+    if !session_present || s.in_doubt { s.wishes.lost() } else { s.wishes.unbar() }
     // Before the publishes, so that what they set off is heard.
     s.ask_wishes()
     if !session_present {
