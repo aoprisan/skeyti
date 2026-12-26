@@ -42,13 +42,14 @@ version numbers work is in the [changelog](CHANGELOG.md), how to report a weakne
 - **Received messages are acknowledged when they are read from the network**, before your code has them.
   With a `FileStore` they are saved first, so a crash does not lose them.
 - **Subscriptions are not repeated for you.** Subscribe again after `Connected { session_present: false }`.
-- **The queue is bounded by count, not by bytes**: 1000 messages unless you choose otherwise.
+- **The queue is bounded**: 1000 messages and 16 MiB unless you choose otherwise. When it is full, `publish` fails; nothing is dropped to make room.
 - **You have to call `next` regularly.** There is no background thread, so nothing is sent, received or
   kept alive between calls.
 - The masks in a WebSocket hide nothing. For `wss://` give both `websocket` and `tls`.
 - **SCRAM hides the password, not the messages**, and without TLS whoever listens can still try passwords at
   leisure: use a long one. Names and passwords for it have to be printable ASCII.
-- With MQTT 5 a `MessageExpiry` does not count the time a message waited in the client's own queue.
+- With MQTT 5 the time in the client's own queue counts towards a `MessageExpiry`, but only while the program runs, not across a restart
+  ([ADR 0021](docs/adr/0021-queue-limits.md)).
 - **Sparkplug without metadata and extensions.** An edge node can have several servers, a `HostApp` has one.
   The official test kit was not run. Values that change while the node is offline are lost, except the last
   of each metric, unless you keep them yourself.
@@ -199,6 +200,8 @@ MQTT 3.1.1 stays the default. With `version: .V5`:
   messages, keep-alive. `Client.server_properties` shows what the server said.
 - A publish can end as `Refused` with the server's reason. That means it was not published. If it had been
   sent twice, the outcome is `Unknown` instead.
+- A publish that waits in the queue for longer than its `MessageExpiry` ends as `Expired` and is not sent. So a device that was offline does
+  not report an old reading as a new one.
 - `clean_session: false` keeps the session for ever, as in 3.1.1, unless you set a `SessionExpiry`.
 - When the server hangs up it can say why: `Disconnected(.Told { reason })`. If another client took over the
   session, this one stops.

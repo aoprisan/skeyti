@@ -28,6 +28,9 @@ pub struct Options {
     pub window: Window = 20,
     /// QoS 1 and 2 publishes held while offline or while the window is full.
     pub max_queue: u64 = 1000,
+    /// How many bytes those may be together, topics and properties included: 16 MiB. A message that is larger
+    /// by itself can only be sent when it does not have to wait.
+    pub max_queue_bytes: u64 = 16777216,
     /// How long the server may take to answer CONNECT and PINGREQ, in nanoseconds. With `auth` the whole
     /// exchange has to fit in it, the time that the program or SCRAM needs for an answer included.
     pub reply_timeout: u64 = 10000000000,
@@ -87,6 +90,8 @@ pub enum Outcome {
     Unknown,
     /// It never left the queue.
     NotSent,
+    /// MQTT 5: it waited in the queue for longer than its `MessageExpiry`, and was not sent.
+    Expired,
     /// MQTT 5: the server turned it down, or it broke a limit the server had named and was not sent.
     /// When it had been sent twice the outcome is `Unknown`, because only the second copy was refused.
     Refused { reason: Reason },
@@ -359,7 +364,10 @@ impl Eq for Hints { fn eq(_a: Self, _b: Self) -> bool { true } }
 impl Hash for Hints { fn hash(_h: Self) -> u64 { 0 } }
 
 @derive(Eq, Hash)
-priv struct Queued { ticket: Ticket, message: Message }
+/// `size` is what it adds to `queued_bytes`. `since` is when its `MessageExpiry` was last brought up to date.
+priv struct Queued { ticket: Ticket, message: Message, size: u64, since: Option<u64> }
+
+priv fn expires(m: Message) -> bool { m.properties.find_index { p => p is .MessageExpiry(_) }.is_some() }
 
 @derive(Copy, Eq, Hash)
 priv enum Asked { Subscribe { filters: u64 }, Unsubscribe { filters: u64 } }
@@ -386,8 +394,13 @@ pub struct Session {
     /// connection until PUBCOMP comes. They count towards the window, as a server counts them.
     priv freeing: Vec<u16>,
     priv hints: Hints,
-    /// Not sent yet, in order. At most `options.max_queue`.
+    /// Not sent yet, in order. At most `options.max_queue`, and `options.max_queue_bytes` together.
     priv queue: Fifo<Queued>,
+    priv queued_bytes: u64,
+    /// How many of them have a `MessageExpiry`, when `age` last went through them, and whether one came since.
+    priv expiring: u64,
+    priv aged: u64,
+    priv fresh: bool,
     /// QoS 2 identifiers delivered and not released by the server yet (4.3.3). At most 65535.
     priv incoming: Vec<Held>,
     priv requests: Vec<Request>,
@@ -459,7 +472,7 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
     let limits = Limits { keep_alive: options.connect.keep_alive }
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
-        outgoing: Flights {}, freeing: [], hints: Hints {}, queue: Fifo.new(), incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
+        outgoing: Flights {}, freeing: [], hints: Hints {}, queue: Fifo.new(), queued_bytes: 0, expiring: 0, aged: 0, fresh: false, incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
         last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, names_in: [], names_out: [],
         method: "", talk: [], auth_out: Fifo.new(), logins: 0, salted: [], unsaved: false,
     }
@@ -601,15 +614,65 @@ priv fn Session.send_again(mut s: Session) {
     }
 }
 
+/// A free function, as `saved.blood` needs it too.
+priv fn put_in_queue(mut s: Session, ticket: Ticket, move message: Message) {
+    let size = sized(s.options.connect.version, message)
+    s.queued_bytes = s.queued_bytes + size
+    if expires(message) { s.expiring = s.expiring + 1; s.fresh = true }
+    s.queue.push(Queued { ticket, message: move message, size, since: .None })
+}
+
+priv fn Session.next_in_queue(mut s: Session) -> Option<Queued> {
+    let q = s.queue.pop()
+    if q is .Some(x) {
+        s.queued_bytes = s.queued_bytes - x.size
+        if expires(x.message) { s.expiring = s.expiring - 1 }
+    }
+    q
+}
+
+/// Takes the time that queued messages have waited off their `MessageExpiry`, and ends those that have none
+/// left. Counts whole seconds from the first call after `publish`. Looks once a second, `at_once`, or when
+/// there is a new one.
+fn Session.age(mut s: Session, now: u64, at_once: bool) {
+    if s.expiring == 0 || now < s.aged || (!at_once && !s.fresh && now - s.aged < SECOND) { return }
+    s.aged = now
+    s.fresh = false
+    let n = s.queue.len()
+    for _ in 0..n {
+        let .Some(q) = s.next_in_queue() else { return }
+        let over = false
+        if q.since is .Some(then) && now >= then {
+            let waited = (now - then) / SECOND
+            for p in mut q.message.properties {
+                if p is .MessageExpiry(left) {
+                    if waited >= left.to_u64() { over = true } else { p = .MessageExpiry(left - waited.to_u32()) }
+                }
+            }
+            q.since = .Some(then + waited * SECOND)
+        } else {
+            q.since = .Some(now)
+        }
+        if over {
+            s.unsaved = true
+            s.events.push(.Published { ticket: q.ticket, outcome: .Expired })
+            continue()
+        }
+        s.queued_bytes = s.queued_bytes + q.size
+        if expires(q.message) { s.expiring = s.expiring + 1 }
+        s.queue.push(move q)
+    }
+}
+
 /// Sends again what waits for it, then moves queued publishes into the window, oldest first.
 priv fn Session.fill_window(mut s: Session) {
     if !s.is_online() { return }
     if s.hints.resending { s.send_again() }
     while !s.queue.is_empty() && s.has_room() {
-        let .Some(q) = s.queue.pop() else { return }
-        let Queued { ticket, message } = move q
+        let .Some(q) = s.next_in_queue() else { return }
+        let Queued { ticket, message, size, .. } = move q
         // It was queued before the server named its limits.
-        if s.limits.refuses(message, sized(s.options.connect.version, message)) is .Some(reason) {
+        if s.limits.refuses(message, size) is .Some(reason) {
             s.unsaved = true
             s.events.push(.Published { ticket, outcome: .Refused(reason) })
             continue()
@@ -638,11 +701,11 @@ pub fn Session.publish(mut s: Session, m: Message) -> Ticket fails { PublishErro
         return s.new_ticket()
     }
     let direct = s.is_online() && s.queue.is_empty() && s.has_room()
-    if !direct && s.queue.len() >= s.options.max_queue { fail PublishError.QueueFull }
+    if !direct && (s.queue.len() >= s.options.max_queue || s.queued_bytes + size > s.options.max_queue_bytes) { fail PublishError.QueueFull }
     let ticket = s.new_ticket()
     s.open = s.open + 1
     s.unsaved = true
-    s.queue.push(Queued { ticket, message: m.clone() })
+    put_in_queue(mut s, ticket, m.clone())
     s.fill_window()
     ticket
 }
@@ -892,7 +955,7 @@ pub fn Session.set_will(mut s: Session, will: Option<Will>) fails { EncodeError 
 pub fn Session.finish(mut s: Session) {
     s.lose { _ => true }
     loop {
-        let .Some(q) = s.queue.pop() else { return }
+        let .Some(q) = s.next_in_queue() else { return }
         s.unsaved = true
         s.events.push(.Published { ticket: q.ticket, outcome: .NotSent })
         continue()
@@ -1042,6 +1105,8 @@ pub fn Session.receive(mut s: Session, move p: Packet, now: u64) fails { Down } 
         let data = s.data_of(properties)?
         s.end_talk(data)?
     }
+    // The queue goes out after CONNACK, so what is in it has to be right to the second.
+    s.age(now, s.phase is .Connecting { .. })
     try { s.handle(move p)? } catch { error => fail Down.Protocol { error } }
 }
 
@@ -1142,6 +1207,7 @@ pub fn Session.awaits_ping(s: Session) -> bool { s.ping_since.is_some() }
 /// and pass that to `disconnected`. A ping goes out when either direction was silent for a while, so
 /// a dead connection is noticed even by a client that only publishes at QoS 0 (3.1.2.10).
 pub fn Session.tick(mut s: Session, now: u64) fails { Down } {
+    s.age(now, false)
     if s.is_online() && !s.talk.is_empty() && now >= s.talk[0].since + s.options.reply_timeout { fail Down.NoReply }
     let .Some(at) = s.quiet_deadline() else { return }
     if now < at { return }

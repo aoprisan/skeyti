@@ -314,6 +314,7 @@ priv fn add(a: u64, b: u64) -> u64 { if a > 18446744073709551615 - b { 184467440
 
 /// One wait, ending at `end` or when a timer is due, and the work it brought.
 priv fn Client.turn(mut c: Client, now: u64, end: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Store } fails { Down } {
+    c.session.age(now, false)
     match c.link {
         .Stopped => { let _ = c.wait_for(false, false, left(now, end))? },
         .Waiting(until) => if now >= until { c.record()?; c.look_up()?; c.dial()? } else { let _ = c.wait_for(false, false, left(now, std.num.min(until, end)))? },

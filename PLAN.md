@@ -28,5 +28,6 @@ All milestones are done.
 21. **A showcase.** Done: `showcase/`, a greenhouse with kvisl and leikari, ADR 0019. `just showcase` runs it against Mosquitto.
 22. **Waking and ending.** Done: `waker()`, cancelled scopes and SIGTERM, ADR 0020.
 23. **Fit for daily use.** Done: sanitizers and all but one of the interop runs in CI, `just deep` every night with new input, changelog and security policy.
+24. **Long offline.** Done: a queue bounded in bytes, and messages that get too old, `queue_tests.blood`, ADR 0021.
 
 Out of scope: a broker.

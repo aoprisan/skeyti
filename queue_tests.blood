@@ -1,0 +1,179 @@
+/// The queue of publishes that wait: its bound in bytes, and messages that are too old to send.
+namespace skeyti.tests
+
+/// `size` bytes on `topic`, which are worth nothing after `seconds`.
+fn fading(topic: str, size: u64, seconds: u32) -> skeyti.Message {
+    skeyti.Message { topic: topic.clone(), payload: std.bytes.of_str("x".repeat(size)), qos: 1, properties: [.MessageExpiry(seconds)] }
+}
+
+/// The topics of all PUBLISH packets in `all`, each with its `MessageExpiry`.
+fn lives(all: Vec<skeyti.Packet>) -> Vec<(str, Option<u32>)> {
+    let out: Vec<(str, Option<u32>)> = []
+    for p in all {
+        if p is .Publish(m) {
+            let left: Option<u32> = .None
+            for x in m.properties { if x is .MessageExpiry(n) { left = .Some(n) } }
+            out.push((m.topic.clone(), left))
+        }
+    }
+    out
+}
+
+fn is_full(mut s: skeyti.Session, m: skeyti.Message) -> bool { (try s.publish(m)) is .Err(.QueueFull) }
+
+test "the queue is bounded by bytes too, and has room again when it empties" {
+    // A publish of 10 bytes on "a" over 3.1.1 has 15: two for the length of the topic, its byte, two for the identifier.
+    let o = skeyti.Options { connect: skeyti.Connect { client_id: "c", clean_session: false }, window: 1, max_queue_bytes: 35 }
+    let s = skeyti.Session.new(move o)?
+    let ten = skeyti.Message { topic: "a", payload: std.bytes.of_str("0123456789"), qos: 1 }
+    let _ = s.publish(ten)?
+    let _ = s.publish(ten)?
+    assert is_full(mut s, ten)
+    let _ = s.publish(skeyti.Message { topic: "a", payload: [], qos: 1 })?
+    assert is_full(mut s, msg("a", 1)) && s.unfinished() == 3
+    // Counted anew after a restart, also when the limit is lower by then.
+    let small = skeyti.Options { connect: skeyti.Connect { client_id: "c", clean_session: false }, window: 1, max_queue_bytes: 20 }
+    let back = skeyti.Session.restore(move small, s.save())?
+    assert back.unfinished() == 3 && is_full(mut back, msg("a", 1))
+    // One goes out, which leaves room for one.
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, .ConnAck(.Accepted(true))) == .None
+    let _ = s.publish(ten)?
+    assert is_full(mut s, ten)
+}
+
+test "a message too large for the queue is sent when it does not have to wait" {
+    let o = skeyti.Options { connect: skeyti.Connect { client_id: "c", clean_session: false }, max_queue_bytes: 10 }
+    let s = skeyti.Session.new(move o)?
+    let big = skeyti.Message { topic: "a", payload: std.bytes.of_str("0123456789"), qos: 1 }
+    assert is_full(mut s, big)
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, .ConnAck(.Accepted(true))) == .None
+    let _ = s.publish(big)?
+    assert deliveries(sent(mut s)) == [skeyti.Delivery.AtLeastOnce { id: 1, dup: false }]
+}
+
+test "MQTT 5 3.3.2.3.3: time in the queue is taken off, and what is too old is not sent" {
+    let s = skeyti.Session.new(options5(false, []))?
+    let short = s.publish(fading("short", 1, 5))?
+    let _ = s.publish(fading("long", 1, 60))?
+    let _ = s.publish(msg("ever", 1))?
+    assert ticks(mut s, 100)
+    assert ticks(mut s, 4 * skeyti.SECOND + 100) && events(mut s) == []
+    // It runs out while there is no connection, and leaves the queue then.
+    assert ticks(mut s, 6 * skeyti.SECOND) && s.unfinished() == 3
+    assert events(mut s) == [skeyti.Event.Published { ticket: short, outcome: .Expired }]
+    s.connected(9 * skeyti.SECOND)
+    let _ = sent(mut s)
+    // Not a second passed since the last look at the queue would be noticed otherwise.
+    try { s.receive(welcome(true, []), 10 * skeyti.SECOND + 200)? } catch { _ => assert false }
+    assert lives(sent(mut s)) == [("long", .Some(50)), ("ever", .None)]
+}
+
+test "what is sent at once keeps its whole expiry, and so does a second copy" {
+    let s = online5([])?
+    let _ = s.publish(fading("a", 1, 5))?
+    assert lives(sent(mut s)) == [("a", .Some(5))]
+    s.disconnected(.ServerClosed)
+    assert ticks(mut s, 100 * skeyti.SECOND)
+    greet_at(mut s, 100 * skeyti.SECOND)
+    // The server may have it already, so this has to end with an answer (4.4). It is the server's to drop.
+    assert lives(sent(mut s)) == [("a", .Some(5))]
+}
+
+fn greet_at(mut s: skeyti.Session, now: u64) {
+    s.connected(now)
+    let _ = sent(mut s)
+    try { s.receive(welcome(true, []), now)? } catch { _ => assert false }
+}
+
+/// What a plain list says about the queue.
+struct Plain { topic: str, ticket: skeyti.Ticket, left: Option<u64>, seen: Option<u64>, size: u64 }
+
+test "whatever comes and goes, the queue is what a plain list says" {
+    verify.property(seed: 81, trials: 800) { mut t =>
+        let o = options5(false, [])
+        o.max_queue_bytes = 120
+        o.max_queue = 6
+        let s = try { skeyti.Session.new(move o)? } catch { _ => return false }
+        let list: Vec<Plain> = []
+        let now: u64 = 0
+        for i in 0..t.pick(40) {
+            match t.pick(3) {
+                0 | 1 => {
+                    let life = t.pick(6)
+                    let topic = "t$i"
+                    let m = if life == 0 { skeyti.Message { topic: topic.clone(), payload: std.bytes.of_str("x".repeat(t.pick(40))), qos: 1 } } else { fading(topic, t.pick(40), life.to_u32()) }
+                    // Topic, identifier, payload, then one byte or six of properties.
+                    let size = 2 + topic.len() + 2 + m.payload.len() + (if life == 0 { 1u64 } else { 6 })
+                    let used: u64 = 0
+                    for p in list { used += p.size }
+                    let fits = list.len() < 6 && used + size <= 120
+                    match try s.publish(m) {
+                        .Ok(ticket) => {
+                            if !fits { return false }
+                            list.push(Plain { topic, ticket, left: if life == 0 { .None } else { .Some(life * skeyti.SECOND) }, seen: .None, size })
+                        },
+                        .Err(why) => if fits || !(why is .QueueFull) { return false },
+                    }
+                },
+                _ => {
+                    // At least a second, or the session does not look.
+                    now += skeyti.SECOND * (1 + t.pick(3)) + t.pick(1000)
+                    if !ticks(mut s, now) { return false }
+                    let over: Vec<skeyti.Event> = []
+                    let kept: Vec<Plain> = []
+                    for p in move list {
+                        let seen = p.seen ?? now
+                        if p.left is .Some(left) && p.seen.is_some() && now - seen >= left {
+                            over.push(.Published { ticket: p.ticket, outcome: .Expired })
+                        } else {
+                            kept.push(Plain { topic: p.topic, ticket: p.ticket, left: p.left, seen: .Some(seen), size: p.size })
+                        }
+                    }
+                    list = move kept
+                    if events(mut s) != over { return false }
+                },
+            }
+        }
+        if s.unfinished() != list.len() { return false }
+        greet_at(mut s, now)
+        let want: Vec<(str, Option<u32>)> = []
+        for p in list {
+            want.push((p.topic.clone(), if p.left is .Some(left) { .Some(((left - (now - (p.seen ?? now)) + skeyti.SECOND - 1) / skeyti.SECOND).to_u32()) } else { .None }))
+        }
+        lives(sent(mut s)) == want
+    }
+}
+
+test "a device that was offline does not send what is too old" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        // Nobody listens yet.
+        let c = client5()?
+        errdefer { let _ = c.close() }
+        let old = c.publish(fading("n", 2, 30))?
+        let young = c.publish(fading("n", 2, 300))?
+        let expired = false
+        let end = std.sys.Clock.now() + 60 * skeyti.SECOND
+        while std.sys.Clock.now() < end {
+            if move c.next(skeyti.SECOND) is .Some(.Published { ticket, outcome }) {
+                assert ticket == old && outcome == .Expired
+                assert std.sys.Clock.now() + 28 * skeyti.SECOND <= end
+                expired = true
+            }
+        }
+        assert expired && c.unfinished() == 1
+        let v = Server.start()?
+        v.speak5([])
+        v.peer = []
+        let outcome: Option<skeyti.Outcome> = .None
+        for _ in 0..40 {
+            if run(mut c, mut v, 5 * skeyti.SECOND) is .Some(.Published { ticket, outcome: how }) { assert ticket == young; outcome = .Some(how); break }
+        }
+        assert outcome == .Some(.Acknowledged)
+        let _ = c.close()
+        v.stop()
+    }
+}

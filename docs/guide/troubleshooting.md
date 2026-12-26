@@ -65,7 +65,7 @@ wakes the client: see the [README](../../README.md#with-other-threads-and-at-the
 **`publish` fails with `Offline`.** At QoS 0 nothing waits for a connection. Publish after `Connected`, or use QoS 1.
 
 **`publish` fails with `QueueFull`.** You publish faster than the broker takes it, or were offline for long. Wait, drop something, or
-raise `max_queue`.
+raise `max_queue` or `max_queue_bytes`. With MQTT 5 a `MessageExpiry` makes old messages leave by themselves.
 
 **It is slow with TLS and Mosquitto.** Put `set_tcp_nodelay true` in Mosquitto's configuration.
 

@@ -29,6 +29,7 @@ Times are in nanoseconds; `skeyti.SECOND` is one second.
 | `connect` | | `Connect`, below |
 | `window` | 20 | Publishes at QoS 1 and 2 on their way at once, 1 to 1024 |
 | `max_queue` | 1000 | Publishes at QoS 1 and 2 that may wait |
+| `max_queue_bytes` | 16 MiB | How large those may be together |
 | `reply_timeout` | 10 s | For the answer to CONNECT and to a ping |
 | `will_on_leaving` | `false` | Publishes the will also when you leave on purpose |
 | `aliases_in`, `aliases_out` | 0 | MQTT 5: long topics as numbers |
@@ -108,6 +109,7 @@ It does not subscribe: call `client.subscribe` as well.
 | `Unknown` | nobody can tell | [Why](how-it-works.md#why-there-is-an-unknown) |
 | `NotSent` | no | It never left the queue |
 | `Refused { reason }` | no | MQTT 5 |
+| `Expired` | no | MQTT 5: it waited for longer than its `MessageExpiry` |
 
 ## `Store`
 

@@ -120,7 +120,7 @@ test "the saved form, byte by byte" {
     let t = s.publish(skeyti.Message { topic: "a", payload: [7], qos: 2, retain: true })?
     assert t.number() == 1
     let want: Vec<u8> = std.bytes.of_str("SKEYTI")
-    want.push_bytes([3u8, 0, 1, 'c', 0])
+    want.push_bytes([4u8, 0, 1, 'c', 0])
     want.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 2, 0, 1])                                     // next ticket, next identifier
     want.push_bytes([0u8, 0, 0, 0])                                                       // in flight
     want.push_bytes([0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 1, 'a', 0, 0, 0, 1, 7, 0]) // queued, without properties
@@ -151,6 +151,22 @@ test "the form without identifiers to be freed is still read, and one that is fr
     twice.push_bytes([0u8, 0, 0, 0])
     put_sum(mut twice)
     assert refusal(twice, "c") == .Some(.Damaged)
+}
+
+test "an expired outcome comes back, but not from a form that had none" {
+    let s = skeyti.Session.new(options5(false, []))?
+    let t = s.publish(fading("a", 1, 2))?
+    let _ = ticks(mut s, 0)
+    let _ = ticks(mut s, 2 * skeyti.SECOND)
+    let new = s.save()
+    let back = skeyti.Session.restore(options5(false, []), new)?
+    assert back.unfinished() == 1
+    assert events(mut back) == [skeyti.Event.Published { ticket: t, outcome: .Expired }]
+    let old = new.view_of()[0..new.len() - 4].to_vec()
+    old[6] = 3
+    put_sum(mut old)
+    let why: Option<skeyti.RestoreError> = try { let _ = skeyti.Session.restore(options5(false, []), old)?; .None } catch { skeyti.RestoreError.Damaged => .Some(.Damaged), _ => .None }
+    assert why == .Some(.Damaged)
 }
 
 test "the form before MQTT 5 is still read" {

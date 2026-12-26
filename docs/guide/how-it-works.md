@@ -113,9 +113,10 @@ flowchart LR
     S -->|"the broker<br/>said no"| R["<b>Refused</b>"]
     Q -->|"over a limit of<br/>the broker"| R
     Q -->|"closed without<br/>a store"| N["<b>NotSent</b>"]
+    Q -->|"too old"| X["<b>Expired</b>"]
 ```
 
-After a cut with the session kept, a publish that was *sent* is sent once more. `Refused` exists only with MQTT 5.
+After a cut with the session kept, a publish that was *sent* is sent once more. `Refused` and `Expired` exist only with MQTT 5.
 
 Each publish at QoS 1 or 2 ends in exactly one `Published` event with its ticket. At QoS 0 there is none.
 At most 20 are on their way at once; that is the `window`.
