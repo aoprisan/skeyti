@@ -29,12 +29,8 @@ fn reading(m: skeyti.Message) -> Option<showcase.works.Reading> {
 /// What the MQTT side has seen.
 struct Tally { readings: u64 = 0, odd: u64 = 0, no_room: u64 = 0, late: u64 = 0, posts: u64 = 0, unknown: u64 = 0 }
 
-fn heed(mut c: skeyti.Client, move event: skeyti.Event, readings: std.sync.Channel<kvisl.Stamped<showcase.works.Reading>>, mut t: Tally) needs { std.sys.Stdio } {
+fn heed(move event: skeyti.Event, readings: std.sync.Channel<kvisl.Stamped<showcase.works.Reading>>, mut t: Tally) needs { std.sys.Stdio } {
     match move event {
-        .Connected(session_present) => if !session_present {
-            let asked = try c.subscribe([skeyti.Subscription { filter: FILTER, qos: 1 }])
-            if !(asked is .Ok(_)) { say("cannot subscribe") }
-        },
         .Subscribed { .. } => say("watching"),
         .Disconnected(why) => say("no connection: $why"),
         .Published { outcome, .. } => if outcome is .Acknowledged { t.posts += 1 } else { t.unknown += 1 },
@@ -95,7 +91,7 @@ fn serve(mut c: skeyti.Client, waker: std.sys.Waker, seconds: u64) -> (leikari.E
             }
             publish(mut c, mut held)
             // The carrier wakes it for a post. A second is for the end, which nobody announces.
-            if move c.next(skeyti.SECOND) is .Some(event) { heed(mut c, move event, readings, mut tally) }
+            if move c.next(skeyti.SECOND) is .Some(event) { heed(move event, readings, mut tally) }
         }
         // If the client stopped for good, let the works end too.
         std.sync.Channel.close(readings)
@@ -112,11 +108,13 @@ fn serve(mut c: skeyti.Client, waker: std.sys.Waker, seconds: u64) -> (leikari.E
 
 fn watch(address: str, seconds: u64) -> u8
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, skeyti.Store }
-    fails { skeyti.EncodeError, skeyti.RestoreError, std.Malformed, std.sys.IoError }
+    fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.RequestError, std.Malformed, std.sys.IoError }
 {
     let connect = skeyti.Connect { client_id: "greenhouse-watch" }
-    let c = skeyti.Client.new(skeyti.Place.parse(address)?, skeyti.ClientOptions { session: skeyti.Options { connect: move connect } })?
+    let c = skeyti.Client.new(skeyti.Place.parse(address)?, skeyti.ClientOptions { session: skeyti.Options { connect: move connect, resubscribe: true } })?
     errdefer { let _ = c.close() }
+    // Once: the client repeats it when the server forgot.
+    let _ = c.subscribe([skeyti.Subscription { filter: FILTER, qos: 1 }])?
     let waker = c.waker()?
     let (exit, t) = serve(mut c, waker, seconds)
     std.sys.Waker.release(move waker)

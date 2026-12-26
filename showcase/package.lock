@@ -21,10 +21,10 @@ Lock {
     LockedDep {
       name: "skeyti"
       url: "https://github.com/aoprisan/skeyti"
-      version: "0.2.0"
-      ref: "refs/tags/v0.2.0"
-      commit: "0132f07af58959ff25f9b38e2b434ccfa34d2e25"
-      hash: "blake3:bb785f58a612c279f411e69c3f90f0364e0a4b4eda43385d5fdc8b1385b337fd"
+      version: "0.3.0"
+      ref: "refs/tags/v0.3.0"
+      commit: "d22066deca0268fabba6d71c47468ef9d6bd049e"
+      hash: "blake3:d09c04237a319b2b3634814166a49ef88f4742cb6dd73e1fea4fda66495e231e"
       deps: ["tls"]
       caps: [.Clock, .Fs, .Net, .Random]
     }

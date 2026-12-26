@@ -15,7 +15,7 @@ flowchart LR
     C -- "averages, silent, back" --> B
 ```
 
-- **skeyti** talks to the broker and connects again when it is lost.
+- **skeyti** talks to the broker and connects and subscribes again when it is lost.
 - **kvisl** makes streams of the readings: `tumbling_fold_by_live` for the average of each bed, `quiet_by_live` for beds that have gone silent, and `every` for the heartbeat.
 - **leikari** runs the keeper, whose pretend journal breaks at every sixth entry. The keeper crashes, starts over with a new journal, and goes on with its mail.
 
