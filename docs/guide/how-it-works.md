@@ -51,6 +51,7 @@ What follows from it:
 
 - Call `next` often. If you stay away longer than the keep-alive, 60 seconds by default, the broker thinks you are gone.
 - Take events until `next` returns `None`. No more is read from the network while events wait for you.
+- Another thread can end the wait with a `waker()`, and a cancelled task scope ends it too.
 - `next` can take longer than its timeout in one case: looking up the broker's name while there is no connection.
 
 ## The life of a connection

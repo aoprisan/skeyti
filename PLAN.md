@@ -26,5 +26,7 @@ All milestones are done.
     matter for the speed (ADR 0018). `just bench` measures the pure layers.
 20. **Blood 0.0.23.** Done. It repairs loops that 0.0.22 compiled wrongly. No code had to change.
 21. **A showcase.** Done: `showcase/`, a greenhouse with kvisl and leikari, ADR 0019. `just showcase` runs it against Mosquitto.
+22. **Waking and ending.** Done: `waker()`, cancelled scopes and SIGTERM, ADR 0020.
+23. **Fit for daily use.** Done: sanitizers and all but one of the interop runs in CI, `just deep` every night with new input, changelog and security policy.
 
 Out of scope: a broker.

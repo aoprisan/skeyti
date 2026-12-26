@@ -443,3 +443,22 @@ test "Sparkplug host: cuts, lost messages and its own death" (seed: u64) {
         assert watch(seed, faults, true)? == ""
     }
 }
+
+test "Sparkplug host: a waker ends the wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let v = skeyti.tests.Server.start()?
+        v.listens = true
+        let h = HostApp.new(.Address(std.sys.SocketAddr.localhost(skeyti.tests.PORT)), host_options(skeyti.SECOND))?
+        errdefer { h.close() }
+        let w = h.waker()?
+        for _ in 0..200 { v.serve(); let _ = h.next(10 * skeyti.tests.MS) }
+        assert h.is_online()
+        let from = std.sys.Clock.now()
+        w.wake()
+        assert h.next(skeyti.SECOND) == .None && std.sys.Clock.now() == from
+        assert h.next(skeyti.SECOND) == .None && std.sys.Clock.now() == from + skeyti.SECOND
+        std.sys.Waker.release(move w)
+        h.close()
+        v.stop()
+    }
+}

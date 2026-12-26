@@ -26,25 +26,12 @@ jobs:
             flags: ""
           - build: release
             flags: --release
-    env:
-      # Keep the version the same as `toolchain` in workspace.blood, and change the checksum with it.
-      BLOOD_VERSION: 0.0.23
-      INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # The installer checks the compiler against the checksums of its release.
-      - name: Install Blood
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
-          echo "$INSTALLER_SHA256  $RUNNER_TEMP/install.sh" | sha256sum --check
-          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-
-      - name: Fetch dependencies
-        run: blood pkg fetch
+      - uses: ./.github/actions/blood
 
       - name: Check
         run: blood check
@@ -57,3 +44,58 @@ jobs:
         if: matrix.build == 'dev'
         working-directory: showcase
         run: blood pkg fetch && blood check && blood test && blood build showcase.greenhouse.main -o "$RUNNER_TEMP/greenhouse"
+
+  sanitizers:
+    name: ${{ matrix.sanitizer }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [asan, tsan]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: sudo apt-get update -q && sudo apt-get install -yq clang-18 libclang-rt-18-dev
+      - run: blood test --${{ matrix.sanitizer }}
+
+  # Each starts brokers of its own on 127.0.0.1.
+  interop:
+    name: interop (${{ matrix.name }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: mosquitto, run: interop/run.sh }
+          - { name: tls, run: interop/tls.sh }
+          - { name: scram, run: interop/scram.sh }
+          - { name: sparkplug, run: interop/sparkplug.sh }
+          - { name: tutorials, run: docs/check.sh }
+          - { name: showcase, run: showcase/check.sh }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - name: Install Mosquitto
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq mosquitto mosquitto-clients mosquitto-dev libmosquitto-dev libssl-dev
+          sudo systemctl stop mosquitto
+      - name: Fetch what the showcase needs
+        if: matrix.name == 'showcase'
+        working-directory: showcase
+        run: blood pkg fetch
+      - name: Install the other side's Sparkplug
+        if: matrix.name == 'sparkplug'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install paho-mqtt==1.6.1 protobuf==7.37.1 pysparkplug==0.6.1
+          echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+      - run: ${{ matrix.run }}

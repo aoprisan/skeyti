@@ -19,6 +19,15 @@ ci: check test
 bench:
     blood bench
 
+# The property tests on input that nobody has tried yet, `times` as much of it
+deep times="30":
+    tools/deep.py {{times}}
+
+# Memory errors, then data races; needs clang's runtime (libclang-rt-18-dev on Ubuntu)
+sanitize:
+    blood test --asan
+    blood test --tsan
+
 lint:
     blood lint
 

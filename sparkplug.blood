@@ -600,6 +600,9 @@ pub fn EdgeNode.server(n: EdgeNode) -> skeyti.Place { n.servers[n.walk.at].place
 /// identifier took over: that is a second node with this name, and it would be there on the next server too.
 pub fn EdgeNode.is_stopped(n: EdgeNode) -> bool { n.client.is_stopped() }
 
+/// See `skeyti.Client.waker`.
+pub fn EdgeNode.waker(mut n: EdgeNode) -> std.sys.Waker fails { std.sys.IoError } { n.client.waker()? }
+
 /// Reports new values of the node itself, or of a device. While the node is live they are sent at
 /// once, in one message. Otherwise the last value of each metric is kept and goes out with the next
 /// birth, and values in between are gone: see `report_history`.
@@ -673,7 +676,7 @@ pub fn EdgeNode.next(mut n: EdgeNode, timeout: u64) -> Option<EdgeEvent> needs {
         let got = n.client.next(wait)
         match move got {
             .Some(e) => n.handle(move e),
-            .None => if std.sys.Clock.now() - start >= timeout && n.events.is_empty() { return .None },
+            .None => if (n.client.was_roused() || std.sys.Clock.now() - start >= timeout) && n.events.is_empty() { return .None },
         }
         continue()
     }
@@ -723,7 +726,7 @@ priv fn EdgeNode.is_deaf(mut n: EdgeNode) {
 /// To the next server, now that the connection is gone (tck-id-operational-behavior-edge-node-termination-host-offline-reconnect).
 priv fn EdgeNode.move_on(mut n: EdgeNode) needs { std.sys.Clock } {
     let last = n.walk.at
-    let .Some(soon) = n.walk.leave(n.client.is_stopped()) else { return }
+    let .Some(soon) = n.walk.leave(n.client.gave_up()) else { return }
     if n.walk.at == last { return }
     n.edge.server = n.walk.at
     let websocket = std.mem.replace(mut n.servers[n.walk.at].websocket, [])

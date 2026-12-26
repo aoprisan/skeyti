@@ -8,6 +8,18 @@ The name: Icelandic for "message" or "telegram".
 
 **[Tutorials and guides](docs/README.md)**: first messages, surviving crashes, TLS, Sparkplug, how it works, and what to do when it does not.
 
+## Status
+
+Version 0.1, for Blood 0.0.23 only. Within the limits below it is meant to be complete and to stay up, and this is what is checked:
+
+- **On every push:** all tests in dev and release, also with the address and thread sanitizers; the tutorials, Mosquitto with cut
+  connections and killed clients, TLS, SCRAM, and Sparkplug against another implementation.
+- **Every night:** the property tests with thousands of inputs that nobody has tried, and the connection tests on new bad networks.
+- **By model:** the QoS promises, over every order of events in a small world (`model_tests.blood`).
+
+What we cannot give is what Blood itself does not have yet: a stable compiler, and cryptography that somebody has audited. How the
+version numbers work is in the [changelog](CHANGELOG.md), how to report a weakness in [SECURITY.md](SECURITY.md).
+
 ## Limits
 
 - **Blood's own TLS and cryptography are unaudited** and, in their authors' words, early pre-alpha and not for
@@ -40,7 +52,7 @@ The name: Icelandic for "message" or "telegram".
 - **Sparkplug without metadata and extensions.** An edge node can have several servers, a `HostApp` has one.
   The official test kit was not run. Values that change while the node is offline are lost, except the last
   of each metric, unless you keep them yourself.
-- **Looking up a name blocks.** `next` can then take longer than its timeout, but only while there is no
+- **Looking up a name blocks.** `next` can then take longer than its timeout, and nothing can end it, but only while there is no
   connection. Give an address if that is too long. Without TLS nothing proves that the name led to your server.
 - **Do not go back from this version's session file to an older one's.** It reads old files; old versions refuse its files.
 - Tested on Linux, against the simulated network and Mosquitto 2.0.18, for SCRAM with a plugin of our own in it. mochi-mqtt 2.7.9 was tried with MQTT 5
@@ -72,6 +84,19 @@ fn report() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyt
 
 `Client` is linear: a program that forgets to `close` it does not compile. `close` returns the outcome of
 everything still open.
+
+### With other threads, and at the end
+
+One thread owns the client. Others put what they want to publish in a `std.sync.Channel` and then wake it:
+
+```blood
+let w = c.waker()?          // on the thread of the client; `release` it at the end
+outbox.send(text)?          // on another thread: first the message,
+w.wake()                    // then the wake. `next` returns `None` at once, and the client looks into the channel
+```
+
+When the task scope around the client is cancelled, `next` returns too and `is_stopped()` is true, so the loop above ends and
+`close` says goodbye. To end at SIGTERM or Ctrl-C, watch `std.sys.Signals`: [`examples/service.blood`](examples/service.blood) does it.
 
 ### Many subscriptions
 
@@ -338,6 +363,7 @@ just interop-mochi   # against a mochi-mqtt broker that it builds; needs go and 
 just interop-scram   # a SCRAM login at Mosquitto; also needs a C compiler and the headers of mosquitto and OpenSSL
 just interop-tls   # TLS at Mosquitto and OpenSSL; needs openssl 3
 just interop-sparkplug   # also needs paho-mqtt and pysparkplug for python3
+just deep      # the property tests on 30 times as much new input, a few minutes
 just showcase  # the greenhouse below; needs mosquitto and its clients
 ```
 

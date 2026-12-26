@@ -80,6 +80,9 @@ pub linear struct Client {
     priv online_since: Option<u64>,
     priv connects: u64,
     priv rng: u64,
+    /// A `waker` was used since `next` last looked, and whether that is why it last came back.
+    priv roused: bool,
+    priv rose: bool,
 }
 
 /// A client for the server at `place`. It connects on the first `next`. When the `Store` holds a
@@ -107,7 +110,7 @@ pub fn Client.new(move place: Place, move options: ClientOptions) -> Client need
         session, websocket, channel, decoder: Decoder.speaking(version, max_packet), version, place, addresses: [], address: .None, avoid: .None, max_packet, dial_timeout, backoff, poller, ready: [],
         link: .Waiting(now), fd: .None, watching: (false, false),
         out: std.bytes.Bytes.new(), out_at: 0, scratch: std.bytes.Bytes.new(),
-        last_wait: 0, wait_before: 0, online_since: .None, connects: 0, rng: if rng == 0 { 1 } else { rng },
+        last_wait: 0, wait_before: 0, online_since: .None, connects: 0, rng: if rng == 0 { 1 } else { rng }, roused: false, rose: false,
     }
 }
 
@@ -161,8 +164,21 @@ fn Client.aim(mut c: Client, place: Place, move websocket: Vec<WebSocket>, soon:
 pub fn Client.server_properties(c: Client) -> Vec<Property> { c.session.server_properties() }
 
 /// Whether the client gave up, because the server refused it for good or, with MQTT 5, told it not to
-/// come back. `next` then only waits.
-pub fn Client.is_stopped(c: Client) -> bool { c.link is .Stopped }
+/// come back. `next` then only waits. Also true once the task scope around the caller was cancelled: then
+/// `next` comes back at once, and it is time to `close`.
+pub fn Client.is_stopped(c: Client) -> bool { c.gave_up() || std.tasks.scope_cancelled() }
+
+fn Client.gave_up(c: Client) -> bool { c.link is .Stopped }
+
+/// Something that ends the wait in `next`, for other threads: `next` answers `.None` early. Use it when there
+/// is something for the client to do, such as a message in a channel that this thread is to publish.
+///
+/// A wake while nobody waits is kept for the next wait, and several count as one. Lend it to a `fork`, or give
+/// each thread its own with `share`. `release` every one of them. After `close` it does nothing.
+pub fn Client.waker(mut c: Client) -> std.sys.Waker fails { std.sys.IoError } { c.poller.waker(std.sys.WAKE_TOKEN)? }
+
+/// Whether the last `next` came back because of a `waker`, or because its scope was cancelled.
+fn Client.was_roused(c: Client) -> bool { c.rose }
 
 /// QoS 1 and 2 publishes whose outcome `next` has not given yet.
 pub fn Client.unfinished(c: Client) -> u64 { c.session.unfinished() }
@@ -188,8 +204,11 @@ pub fn Client.unsubscribe(mut c: Client, filters: Vec<str>) -> Ticket fails { Re
 /// again: reading, writing, saving, keep-alive and reconnecting only happen in here. With a store,
 /// calling it again also says that the last event was dealt with: one that was not comes again after
 /// a restart. Only looking up the server's name can take longer than `timeout`, while there is no connection.
+///
+/// It comes back early with `.None` when a `waker` was used or the task scope was cancelled.
 pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Store } {
     let end = add(std.sys.Clock.now(), timeout)
+    c.rose = false
     loop {
         // An event that is already waiting comes first. Nothing more is read before the application
         // has taken them all, which bounds how many there can be.
@@ -203,6 +222,11 @@ pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys
         } catch { why => .Some(why) }
         if failed is .Some(why) { c.drop_link(why) }
         if c.session.has_event() { return c.session.take_event() }
+        if c.roused || std.tasks.scope_cancelled() {
+            c.roused = false
+            c.rose = true
+            return .None
+        }
         if std.sys.Clock.now() >= end { return .None }
         continue()
     }
@@ -356,7 +380,10 @@ priv fn Client.wait_for(mut c: Client, read: bool, write: bool, timeout: u64) ->
                 }
             }
         }
-        std.sys.Poll.wait(mut c.poller, mut c.ready, .Some(timeout))? > 0
+        let _ = std.sys.Poll.wait(mut c.poller, mut c.ready, .Some(timeout))?
+        let ready = false
+        for e in c.ready { if e.token == std.sys.WAKE_TOKEN { c.roused = true } else { ready = true } }
+        ready
     } catch { e => fail network(e) }
 }
 

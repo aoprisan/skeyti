@@ -1,0 +1,119 @@
+/// The client among other threads, on real sockets: a waker, and what a cancelled scope does.
+namespace examples.threads_tests
+
+const MS: u64 = 1000000
+
+/// Lets one client in and gives all that it says, until it hangs up. At most five seconds.
+fn serve_one(listener: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let heard = std.bytes.Bytes.new()
+    let greeted = false
+    let n: u64 = 1
+    while n > 0 {
+        n = std.sys.Net.recv_upto(conn, mut heard, 4096)?
+        // CONNACK, no session.
+        if !greeted && n > 0 { greeted = true; std.sys.Net.send(conn, [0x20u8, 2, 0, 0])? }
+    }
+    let all: Vec<u8> = []
+    for i in 0..heard.len() { all.push(heard.byte(i)) }
+    all
+}
+
+fn client(port: u16) -> skeyti.Client needs { std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
+    let connect = skeyti.Connect { client_id: "threads" }
+    skeyti.Client.new(.Address(std.sys.SocketAddr.localhost(port)), skeyti.ClientOptions { session: skeyti.Options { connect: move connect } })?
+}
+
+fn said_goodbye(heard: Vec<u8>) -> bool { heard.len() >= 2 && heard[heard.len() - 2] == 0xE0 && heard[heard.len() - 1] == 0 }
+
+/// A program that only looks at `is_stopped`, with waits of a minute. Gives how long it took to end after
+/// `connected`, how often it went round, and whether it got that far.
+fn loop_until_stopped(port: u16, connected: std.sync.Channel<u64>) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+    let rounds: u64 = 0
+    try {
+        let c = client(port)?
+        while !c.is_stopped() {
+            if c.next(60 * skeyti.SECOND) is .Some(.Connected(_)) { let _ = connected.send(1) }
+            rounds += 1
+        }
+        let _ = c.close()
+    } catch { _ => { let _ = connected.send(0) } }
+    rounds
+}
+
+@timeout(ms: 20000)
+test "cancelling the scope ends a client that waits, with a goodbye to the server" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, skeyti.NoStore } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(listener)
+        let port = std.sys.Net.local_port(listener)?
+        let connected = std.sync.Channel.new<u64>(1)
+        let from: u64 = 0
+        let heard = scope {
+            // The server has a scope of its own, or it would be cancelled as well.
+            let server = fork { try { serve_one(listener)? } catch { _ => [] } }
+            scope {
+                let program = fork { let _ = loop_until_stopped(port, connected) }
+                assert try { connected.recv()? } catch { _ => 0 } == 1
+                std.sys.Clock.sleep(std.time.nanos(50 * MS))
+                from = std.sys.Clock.now()
+                std.tasks.Task.cancel(move program)
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+        // It would have waited for a minute.
+        assert std.sys.Clock.now() - from < 3 * skeyti.SECOND
+        assert said_goodbye(heard)
+        std.sync.Channel.release(move connected)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+@timeout(ms: 20000)
+test "another thread hands over messages and wakes the client" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, skeyti.NoStore } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(listener)
+        let port = std.sys.Net.local_port(listener)?
+        let outbox = std.sync.Channel.new<str>(4)
+        errdefer std.sync.Channel.release(outbox)
+        let c = client(port)?
+        errdefer { let _ = c.close() }
+        let w = c.waker()?
+        let from = std.sys.Clock.now()
+        let heard = scope {
+            let server = fork { try { serve_one(listener)? } catch { _ => [] } }
+            let worker = fork {
+                for i in 0..20 {
+                    std.sys.Clock.sleep(std.time.nanos(2 * MS))
+                    let _ = outbox.send("message $i")
+                    w.wake()
+                }
+                std.sync.Channel.close(outbox)
+                w.wake()
+            }
+            let open = true
+            while open {
+                // Without the waker each of these would take a minute.
+                let _ = c.next(60 * skeyti.SECOND)
+                while c.is_online() {
+                    match move outbox.try_recv() {
+                        .Ok(text) => { let _ = try c.publish(skeyti.Message { topic: "t", payload: std.bytes.of_str(text) }) },
+                        .Err(why) => { if why is .Closed { open = false }; break },
+                    }
+                }
+            }
+            let _ = c.close()
+            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert std.sys.Clock.now() - from < 10 * skeyti.SECOND
+        let text = std.text.from_utf8_lossy(heard)
+        for i in 0..20 { assert text.contains("message $i") }
+        assert said_goodbye(heard)
+        std.sys.Waker.release(move w)
+        std.sync.Channel.release(move outbox)
+        std.sys.Net.close_quiet(move listener)
+    }
+}

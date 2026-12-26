@@ -135,7 +135,8 @@ fn trip(seed: u64, faults: std.sim.NetFaults, v5: bool) -> str
         if turn == 4000 {
             std.sim.Env.set_net_faults(std.sim.NetFaults.none())
             std.sim.Env.heal_all()
-            // Now the host is on one server only.
+            // Now the host is on one server only: another than the only one where the node was so far.
+            if !lived[(goal + 1) % 3] && !lived[(goal + 2) % 3] { goal = (goal + 1) % 3 }
             for i in 0u64..3 { sites[i].v.manner = .Normal; sites[i].turn_host(i == goal) }
         }
         if turn % 7 == 0 && turn < 5500 { last = turn.to_i32(); n.report(.None, [Reading { name: "count", value: .Int32(last) }])? }

@@ -1,0 +1,61 @@
+/// service ADDRESS TOPIC
+///
+/// How a program that runs for ever ends well: it publishes how long it has been running, once a second, until it
+/// gets SIGTERM (as from systemd or `docker stop`) or SIGINT (Ctrl-C). Then it publishes `bye`, waits up to five
+/// seconds until the server has that, and says goodbye, so that its will is not published.
+namespace examples.service_cli
+
+/// Longer than this no signal has to wait.
+const LOOK: u64 = skeyti.SECOND / 5
+const PATIENCE: u64 = 5 * skeyti.SECOND
+
+fn tell(mut c: skeyti.Client, topic: str, text: str) {
+    let sent = try c.publish(skeyti.Message { topic: topic.clone(), payload: std.bytes.of_str(text), qos: 1 })
+    // `QueueFull`: we were offline for long. A real program decides here what it can do without.
+    let _ = sent
+}
+
+fn run(to: examples.Target, topic: str, watcher: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Signals, skeyti.Store }
+    fails { skeyti.TlsError, skeyti.EncodeError, skeyti.RestoreError, skeyti.WebSocketError, skeyti.ScramError, std.os.Errno, std.sys.IoError }
+{
+    let c = examples.connect(to, "", true)?
+    errdefer { let _ = c.close() }
+    let begun = std.sys.Clock.now()
+    let due = begun
+    // When to leave at the latest, once a signal has come.
+    let last: Option<u64> = .None
+    while !c.is_stopped() {
+        let now = std.sys.Clock.now()
+        if last is .Some(end) {
+            if c.unfinished() == 0 || now >= end { break }
+        } else {
+            let asked = std.sys.Signals.try_recv(watcher)?
+            if asked is .Some(signal) {
+                examples.complain("service: $signal, leaving")
+                tell(mut c, topic, "bye")
+                last = .Some(now + PATIENCE)
+            } else if now >= due {
+                tell(mut c, topic, "${(now - begun) / skeyti.SECOND}")
+                due = due + skeyti.SECOND
+            }
+        }
+        if move c.next(LOOK) is .Some(.Disconnected(why)) { examples.complain("service: disconnected: $why") }
+    }
+    let refused = c.is_stopped()
+    let _ = c.close()
+    if refused { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Signals, skeyti.Store } {
+    let a = std.os.args()
+    if a.len() == 2 && examples.target(a[0]) is .Some(to) {
+        return try {
+            let watcher = std.sys.Signals.open([.Term, .Int])?
+            defer std.sys.Signals.close(move watcher) ?? ()
+            run(to, a[1], watcher)?
+        } catch { _ => { examples.complain("service: cannot start"); 1 } }
+    }
+    examples.complain("usage: service ADDRESS TOPIC")
+    2
+}

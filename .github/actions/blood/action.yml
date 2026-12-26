@@ -1,0 +1,19 @@
+name: Blood
+description: Installs the pinned compiler and fetches the dependencies
+runs:
+  using: composite
+  steps:
+    # The installer checks the compiler against the checksums of its release.
+    - shell: bash
+      env:
+        # Keep the version the same as `toolchain` in workspace.blood, and change the checksum with it.
+        BLOOD_VERSION: 0.0.23
+        INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+      run: |
+        grep -q "toolchain: \"$BLOOD_VERSION\"" workspace.blood
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+        echo "$INSTALLER_SHA256  $RUNNER_TEMP/install.sh" | sha256sum --check
+        sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+    - shell: bash
+      run: blood pkg fetch

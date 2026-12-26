@@ -1,0 +1,48 @@
+/// Waking `next` from outside, on the simulated network. With real threads: `examples/threads_tests.blood`.
+namespace skeyti.tests
+
+test "a waker ends the wait at once, once for all that called, and only that wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let v = Server.start()?
+        let c = client(true)?
+        errdefer { let _ = c.close() }
+        let w = c.waker()?
+        errdefer std.sys.Waker.release(w)
+        // Before there is a connection.
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        let from = std.sys.Clock.now()
+        w.wake()
+        w.wake()
+        assert c.next(5 * skeyti.SECOND) == .None && std.sys.Clock.now() == from
+        assert c.next(5 * skeyti.SECOND) == .None && std.sys.Clock.now() == from + 5 * skeyti.SECOND
+        // An event that is there comes all the same.
+        let ticket = c.publish(numbered(1, 1))?
+        let _ = c.next(MS)
+        v.serve()
+        w.wake()
+        let events: Vec<skeyti.Event> = []
+        for _ in 0..3 { if move c.next(MS) is .Some(e) { events.push(move e) } }
+        assert events == [skeyti.Event.Published { ticket, outcome: .Acknowledged }]
+        // After the end it does nothing.
+        let _ = c.close()
+        w.wake()
+        std.sys.Waker.release(move w)
+        v.stop()
+    }
+}
+
+test "a waker ends the wait for the next attempt, but not the wait of the backoff" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let c = client(true)?
+        errdefer { let _ = c.close() }
+        let w = c.waker()?
+        assert c.next(skeyti.SECOND) is .Some(.Disconnected(_))
+        let from = std.sys.Clock.now()
+        for _ in 0..50 { w.wake(); assert c.next(skeyti.SECOND) == .None }
+        assert std.sys.Clock.now() == from && c.connects() == 0
+        // It still tries again by itself.
+        assert c.next(60 * skeyti.SECOND) is .Some(.Disconnected(_))
+        std.sys.Waker.release(move w)
+        let _ = c.close()
+    }
+}

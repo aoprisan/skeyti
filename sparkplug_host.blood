@@ -600,6 +600,9 @@ pub fn HostApp.is_online(h: HostApp) -> bool { h.online }
 /// See `skeyti.Client.is_stopped`.
 pub fn HostApp.is_stopped(h: HostApp) -> bool { h.client.is_stopped() }
 
+/// See `skeyti.Client.waker`.
+pub fn HostApp.waker(mut h: HostApp) -> std.sys.Waker fails { std.sys.IoError } { h.client.waker()? }
+
 /// The nodes that are alive.
 pub fn HostApp.nodes(h: HostApp) -> Vec<NodeId> {
     let all: Vec<NodeId> = []
@@ -651,7 +654,7 @@ pub fn HostApp.next(mut h: HostApp, timeout: u64) -> Option<HostEvent> needs { s
         let got = h.client.next(wait)
         match move got {
             .Some(e) => h.handle(move e),
-            .None => if std.sys.Clock.now() - start >= timeout && h.plant.events.is_empty() { return .None },
+            .None => if (h.client.was_roused() || std.sys.Clock.now() - start >= timeout) && h.plant.events.is_empty() { return .None },
         }
         continue()
     }

@@ -1,0 +1,28 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      shift:
+        description: The SHIFT of a run that failed, to repeat it
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  deep:
+    name: properties on new input
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      # The seeds follow from the date. The log names them, so that a failure can be repeated.
+      - run: tools/deep.py 30 $SHIFT
+        env:
+          SHIFT: ${{ inputs.shift }}

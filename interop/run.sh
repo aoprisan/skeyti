@@ -21,7 +21,7 @@ same() { [ "$(cat "$1")" = "$2" ] || fail "$3: got '$(cat "$1")'"; }
 until_in() { n=0; until grep -q "$2" "$1" 2>/dev/null; do n=$((n + 1)); [ $n -lt 100 ] || fail "no '$2' in $1"; sleep 0.05; done; }
 
 # One at a time: parallel builds of one package replace each other in Blood 0.0.22.
-for tool in pub sub loopback restart; do blood build "examples.${tool}_cli.main" -o "$work/$tool" >/dev/null || fail "build of $tool"; done
+for tool in pub sub loopback restart service; do blood build "examples.${tool}_cli.main" -o "$work/$tool" >/dev/null || fail "build of $tool"; done
 
 cat > "$work/broker.conf" <<CONF
 listener $port 127.0.0.1
@@ -55,6 +55,26 @@ for q in 0 1 2; do
     grep -qx "t/b hæ $q" "$work/out" || fail "pub at QoS $q: $(cat "$work/out")"
 done
 echo "interop: pub and sub against Mosquitto's clients at QoS 0, 1 and 2"
+
+# SIGTERM: the last message arrives, and the program ends within two seconds. Also while there is no server.
+"$work/service" $at service/state 2> "$work/err" &
+service=$!
+pids="$pids $service"
+until_in "$work/broker.log" "Received PUBLISH from .*service/state"
+mosquitto_sub -h 127.0.0.1 -p "$port" -t service/state -W 10 -i service-ear > "$work/out" 2>/dev/null &
+waiting=$!
+until_in "$work/broker.log" "Sending SUBACK to service-ear"
+kill "$service"
+n=0; while kill -0 "$service" 2>/dev/null; do n=$((n + 1)); [ $n -lt 40 ] || fail "SIGTERM is not heard"; sleep 0.05; done
+wait "$service" || fail "service: exit code"
+until_in "$work/out" '^bye$'
+kill "$waiting"; wait "$waiting" 2>/dev/null || :
+"$work/service" 127.0.0.1:1 service/state 2> "$work/err" &
+service=$!
+until_in "$work/err" disconnected
+kill "$service"
+wait "$service" || fail "service without a server: exit code"
+echo "interop: a service that ends at SIGTERM"
 
 # By name.
 "$work/sub" "localhost:$port" "n/+" 1 1 > "$work/out" 2> "$work/err" &

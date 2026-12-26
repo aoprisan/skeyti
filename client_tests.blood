@@ -474,7 +474,8 @@ fn chaos_by(seed: u64, faults: std.sim.NetFaults, cuts: bool, web: bool, v5: boo
             if t is .Some(x) { tickets.push(x) }
         }
         if v5 && turn % 50 == 0 { try { c.reauthenticate()? } catch { _ => () } }
-        if cuts && turn < 3000 && rng.below(150) == 0 { v.hang_up() }
+        // Once for certain, or a lucky seed tests nothing.
+        if cuts && turn < 3000 && (rng.below(150) == 0 || (drops == 0 && turn > 600 && c.is_online())) { v.hang_up() }
         v.serve_by(mut guard)
         if move c.next(10 * MS) is .Some(e) {
             match e {

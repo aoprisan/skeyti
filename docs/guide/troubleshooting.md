@@ -56,6 +56,12 @@ flowchart TB
 **The compiler says "needs `.Random`" or "needs `.Fs`".** skeyti's `caps` in your `package.blood` have to be all four:
 `[.Net, .Clock, .Random, .Fs]`.
 
+**Another thread has something to publish, but `next` is waiting.** Give that thread a `waker()`. It puts the message in a channel and then
+wakes the client: see the [README](../../README.md#with-other-threads-and-at-the-end).
+
+**The broker publishes my will when I stop the program.** The program ended without `close`. Watch SIGTERM as
+[`examples/service.blood`](../../examples/service.blood) does.
+
 **`publish` fails with `Offline`.** At QoS 0 nothing waits for a connection. Publish after `Connected`, or use QoS 1.
 
 **`publish` fails with `QueueFull`.** You publish faster than the broker takes it, or were offline for long. Wait, drop something, or

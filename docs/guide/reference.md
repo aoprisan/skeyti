@@ -57,13 +57,14 @@ Times are in nanoseconds; `skeyti.SECOND` is one second.
 | Call | |
 |---|---|
 | `Client.new(place, options)` | Does not connect yet. Reads the store |
-| `next(timeout)` | Does all the work, and returns one event or `None` |
+| `next(timeout)` | Does all the work, and returns one event, or `None` after `timeout`, a wake or a cancelled scope |
 | `publish(message)` | Gives a `Ticket` |
 | `subscribe(filters)`, `unsubscribe(filters)` | Only while connected |
 | `subscribe_as(filters, id)` | MQTT 5: messages say which subscription they came for |
 | `unfinished()` | Publishes at QoS 1 and 2 whose end you have not seen |
 | `is_online()` | Connected now |
-| `is_stopped()` | Gave up for good |
+| `is_stopped()` | Gave up for good, or its task scope was cancelled. Time to `close` |
+| `waker()` | For other threads: `wake()` makes `next` return `None` early. `release` it at the end |
 | `is_saved()` | A crash now would lose no publish |
 | `connects()` | How often it has asked to be let in |
 | `server_properties()` | MQTT 5: what the broker said when it let us in |

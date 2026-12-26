@@ -419,21 +419,27 @@ fn story(mut t: std.Tape) -> str {
 
 /// The node on the simulated network. The host sees what the server got: on a cut connection that is
 /// the beginning of what was sent, and then the will.
-struct Watch { host: Host, read: u64, wills: u64 }
+struct Watch { host: Host, read: u64, wills: u64, connects: u64 = 0 }
 
-fn Watch.look(mut w: Watch, v: skeyti.tests.Server) {
-    while w.wills < v.wills.len() && w.read == v.heard_before[w.wills] {
-        w.host.connected(v.wills[w.wills], 5)
-        w.wills = w.wills + 1
-    }
+/// The node has sent `sent` CONNECT packets so far. Those that a cut kept from the server leave a gap in `bdSeq`,
+/// but it is never ahead of what was sent.
+fn Watch.look(mut w: Watch, v: skeyti.tests.Server, sent: u64) {
+    w.greet(v, sent)
     while w.read < v.heard.len() {
         let m = v.heard[w.read].clone()
         w.host.take(m.topic, m.payload, 0, m.retain)
         w.read = w.read + 1
-        while w.wills < v.wills.len() && w.read == v.heard_before[w.wills] {
-            w.host.connected(v.wills[w.wills], 5)
-            w.wills = w.wills + 1
-        }
+        w.greet(v, sent)
+    }
+}
+
+fn Watch.greet(mut w: Watch, v: skeyti.tests.Server, sent: u64) {
+    while w.wills < v.wills.len() && w.read == v.heard_before[w.wills] {
+        let before = w.host.will
+        w.host.expect(sent > w.connects, "a CONNECT that was not sent")
+        w.host.connected(v.wills[w.wills], std.num.min(if sent > w.connects { sent - w.connects - 1 } else { 0 }, 255))
+        w.connects = w.connects + 1 + ((w.host.will ?? 0) + 256 - (if before is .Some(last) { (last + 1) % 256 } else { 0 })) % 256
+        w.wills = w.wills + 1
     }
 }
 
@@ -484,7 +490,7 @@ fn shift(seed: u64, faults: std.sim.NetFaults, v5: bool, with_host: bool) -> str
             if v.conn.is_some() { v.say(.Publish(state_packet(online, at))) }
         }
         v.serve()
-        w.look(v)
+        w.look(v, n.client.connects())
         match n.next(10 * skeyti.tests.MS) {
             .Some(.Born) => { born = born + 1 },
             .Some(.Offline(_)) => { offline = offline + 1 },
@@ -498,10 +504,11 @@ fn shift(seed: u64, faults: std.sim.NetFaults, v5: bool, with_host: bool) -> str
     w.host.expect(believed(w.host.node, "count") == .Some(.Int32(last)), "a stale value of the node")
     w.host.expect(w.host.party("pump").is_some() && believed(w.host.devices[0].metrics, "level") == .Some(.Double(last.to_f64())), "a stale value of the device")
     let deaths = w.host.deaths
+    let sent = n.client.connects()
     n.close()
     v.serve()
     v.serve()
-    w.look(v)
+    w.look(v, sent)
     w.host.expect(w.host.deaths == deaths + 1 && !w.host.alive, "no NDEATH at the end")
     let bye: Option<skeyti.Packet> = if v.farewells.is_empty() { .None } else { .Some(v.farewells[v.farewells.len() - 1].clone()) }
     w.host.expect(if v5 { bye == .Some(.DisconnectWith(skeyti.Reason { code: 4 })) } else { bye == .Some(.Disconnect) }, "how it left")
@@ -545,8 +552,28 @@ test "Sparkplug: a message the server does not take" {
         }
         assert got == [EdgeEvent.CannotSend { what: .DeviceBirth, error: .Refused(skeyti.Reason { code: 0x95 }) }, EdgeEvent.Born]
         let w = Watch { host: Host.new(), read: 0, wills: 0 }
-        w.look(v)
+        w.look(v, n.client.connects())
         assert w.host.broken == "" && w.host.devices.len() == 1 && w.host.devices[0].id == "small"
+        n.close()
+        v.stop()
+    }
+}
+
+test "Sparkplug: a waker ends the wait of the node" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let v = skeyti.tests.Server.start()?
+        v.listens = true
+        let n = EdgeNode.new(.Address(std.sys.SocketAddr.localhost(skeyti.tests.PORT)), options(.None, false, false), metrics())?
+        errdefer { n.close() }
+        let w = n.waker()?
+        for _ in 0..200 { v.serve(); if n.is_live() { break }; let _ = n.next(10 * skeyti.tests.MS) }
+        while n.next(skeyti.tests.MS).is_some() { v.serve() }
+        assert n.is_live()
+        let from = std.sys.Clock.now()
+        w.wake()
+        assert n.next(skeyti.SECOND) == .None && std.sys.Clock.now() == from
+        assert n.next(skeyti.SECOND) == .None && std.sys.Clock.now() == from + skeyti.SECOND
+        std.sys.Waker.release(move w)
         n.close()
         v.stop()
     }

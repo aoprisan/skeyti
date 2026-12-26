@@ -7,8 +7,9 @@ An MQTT 3.1.1 and MQTT 5 client for Blood.
 - Blood is pinned to 0.0.23 in `workspace.blood` (the examples are a second package). It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`). GitHub runs both on every push, in dev and with `--release`
-  (`.github/workflows/ci.yml`), but not `just docs` or the interop runs. A version bump changes that file too.
+  (`.github/workflows/ci.yml`), with sanitizers, `just docs` and the interop runs but the one with mochi. `nightly.yml` runs `just deep`. A version bump changes both files.
 - `showcase/` is a workspace of its own that takes skeyti, kvisl and leikari from GitHub by commit (ADR 0019). `blood test` here does not run it: `just showcase` does.
+- `just deep` runs the property and seeded tests on new input. A seed that fails there is a finding: repeat it with the same numbers.
 - No FFI and no `unsafe`.
 
 ## Ways of working
@@ -29,6 +30,8 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 
 - MQTT 3.1.1 is the default, MQTT 5 a choice in `Connect.version` (ADR 0008). Both share the session. What a version does not
   have is refused, never dropped.
+- `next` also returns when it was woken or its scope was cancelled (ADR 0020). Anything new that waits has to do the same. The VM never
+  reports a cancelled scope, so test that in `examples/threads_tests.blood`.
 - A server is a `Place`; names are looked up anew for every attempt, which blocks (ADR 0015).
 - TLS (`tls.blood`, ADR 0016) is experimental and opt-in, by Blood's package `tls`. No switch to skip the certificate check, no
   fall back to plain text, and nothing of MQTT before the server has proven its name.
