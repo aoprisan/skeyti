@@ -17,7 +17,8 @@ trap 'exit 1' INT TERM
 
 fail() { echo "interop: FAILED: $*" >&2; cat "$work/broker.log" >&2; exit 1; }
 same() { [ "$(cat "$1")" = "$2" ] || fail "$3: got '$(cat "$1")'"; }
-# Waits until $1 contains $2.
+# Waits until $1 contains $2. Empty $1 before what writes it starts in the background, or the last words of the
+# program before may count.
 until_in() { n=0; until grep -q "$2" "$1" 2>/dev/null; do n=$((n + 1)); [ $n -lt 100 ] || fail "no '$2' in $1"; sleep 0.05; done; }
 
 # One at a time: parallel builds of one package replace each other in Blood 0.0.22.
@@ -40,6 +41,7 @@ at=127.0.0.1:$port
 
 for q in 0 1 2; do
     # Theirs to ours.
+    : > "$work/err"
     "$work/sub" $at "t/+" $q 1 > "$work/out" 2> "$work/err" &
     waiting=$!
     until_in "$work/err" subscribed
@@ -57,6 +59,7 @@ done
 echo "interop: pub and sub against Mosquitto's clients at QoS 0, 1 and 2"
 
 # SIGTERM: the last message arrives, and the program ends within two seconds. Also while there is no server.
+: > "$work/err"
 "$work/service" $at service/state 2> "$work/err" &
 service=$!
 pids="$pids $service"
@@ -69,6 +72,7 @@ n=0; while kill -0 "$service" 2>/dev/null; do n=$((n + 1)); [ $n -lt 40 ] || fai
 wait "$service" || fail "service: exit code"
 until_in "$work/out" '^bye$'
 kill "$waiting"; wait "$waiting" 2>/dev/null || :
+: > "$work/err"
 "$work/service" 127.0.0.1:1 service/state 2> "$work/err" &
 service=$!
 until_in "$work/err" disconnected
@@ -77,6 +81,7 @@ wait "$service" || fail "service without a server: exit code"
 echo "interop: a service that ends at SIGTERM"
 
 # By name.
+: > "$work/err"
 "$work/sub" "localhost:$port" "n/+" 1 1 > "$work/out" 2> "$work/err" &
 waiting=$!
 until_in "$work/err" subscribed
@@ -87,6 +92,7 @@ echo "interop: pub and sub to localhost"
 
 # The same over WebSockets.
 for q in 0 1 2; do
+    : > "$work/err"
     "$work/sub" "ws://127.0.0.1:$web/mqtt" "w/+" $q 1 > "$work/out" 2> "$work/err" &
     waiting=$!
     until_in "$work/err" subscribed
@@ -99,6 +105,7 @@ echo "interop: pub, sub and loopback over WebSockets"
 
 # MQTT 5, against Mosquitto's clients in both directions, with a user property each way.
 for q in 0 1 2; do
+    : > "$work/err"
     "$work/sub" 5:$at "v/+" $q 1 > "$work/out" 2> "$work/err" &
     waiting=$!
     until_in "$work/err" subscribed
@@ -162,7 +169,7 @@ for seed in 1 2 3; do
         name=skeyti-restart$(case $1 in 5:*) echo -5;; esac)${2:+-$2}
         mosquitto_sub -h 127.0.0.1 -p "$port" -i "$name" -t none -E
         mkdir "$work/$name-$seed"
-        python3 interop/killer.py "$work/restart" "$1" 6000 "$work/$name-$seed" $seed ${2:+"$2"} &
+        python3 interop/killer.py "$work/restart" "$1" 15000 "$work/$name-$seed" $seed ${2:+"$2"} &
         running="$running $!:$name"
     done
     for r in $running; do wait "${r%%:*}" || fail "${r#*:}, seed $seed"; done

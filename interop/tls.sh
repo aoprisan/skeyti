@@ -65,6 +65,7 @@ export MQTT_CA_FILE="$work/ours.pem"
 for at in "mqtts://localhost:$port" "mqtts://127.0.0.1:$port" "mqtts://localhost:$ec" "5:mqtts://localhost:$port" "wss://localhost:$web/mqtt"; do
     for q in 0 1 2; do
         rm -f "$work/err"
+        : > "$work/err"
         "$work/sub" "$at" "t/+" $q 1 > "$work/out" 2> "$work/err" &
         waiting=$!
         until_in "$work/err" subscribed
@@ -72,6 +73,7 @@ for at in "mqtts://localhost:$port" "mqtts://127.0.0.1:$port" "mqtts://localhost
         wait $waiting || fail "sub at $at"
         [ "$(cat "$work/out")" = "t/a theirs $q" ] || fail "sub at $at: $(cat "$work/out")"
         rm -f "$work/err"
+        : > "$work/err"
         "$work/sub" "$at" "t/+" $q 1 > "$work/out" 2> "$work/err" &
         waiting=$!
         until_in "$work/err" subscribed
