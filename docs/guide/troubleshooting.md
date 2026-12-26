@@ -10,7 +10,7 @@ flowchart TB
     A -->|yes| B{"Does it drop<br/>again and again?"}
     B -->|yes| S["Two programs with<br/>one <code>client_id</code>?"]
     B -->|no| C{"Messages<br/>do not arrive?"}
-    C -->|yes| D["Subscribed after <b>every</b><br/>Connected without a session?<br/>Do topic and filter match?<br/>Was the grant <code>Failed</code>?"]
+    C -->|yes| D["Subscribed after <b>every</b><br/>Connected without a session,<br/>or <code>resubscribe: true</code>?<br/>Do topic and filter match?<br/>Was the grant <code>Failed</code>?"]
 ```
 
 ## What `why` means

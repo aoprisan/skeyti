@@ -43,6 +43,7 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - Use refinement types for wire limits: remaining length, packet identifiers (never 0), QoS 0 to 2.
 - QoS rules are exact. QoS 1 may deliver twice. QoS 2 delivers once within a session. A publish whose acknowledgement never came has an unknown outcome, and the API says so.
 - With `Options.confirm` nothing at QoS 1 or 2 is acknowledged before `confirm`, and always in the order it came (ADR 0022).
+- With `Options.resubscribe` the session keeps the subscriptions (`wishes.blood`, ADR 0024). They are never saved, and Sparkplug turns it off.
 - What `Session.save` writes, `Session.changes` has to write as well (`journal.blood`, ADR 0023). The model compares the two.
 - In-flight messages and the offline queue are bounded, the queue in bytes too. Go through `put_in_queue` and `next_in_queue`, which count (ADR 0021).
 - Sparkplug (`sparkplug*.blood`, namespace `skeyti.sparkplug`) sits on the client: `Edge` and `Plant` are pure, `EdgeNode`

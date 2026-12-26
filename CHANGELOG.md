@@ -2,6 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0 a minor version may break something; it says so here.
 
+## Unreleased
+
+- `Options.resubscribe`: the client keeps what the program subscribed to, and subscribes again when the server lost the session. `subscribe` then also
+  works without a connection.
+
 ## 0.2.0 (2026-12-26)
 
 For Blood 0.0.23, as before. The three things marked **Breaking** are found by the compiler.

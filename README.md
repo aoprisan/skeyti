@@ -43,7 +43,8 @@ version numbers work is in the [changelog](CHANGELOG.md), how to report a weakne
   With a `FileStore` they are saved first, so a crash does not lose them. If work goes on after the next call of `next`, on another thread
   say, set `confirm: true` and call `Client.confirm` when it is done ([ADR 0022](docs/adr/0022-confirming.md)). A program that is killed between its work and
   `confirm` gets the message again, at QoS 2 too.
-- **Subscriptions are not repeated for you.** Subscribe again after `Connected { session_present: false }`.
+- **Subscriptions are not repeated for you unless you set `resubscribe: true`** ([ADR 0024](docs/adr/0024-resubscribe.md)). Without it, subscribe again
+  after `Connected { session_present: false }`. Either way, what was published while the server had no subscription is lost.
 - **The queue is bounded**: 1000 messages and 16 MiB unless you choose otherwise. When it is full, `publish` fails; nothing is dropped to make room.
 - **You have to call `next` regularly.** There is no background thread, so nothing is sent, received or
   kept alive between calls.

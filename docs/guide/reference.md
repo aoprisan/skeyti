@@ -33,6 +33,7 @@ Times are in nanoseconds; `skeyti.SECOND` is one second.
 | `reply_timeout` | 10 s | For the answer to CONNECT and to a ping |
 | `will_on_leaving` | `false` | Publishes the will also when you leave on purpose |
 | `confirm` | `false` | `true`: messages at QoS 1 and 2 are acknowledged when you call `confirm` |
+| `resubscribe` | `false` | `true`: subscriptions are kept, and repeated when the broker lost them |
 | `aliases_in`, `aliases_out` | 0 | MQTT 5: long topics as numbers |
 | `auth` | `.None` | MQTT 5: `.Scram(...)` or a method of your own |
 
@@ -61,7 +62,7 @@ Times are in nanoseconds; `skeyti.SECOND` is one second.
 | `Client.new(place, options)` | Does not connect yet. Reads the store |
 | `next(timeout)` | Does all the work, and returns one event, or `None` after `timeout`, a wake or a cancelled scope |
 | `publish(message)` | Gives a `Ticket` |
-| `subscribe(filters)`, `unsubscribe(filters)` | Only while connected |
+| `subscribe(filters)`, `unsubscribe(filters)` | Only while connected. With `resubscribe: true`, `subscribe` at any time |
 | `subscribe_as(filters, id)` | MQTT 5: messages say which subscription they came for |
 | `confirm(receipt)` | You are done with a message. `false` if it was too late: at QoS 1 it comes again |
 | `unfinished()` | Publishes at QoS 1 and 2 whose end you have not seen |
@@ -80,11 +81,11 @@ Times are in nanoseconds; `skeyti.SECOND` is one second.
 
 | Event | When |
 |---|---|
-| `Connected { session_present }` | If `false`, subscribe again |
+| `Connected { session_present }` | If `false`, subscribe again, unless `resubscribe` is on |
 | `Disconnected { why }` | The connection ended or could not be made. See [Troubleshooting](troubleshooting.md) |
 | `Received { message, dup, receipt }` | A message for you. With `confirm: true` the receipt is for `confirm` |
 | `Published { ticket, outcome }` | A publish at QoS 1 or 2 has ended |
-| `Subscribed { ticket, grants }` | One answer for each filter. It can be `Failed` |
+| `Subscribed { ticket, grants }` | One answer for each filter. It can be `Failed`. With `resubscribe: true` it comes again after each repetition |
 | `Unsubscribed { ticket, reasons }` | |
 | `RequestLost { ticket }` | The connection ended before the answer to a subscribe or unsubscribe |
 | `Challenged { data }`, `Reauthenticated { data }` | MQTT 5: enhanced authentication |

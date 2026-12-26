@@ -585,6 +585,8 @@ pub fn HostApp.new(move place: skeyti.Place, move options: HostOptions) -> HostA
     let HostOptions { id, groups, client: with, .. } = move options
     with.session.connect.clean_session = true
     with.session.confirm = false
+    // The host subscribes itself, at its place in the order of things.
+    with.session.resubscribe = false
     with.session.connect.properties.retain { p => !(p is .SessionExpiry(_)) }
     with.session.connect.will = .Some(state_will(id, stamp))
     // `close` says goodbye itself, with the time of the goodbye.

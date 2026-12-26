@@ -1,0 +1,85 @@
+/// What the program subscribed to, for `Options.resubscribe` (ADR 0024). Pure lists: what to do with them
+/// the session knows.
+namespace skeyti
+
+/// `Waits` to be asked for on the next occasion, `Asked` on this connection, `Answered` by a session that the
+/// server still has as far as we know.
+@derive(Copy, Eq, Hash)
+enum Standing { Waits, Asked, Answered }
+
+/// One call to `subscribe`, less the filters that were dropped or replaced since. `told` once the program had an
+/// answer to it, and `good` when the last one granted everything.
+@derive(Eq, Hash)
+struct Wish { ticket: Ticket, filters: Vec<Subscription>, id: Option<u32>, standing: Standing = .Waits, told: bool = false, good: bool = false }
+
+/// In the order asked, which is also the order to ask again: the last word on a filter counts (3.8.4).
+@derive(Eq, Hash)
+struct Wishes { all: Vec<Wish> = [] }
+
+/// How many the program has had no answer to.
+fn Wishes.untold(w: Wishes) -> u64 {
+    let n: u64 = 0
+    for x in w.all { if !x.told { n = n + 1 } }
+    n
+}
+
+/// The first that waits.
+fn Wishes.waiting(w: Wishes) -> Option<u64> { w.all.find_index { x => x.standing is .Waits } }
+
+/// The connection ended before `ticket` was answered. `false` if that is not a wish, or not any more.
+fn Wishes.again(mut w: Wishes, ticket: Ticket) -> bool {
+    let .Some(at) = w.all.find_index { x => x.ticket == ticket } else { return false }
+    w.all[at].standing = .Waits
+    true
+}
+
+/// The server may have none of them any more.
+fn Wishes.lost(mut w: Wishes) { for x in mut w.all { x.standing = .Waits } }
+
+/// The server answered, and granted everything if `good`. A filter that was asked for twice is kept once: the later
+/// one replaced the earlier, unless only the earlier was granted.
+fn Wishes.answered(mut w: Wishes, ticket: Ticket, good: bool) {
+    let .Some(at) = w.all.find_index { x => x.ticket == ticket } else { return }
+    w.all[at].standing = .Answered
+    w.all[at].told = true
+    w.all[at].good = good
+    let mine = filters_of(w.all[at].filters)
+    let replaced: Vec<str> = []
+    for i in 0..w.all.len() {
+        if i == at || !(w.all[i].standing is .Answered) { continue() }
+        if i < at {
+            if good || !w.all[i].good { w.all[i].filters.retain { f => !has_name(mine, f.filter) } }
+        } else if w.all[i].good || !good {
+            for f in w.all[i].filters { replaced.push(f.filter.clone()) }
+        }
+    }
+    w.all[at].filters.retain { f => !has_name(replaced, f.filter) }
+    w.all.retain { x => !x.filters.is_empty() }
+}
+
+/// Drops `filters`. Gives the tickets of those that were never asked for and never will be.
+fn Wishes.forget(mut w: Wishes, filters: Vec<str>) -> Vec<Ticket> {
+    let ended: Vec<Ticket> = []
+    for x in mut w.all {
+        x.filters.retain { f => !has_name(filters, f.filter) }
+        if x.filters.is_empty() && x.standing is .Waits && !x.told { ended.push(x.ticket) }
+    }
+    w.all.retain { x => !x.filters.is_empty() }
+    ended
+}
+
+/// Drops everything, and gives the same tickets.
+fn Wishes.give_up(mut w: Wishes) -> Vec<Ticket> {
+    let ended: Vec<Ticket> = []
+    for x in w.all { if x.standing is .Waits && !x.told { ended.push(x.ticket) } }
+    w.all.clear()
+    ended
+}
+
+priv fn filters_of(filters: Vec<Subscription>) -> Vec<str> {
+    let all: Vec<str> = []
+    for f in filters { all.push(f.filter.clone()) }
+    all
+}
+
+priv fn has_name(all: Vec<str>, name: str) -> bool { all.find_index({ x => x == name }).is_some() }

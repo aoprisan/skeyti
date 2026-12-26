@@ -46,6 +46,11 @@ pub struct Options {
     /// Acknowledges a message at QoS 1 or 2 when the program calls `confirm`, not when it is read. The server
     /// sends no more once as many wait as it allows, so every `Receipt` has to come back.
     pub confirm: bool = false,
+    /// Keeps what the program subscribed to, and asks for it again whenever the server may not have it: when it
+    /// lost the session, and when a connection ended before the answer. `subscribe` then also works while there is
+    /// no connection. Every answer is an `Event.Subscribed` with the ticket of the first. Not saved: a new process
+    /// subscribes once, whatever the server still has.
+    pub resubscribe: bool = false,
     /// MQTT 5 only: enhanced authentication (4.12), beside or instead of a user name and password.
     pub auth: Option<Auth> = .None,
 }
@@ -167,7 +172,7 @@ impl Show for Down {
 @derive(Eq, Hash, Show)
 pub enum Event {
     /// The server accepted the connection. Without `session_present` it holds no subscriptions for
-    /// this client: subscribe again.
+    /// this client: subscribe again, unless `Options.resubscribe` does.
     Connected { session_present: bool },
     /// The connection is gone, or an attempt to make one failed.
     Disconnected { why: Down },
@@ -179,11 +184,13 @@ pub enum Event {
     Received { message: Message, dup: bool, receipt: Option<Receipt> },
     /// The end of a QoS 1 or 2 publish. A QoS 0 publish has no event: nobody learns what became of it.
     Published { ticket: Ticket, outcome: Outcome },
-    /// One grant per filter, in the order asked. A grant can be `Failed` or `Refused`.
+    /// One grant per filter, in the order asked. A grant can be `Failed` or `Refused`. With `Options.resubscribe`
+    /// it comes each time the server was asked, for the filters of that call that are still wanted.
     Subscribed { ticket: Ticket, grants: Vec<Grant> },
     /// With MQTT 5 one reason per filter, in the order asked; with 3.1.1 none.
     Unsubscribed { ticket: Ticket, reasons: Vec<Reason> },
-    /// The connection ended before a subscribe or unsubscribe was answered. It may have taken effect.
+    /// The connection ended before a subscribe or unsubscribe was answered. It may have taken effect. With
+    /// `Options.resubscribe` a subscribe only ends like this when it was given up, by `unsubscribe` or by closing.
     RequestLost { ticket: Ticket },
     /// The server wants to know more before it lets the client in, or stay (`Auth.Own` only): call `answer`.
     Challenged { data: Secret },
@@ -205,7 +212,7 @@ pub enum PublishError {
 
 @derive(Copy, Eq, Show)
 pub enum RequestError {
-    /// Subscriptions are not queued: ask again after `Event.Connected`.
+    /// Requests are not queued: ask again after `Event.Connected`. `Options.resubscribe` keeps subscriptions.
     Offline,
     TooManyRequests,
     Invalid { error: EncodeError },
@@ -430,6 +437,8 @@ pub struct Session {
     priv unconfirmed: Vec<Unconfirmed>,
     priv next_receipt: u64,
     priv requests: Vec<Request>,
+    /// Only with `options.resubscribe`.
+    priv wishes: Wishes,
     priv outbox: Fifo<Packet>,
     priv events: Fifo<Event>,
     priv last_sent: u64,
@@ -500,7 +509,7 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
     let limits = Limits { keep_alive: options.connect.keep_alive }
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
-        outgoing: Flights {}, freeing: [], hints: Hints {}, queue: Fifo.new(), queued_bytes: 0, expiring: 0, aged: .None, uptime: 0, fresh: false, incoming: [], unconfirmed: [], next_receipt: 1, requests: [], outbox: Fifo.new(), events: Fifo.new(),
+        outgoing: Flights {}, freeing: [], hints: Hints {}, queue: Fifo.new(), queued_bytes: 0, expiring: 0, aged: .None, uptime: 0, fresh: false, incoming: [], unconfirmed: [], next_receipt: 1, requests: [], wishes: Wishes {}, outbox: Fifo.new(), events: Fifo.new(),
         last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, names_in: [], names_out: [],
         method: "", talk: [], auth_out: Fifo.new(), logins: 0, salted: [], unsaved: false, base: Base {},
     }
@@ -831,41 +840,81 @@ pub fn Session.publish(mut s: Session, m: Message) -> Ticket fails { PublishErro
     ticket
 }
 
-priv fn Session.check_request(s: Session, p: Packet) fails { RequestError } {
-    if !s.is_online() { fail RequestError.Offline }
-    if s.requests.len() >= MAX_REQUESTS { fail RequestError.TooManyRequests }
-    let size = try { checked_size(s.options.connect.version, p)? } catch { error => fail RequestError.Invalid { error } }
-    if size > s.limits.packet { fail RequestError.Refused { reason: Reason { code: 0x95 } } }
-    if p is .SubscribeWith { .. } && !s.limits.subscription_ids { fail RequestError.Refused { reason: Reason { code: 0xA1 } } }
+/// Why the server would not take the request `p`, whose size is `size`.
+priv fn Limits.forbids(l: Limits, p: Packet, size: u64) -> Option<Reason> {
+    if size > l.packet { return .Some(Reason { code: 0x95 }) }
+    if p is .SubscribeWith { .. } && !l.subscription_ids { return .Some(Reason { code: 0xA1 }) }
     match p {
         .Subscribe { filters, .. } | .SubscribeWith { filters, .. } => for f in filters {
             let wild = f.filter.contains("+") || f.filter.contains("#")
-            if wild && !s.limits.wildcards { fail RequestError.Refused { reason: Reason { code: 0xA2 } } }
-            if f.filter.starts_with("$$share/") && !s.limits.shared { fail RequestError.Refused { reason: Reason { code: 0x9E } } }
+            if wild && !l.wildcards { return .Some(Reason { code: 0xA2 }) }
+            if f.filter.starts_with("$$share/") && !l.shared { return .Some(Reason { code: 0x9E }) }
         },
         _ => (),
     }
+    .None
 }
 
-/// Asks for `filters`. Ends with `Event.Subscribed`, or `Event.RequestLost`.
-pub fn Session.subscribe(mut s: Session, filters: Vec<Subscription>) -> Ticket fails { RequestError } {
-    let probe = Packet.Subscribe { id: 1, filters: filters.clone() }
-    s.check_request(probe)?
-    let id = s.new_id()
-    s.outbox.push(.Subscribe { id, filters: filters.clone() })
-    s.asked(id, .Subscribe(filters.len()))
+/// `kept` when `p` can wait among the wishes.
+priv fn Session.check_request(s: Session, p: Packet, kept: bool) fails { RequestError } {
+    if !kept && !s.is_online() { fail RequestError.Offline }
+    let waiting = if kept { s.wishes.untold() } else { s.requests.len() }
+    if waiting >= MAX_REQUESTS { fail RequestError.TooManyRequests }
+    let size = try { checked_size(s.options.connect.version, p)? } catch { error => fail RequestError.Invalid { error } }
+    if s.is_online() && s.limits.forbids(p, size) is .Some(reason) { fail RequestError.Refused { reason } }
 }
+
+/// Asks for `filters`. Ends with `Event.Subscribed`, or `Event.RequestLost`. With `Options.resubscribe` they are
+/// wanted from now on, until `unsubscribe`.
+pub fn Session.subscribe(mut s: Session, filters: Vec<Subscription>) -> Ticket fails { RequestError } { s.want(filters, .None)? }
 
 /// MQTT 5 only: as `subscribe`, and the server puts `id` (1 to 268435455) into every message that comes
 /// for one of `filters`. See `Message.subscriptions`. Subscribing to a filter again replaces its `id`.
-pub fn Session.subscribe_as(mut s: Session, filters: Vec<Subscription>, id: u32) -> Ticket fails { RequestError } {
-    let properties: Vec<Property> = [.SubscriptionId(id)]
-    let probe = Packet.SubscribeWith { id: 1, filters: filters.clone(), properties: properties.clone() }
-    s.check_request(probe)?
-    let packet = s.new_id()
-    s.outbox.push(.SubscribeWith { id: packet, filters: filters.clone(), properties })
-    s.asked(packet, .Subscribe(filters.len()))
+pub fn Session.subscribe_as(mut s: Session, filters: Vec<Subscription>, id: u32) -> Ticket fails { RequestError } { s.want(filters, .Some(id))? }
+
+priv fn subscribe_packet(id: PacketId, filters: Vec<Subscription>, name: Option<u32>) -> Packet {
+    if name is .Some(n) { return .SubscribeWith { id, filters: filters.clone(), properties: [.SubscriptionId(n)] } }
+    .Subscribe { id, filters: filters.clone() }
 }
+
+priv fn Session.want(mut s: Session, filters: Vec<Subscription>, name: Option<u32>) -> Ticket fails { RequestError } {
+    let kept = s.options.resubscribe
+    s.check_request(subscribe_packet(1, filters, name), kept)?
+    if kept {
+        let ticket = s.new_ticket()
+        s.wishes.all.push(Wish { ticket, filters: filters.clone(), id: name })
+        s.ask_wishes()
+        return ticket
+    }
+    let id = s.new_id()
+    s.outbox.push(subscribe_packet(id, filters, name))
+    s.asked(id, .Subscribe(filters.len()))
+}
+
+/// Asks for the wishes that wait, as many at once as may be under way.
+priv fn Session.ask_wishes(mut s: Session) {
+    if !s.is_online() { return }
+    while s.requests.len() < MAX_REQUESTS {
+        let .Some(at) = s.wishes.waiting() else { return }
+        let ticket = s.wishes.all[at].ticket
+        let count = s.wishes.all[at].filters.len()
+        let probe = subscribe_packet(1, s.wishes.all[at].filters, s.wishes.all[at].id)
+        // It was taken in before this server named its limits.
+        let size = checked_size(s.options.connect.version, probe) ?? MAX_REMAINING
+        if s.limits.forbids(probe, size) is .Some(reason) {
+            s.wishes.answered(ticket, false)
+            s.events.push(.Subscribed { ticket, grants: Vec.filled(count, Grant.Refused(reason)) })
+            continue()
+        }
+        let id = s.new_id()
+        s.outbox.push(subscribe_packet(id, s.wishes.all[at].filters, s.wishes.all[at].id))
+        s.requests.push(Request { ticket, id, asked: .Subscribe(count) })
+        s.wishes.all[at].standing = .Asked
+    }
+}
+
+/// Wants nothing any more. What the server was never asked for ends as `RequestLost`.
+fn Session.drop_wishes(mut s: Session) { for t in s.wishes.give_up() { s.events.push(.RequestLost(t)) } }
 
 /// Waits for the answer to request `id`.
 priv fn Session.asked(mut s: Session, id: PacketId, asked: Asked) -> Ticket {
@@ -877,7 +926,8 @@ priv fn Session.asked(mut s: Session, id: PacketId, asked: Asked) -> Ticket {
 /// Drops `filters`. Ends with `Event.Unsubscribed`, or `Event.RequestLost`.
 pub fn Session.unsubscribe(mut s: Session, filters: Vec<str>) -> Ticket fails { RequestError } {
     let probe = Packet.Unsubscribe { id: 1, filters: filters.clone() }
-    s.check_request(probe)?
+    s.check_request(probe, false)?
+    for t in s.wishes.forget(filters) { s.events.push(.RequestLost(t)) }
     let id = s.new_id()
     s.outbox.push(.Unsubscribe { id, filters: filters.clone() })
     s.asked(id, .Unsubscribe(filters.len()))
@@ -1037,7 +1087,7 @@ pub fn Session.disconnected(mut s: Session, why: Down) {
     // The server sends them all again (4.4). At QoS 2 the copy must not reach the program.
     s.unconfirmed.retain { u => u.qos == 2 }
     for u in mut s.unconfirmed { u.here = false }
-    for r in move std.mem.take(mut s.requests) { s.events.push(.RequestLost(r.ticket)) }
+    for r in move std.mem.take(mut s.requests) { if !s.wishes.again(r.ticket) { s.events.push(.RequestLost(r.ticket)) } }
     if s.options.connect.clean_session { end_session(mut s) }
 }
 
@@ -1078,6 +1128,7 @@ pub fn Session.set_will(mut s: Session, will: Option<Will>) fails { EncodeError 
 
 /// Gives up: every publish still open gets its outcome, `Unknown` when it was sent.
 pub fn Session.finish(mut s: Session) {
+    s.drop_wishes()
     s.lose { _ => true }
     loop {
         let .Some(q) = s.next_in_queue() else { return }
@@ -1103,6 +1154,10 @@ priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<P
     s.said = move said
     s.events.push(.Connected(session_present))
     if s.has_exchanges() { s.unsaved = true }
+    // In doubt, a session that is present may be one that never saw our subscriptions (ADR 0004).
+    if !session_present || s.in_doubt { s.wishes.lost() }
+    // Before the publishes, so that what they set off is heard.
+    s.ask_wishes()
     if !session_present {
         // The server forgot which QoS 2 identifiers it had seen. Sending those publishes again could
         // deliver them twice, so they end here. QoS 1 may arrive twice and is sent again.
@@ -1168,6 +1223,7 @@ priv fn Session.answered(mut s: Session, id: PacketId, answer: Answer) fails { P
     match (r.asked, answer) {
         (.Subscribe(filters), .Grants(g)) => {
             if g.len() != filters { fail ProtocolError.WrongGrantCount { id } }
+            s.wishes.answered(r.ticket, g.find_index({ x => !(x is .Granted(_)) }).is_none())
             s.events.push(.Subscribed { ticket: r.ticket, grants: g.clone() })
         },
         (.Unsubscribe(_), .Dropped) => s.events.push(.Unsubscribed { ticket: r.ticket, reasons: [] }),
@@ -1178,6 +1234,7 @@ priv fn Session.answered(mut s: Session, id: PacketId, answer: Answer) fails { P
         _ => fail ProtocolError.WrongAck { id },
     }
     s.requests.retain { q => q.id != id }
+    s.ask_wishes()
 }
 
 priv fn Session.delivered(mut s: Session, move p: Publish) fails { ProtocolError } {

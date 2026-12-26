@@ -31,5 +31,6 @@ All milestones are done.
 24. **Long offline.** Done: a queue bounded in bytes, and messages that get too old, `queue_tests.blood`, ADR 0021.
 25. **Confirming.** Done: messages acknowledged when the program is done with them, `confirm_tests.blood`, ADR 0022.
 26. **A session file that grows by changes.** Done: `journal.blood`, `Store.append`, `journal_tests.blood`, ADR 0023.
+27. **Subscribing again by itself.** Done: `Options.resubscribe`, `wishes.blood`, `resubscribe_tests.blood`, ADR 0024.
 
 Out of scope: a broker.

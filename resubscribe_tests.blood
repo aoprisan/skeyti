@@ -1,0 +1,343 @@
+/// `Options.resubscribe`: the session keeps what the program subscribed to (ADR 0024).
+namespace skeyti.tests
+
+fn wishing(clean: bool) -> skeyti.Session fails { skeyti.EncodeError } {
+    let o = options(clean)
+    o.resubscribe = true
+    skeyti.Session.new(move o)?
+}
+
+fn sub(filter: str, qos: skeyti.Qos) -> skeyti.Subscription { skeyti.Subscription { filter: filter.clone(), qos } }
+
+/// Connects `s` and gives what it sends after CONNECT. Its events stay.
+fn come_back(mut s: skeyti.Session, present: bool) -> Vec<skeyti.Packet> {
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, .ConnAck(.Accepted(present))) == .None
+    sent(mut s)
+}
+
+/// The filters and identifiers of all SUBSCRIBE packets in `all`.
+fn asked_for(all: Vec<skeyti.Packet>) -> Vec<(str, u16)> {
+    let out: Vec<(str, u16)> = []
+    for p in all { if p is .Subscribe { id, filters } { for f in filters { let n: u16 = id; out.push((f.filter.clone(), n)) } } }
+    out
+}
+
+fn topics_of(all: Vec<skeyti.Packet>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (filter, _) in asked_for(all) { out.push(filter.clone()) }
+    out
+}
+
+/// Answers every SUBSCRIBE in `all` with what was asked for.
+fn grant(mut s: skeyti.Session, all: Vec<skeyti.Packet>) {
+    for p in all {
+        if p is .Subscribe { id, filters } {
+            let grants: Vec<skeyti.Grant> = []
+            for f in filters { grants.push(.Granted(f.qos)) }
+            assert give(mut s, .SubAck { id, grants }) == .None
+        }
+    }
+}
+
+test "a subscribe waits for the connection, and is repeated when the session is lost, not otherwise" {
+    let s = wishing(false)?
+    let t = s.subscribe([sub("a", 1), sub("b", 0)])?
+    let first = come_back(mut s, false)
+    assert topics_of(first) == ["a", "b"]
+    grant(mut s, first)
+    let answer = skeyti.Event.Subscribed { ticket: t, grants: [.Granted(1), .Granted(0)] }
+    assert events(mut s) == [skeyti.Event.Connected(false), answer.clone()]
+    s.disconnected(.ServerClosed)
+    assert come_back(mut s, true) == []
+    s.disconnected(.ServerClosed)
+    let _ = events(mut s)
+    let again = come_back(mut s, false)
+    assert topics_of(again) == ["a", "b"]
+    grant(mut s, again)
+    // The same ticket.
+    assert events(mut s) == [skeyti.Event.Connected(false), answer]
+}
+
+test "without the option nothing is kept" {
+    let s = online(false)?
+    let t = s.subscribe([sub("a", 1)])?
+    let _ = sent(mut s)
+    s.disconnected(.ServerClosed)
+    assert events(mut s) == [skeyti.Event.Disconnected(.ServerClosed), .RequestLost(t)]
+    assert come_back(mut s, false) == []
+    s.disconnected(.ServerClosed)
+    let why: Option<skeyti.RequestError> = match try s.subscribe([sub("a", 1)]) { .Ok(_) => .None, .Err(e) => .Some(e) }
+    assert why == .Some(skeyti.RequestError.Offline)
+}
+
+test "a cut before SUBACK: asked for again although the session is there, and nothing is lost" {
+    let s = wishing(false)?
+    let _ = come_back(mut s, false)
+    let t = s.subscribe([sub("a", 1)])?
+    assert topics_of(sent(mut s)) == ["a"]
+    s.disconnected(.ServerClosed)
+    assert events(mut s) == [skeyti.Event.Connected(false), .Disconnected(.ServerClosed)]
+    let again = come_back(mut s, true)
+    grant(mut s, again)
+    assert events(mut s) == [skeyti.Event.Connected(true), .Subscribed { ticket: t, grants: [.Granted(1)] }]
+}
+
+test "a CONNECT without an answer: a session that is present may be a new one" {
+    let s = wishing(false)?
+    let _ = s.subscribe([sub("a", 1)])?
+    grant(mut s, come_back(mut s, false))
+    s.disconnected(.ServerClosed)
+    s.connected(0)
+    let _ = sent(mut s)
+    s.disconnected(.ServerClosed)
+    assert topics_of(come_back(mut s, true)) == ["a"]
+    // A refusal starts no session.
+    let r = wishing(false)?
+    let _ = r.subscribe([sub("a", 1)])?
+    grant(mut r, come_back(mut r, false))
+    r.disconnected(.ServerClosed)
+    r.connected(0)
+    let _ = sent(mut r)
+    r.disconnected(.Refused(.ServerUnavailable))
+    assert come_back(mut r, true) == []
+}
+
+test "3.8.4: what is asked for twice is kept once, the later one" {
+    let s = wishing(true)?
+    let _ = come_back(mut s, false)
+    let _ = s.subscribe([sub("a", 0), sub("b", 0)])?
+    let _ = s.subscribe([sub("a", 2)])?
+    grant(mut s, sent(mut s))
+    s.disconnected(.ServerClosed)
+    let again = come_back(mut s, false)
+    assert again.len() == 2
+    assert again[0] is .Subscribe { filters, .. } && filters == [sub("b", 0)]
+    assert again[1] is .Subscribe { filters, .. } && filters == [sub("a", 2)]
+}
+
+test "a refused filter does not replace a granted one, and does not pile up" {
+    let s = wishing(true)?
+    let _ = s.subscribe([sub("a", 0)])?
+    grant(mut s, come_back(mut s, false))
+    for _ in 0..3 {
+        let _ = s.subscribe([sub("a", 2)])?
+        for (_, id) in asked_for(sent(mut s)) { assert give(mut s, .SubAck { id: skeyti.PacketId(id), grants: [.Failed] }) == .None }
+    }
+    s.disconnected(.ServerClosed)
+    assert topics_of(come_back(mut s, false)) == ["a", "a"]
+}
+
+test "unsubscribe forgets, also what was not answered yet" {
+    let s = wishing(true)?
+    let t = s.subscribe([sub("a", 0), sub("b", 0)])?
+    grant(mut s, come_back(mut s, false))
+    let c = s.subscribe([sub("c", 0)])?
+    let u = s.unsubscribe(["a", "c"])?
+    let _ = events(mut s)
+    s.disconnected(.ServerClosed)
+    assert events(mut s) == [skeyti.Event.Disconnected(.ServerClosed), .RequestLost(c), .RequestLost(u)]
+    let again = come_back(mut s, false)
+    assert topics_of(again) == ["b"]
+    grant(mut s, again)
+    assert events(mut s) == [skeyti.Event.Connected(false), .Subscribed { ticket: t, grants: [.Granted(0)] }]
+}
+
+test "any number of subscriptions comes back, 64 requests at a time" {
+    let s = wishing(true)?
+    let _ = come_back(mut s, false)
+    for i in 0..100 {
+        let _ = s.subscribe([sub("t$i", 0)])?
+        grant(mut s, sent(mut s))
+    }
+    s.disconnected(.ServerClosed)
+    let more = come_back(mut s, false)
+    assert more.len() == 64
+    let all = topics_of(more)
+    grant(mut s, more)
+    let rest = sent(mut s)
+    for f in topics_of(rest) { all.push(f.clone()) }
+    assert all.len() == 100
+    for i in 0..100 { assert all[i] == "t$i" }
+}
+
+test "offline, no more than 64 wait, and closing says what was never asked for" {
+    let s = wishing(false)?
+    for i in 0..64 { let _ = s.subscribe([sub("t$i", 0)])? }
+    let why: Option<skeyti.RequestError> = match try s.subscribe([sub("x", 0)]) { .Ok(_) => .None, .Err(e) => .Some(e) }
+    assert why == .Some(skeyti.RequestError.TooManyRequests)
+    s.finish()
+    let all = events(mut s)
+    assert all.len() == 64 && all[0] is .RequestLost(_)
+    assert come_back(mut s, false) == []
+}
+
+test "what cannot be sent is refused at once, offline too" {
+    let s = wishing(false)?
+    for bad in ["", "a/#/b", "a+"] {
+        assert (try s.subscribe([sub(bad, 0)])) is .Err(.Invalid(_))
+    }
+    assert (try s.subscribe_as([sub("a", 0)], 1)) is .Err(.Invalid(_))
+    assert come_back(mut s, false) == []
+}
+
+test "MQTT 5: identifiers and options come back, and a server that does not allow them is not asked" {
+    let o = options5(true, [])
+    o.resubscribe = true
+    let s = skeyti.Session.new(move o)?
+    let t = s.subscribe_as([skeyti.Subscription { filter: "a/#", qos: 1, no_local: true }], 7)?
+    for _ in 0..2 {
+        s.connected(0)
+        let _ = sent(mut s)
+        assert give(mut s, welcome(false, [])) == .None
+        let all = sent(mut s)
+        assert all.len() == 1
+        assert all[0] is .SubscribeWith { filters, properties, .. } && filters[0].no_local && filters[0].filter == "a/#" && properties == [skeyti.Property.SubscriptionId(7)]
+        s.disconnected(.ServerClosed)
+    }
+    let _ = events(mut s)
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, welcome(false, [.WildcardsAvailable(false)])) == .None
+    assert sent(mut s) == []
+    assert events(mut s) == [skeyti.Event.Connected(false), .Subscribed { ticket: t, grants: [.Refused(skeyti.Reason { code: 0xA2 })] }]
+    // The next server may be of another mind.
+    s.disconnected(.ServerClosed)
+    s.connected(0)
+    let _ = sent(mut s)
+    assert give(mut s, welcome(false, [])) == .None
+    assert sent(mut s).len() == 1
+}
+
+/// What a server knows of this client.
+struct Desk { has: bool, subs: Vec<(str, u8)> }
+
+fn note(mut list: Vec<(str, u8)>, filter: str, qos: u8) {
+    list.retain { x => x.0 != filter }
+    list.push((filter.clone(), qos))
+}
+
+/// Lets the server work on what `s` sends, and answer. When `cut`, the connection ends somewhere on the way.
+fn exchange(mut s: skeyti.Session, mut d: Desk, steps: u64) -> bool {
+    let left = steps
+    loop {
+        let all = sent(mut s)
+        if all.is_empty() { return true }
+        for p in all {
+            if left == 0 { return false }
+            left = left - 1
+            let reply: Option<skeyti.Packet> = match p {
+                .Connect(_) => {
+                    let present = d.has
+                    d.has = true
+                    .Some(.ConnAck(.Accepted(present)))
+                },
+                .Subscribe { id, filters } => {
+                    let grants: Vec<skeyti.Grant> = []
+                    for f in filters { note(mut d.subs, f.filter, f.qos); grants.push(.Granted(f.qos)) }
+                    .Some(.SubAck { id, grants })
+                },
+                .Unsubscribe { id, filters } => {
+                    for f in filters { d.subs.retain { x => x.0 != f } }
+                    .Some(.UnsubAck(id))
+                },
+                _ => .None,
+            }
+            // It did what it was told, and nobody hears of it.
+            if left == 0 { return false }
+            left = left - 1
+            if move reply is .Some(r) { assert give(mut s, r) == .None }
+        }
+        continue()
+    }
+}
+
+test "whatever is cut and lost, in the end the server has what the program wants, and every ticket an answer" {
+    verify.property(seed: 24, trials: 1500) { mut t =>
+        let s = try { wishing(false)? } catch { _ => return false }
+        let d = Desk { has: false, subs: [] }
+        let wanted: Vec<(str, u8)> = []
+        let open: Vec<skeyti.Ticket> = []
+        for _ in 0..t.pick(30) {
+            let filter = "f${t.pick(4)}"
+            match t.pick(6) {
+                0 | 1 => {
+                    let qos: skeyti.Qos = if t.pick(2) == 0 { 0 } else { 1 }
+                    match try s.subscribe([sub(filter, qos)]) {
+                        .Ok(ticket) => { open.push(ticket); note(mut wanted, filter, qos) },
+                        .Err(_) => return false,
+                    }
+                },
+                2 => match try s.unsubscribe([filter.clone()]) {
+                    .Ok(ticket) => { open.push(ticket); wanted.retain { x => x.0 != filter } },
+                    .Err(_) => (),
+                },
+                3 => if !s.is_online() { d = Desk { has: false, subs: [] } },
+                _ => {
+                    if !s.is_online() { s.connected(0) }
+                    if !exchange(mut s, mut d, if t.pick(2) == 0 { 1000 } else { t.pick(8) }) { s.disconnected(.ServerClosed) }
+                },
+            }
+        }
+        if !s.is_online() { s.connected(0) }
+        if !exchange(mut s, mut d, 100000) { return false }
+        for e in events(mut s) {
+            match e {
+                .Subscribed { ticket, .. } | .Unsubscribed { ticket, .. } | .RequestLost(ticket) => open.retain { x => x != ticket },
+                _ => (),
+            }
+        }
+        if !open.is_empty() { return false }
+        for w in wanted { if d.subs.find_index({ x => x == w }).is_none() { return false } }
+        true
+    }
+}
+
+test "over the network: one subscribe before the first connection is enough" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let v = Server.start()?
+        let session = options(false)
+        session.resubscribe = true
+        let c = skeyti.Client.new(.Address(std.sys.SocketAddr.localhost(PORT)), skeyti.ClientOptions { session, backoff: skeyti.Backoff { first: 100 * MS, max: 1600 * MS } })?
+        errdefer { let _ = c.close() }
+        let t = c.subscribe([sub("n", 1)])?
+        let answer = skeyti.Event.Subscribed { ticket: t, grants: [.Granted(1)] }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(answer.clone())
+        // The server restarts, and has forgotten everything.
+        v.hang_up()
+        v.has_session = false
+        assert run(mut c, mut v, 5 * skeyti.SECOND) is .Some(.Disconnected(_))
+        assert run(mut c, mut v, 5 * skeyti.SECOND) == .Some(.Connected(false))
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(answer)
+        let late = c.subscribe([sub("m", 1)])?
+        assert c.close() == [skeyti.Event.Disconnected(.Asked), .RequestLost(late)]
+        v.stop()
+    }
+}
+
+test "answers that come in the wrong order change nothing about which subscribe was the last" {
+    let s = wishing(true)?
+    let _ = come_back(mut s, false)
+    let _ = s.subscribe([sub("a", 0)])?
+    let _ = s.subscribe([sub("a", 2)])?
+    let all = sent(mut s)
+    grant(mut s, [all[1].clone()])
+    grant(mut s, [all[0].clone()])
+    s.disconnected(.ServerClosed)
+    let again = come_back(mut s, false)
+    assert again.len() == 1
+    assert again[0] is .Subscribe { filters, .. } && filters == [sub("a", 2)]
+}
+
+test "closing with a store that keeps the session: a subscribe is not kept, and says so" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.MemFs, skeyti.FileStore("session") } {
+        let session = options(false)
+        session.resubscribe = true
+        let c = skeyti.Client.new(.Address(std.sys.SocketAddr.localhost(PORT)), skeyti.ClientOptions { session })?
+        errdefer { let _ = c.close() }
+        let t = c.subscribe([sub("n", 1)])?
+        assert c.close() == [skeyti.Event.RequestLost(t)]
+    }
+}
