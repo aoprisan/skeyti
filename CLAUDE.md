@@ -8,6 +8,7 @@ An MQTT 3.1.1 and MQTT 5 client for Blood.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`). GitHub runs both on every push, in dev and with `--release`
   (`.github/workflows/ci.yml`), but not `just docs` or the interop runs. A version bump changes that file too.
+- `showcase/` is a workspace of its own that takes skeyti, kvisl and leikari from GitHub by commit (ADR 0019). `blood test` here does not run it: `just showcase` does.
 - No FFI and no `unsafe`.
 
 ## Ways of working
@@ -59,6 +60,9 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - A closure cannot be stored in a variable, only passed as an argument. Write a named function and call it from the closure.
 
 ## Compiler findings (0.0.23)
+
+- A path dependency has to be a member of the same workspace, and a member may grant a dependency only what the root package has in
+  its own `caps`. Hence the workspace of its own for `showcase/`.
 
 Those about types, `Option` and field defaults were retried on 0.0.23 and still hold. The ones about private methods
 and capabilities were not. The one about `errdefer` does not show with a plain `Channel`, on 0.0.22 or 0.0.23.

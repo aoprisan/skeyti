@@ -1,0 +1,47 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "kvisl"
+      url: "https://github.com/aoprisan/kvisl"
+      version: "0.1.0"
+      commit: "8e546ec45d381d6caf75d2303454902b6be98064"
+      hash: "blake3:d2345e55ac5437cf9886c452cabf6184d1b83bf5e5620d32ab3c22057ec1b2c4"
+    }
+    LockedDep {
+      name: "leikari"
+      url: "https://github.com/aoprisan/leikari"
+      version: "0.1.0"
+      commit: "bc4e236478f74bceb5a5e7af6fe2e420af285244"
+      hash: "blake3:182491a07da9f7976a8c7be9ca9b548412aee75e7b1e562a4e7143ef7e39c7ba"
+      deps: ["sponn"]
+      caps: [.Clock, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "skeyti"
+      url: "https://github.com/aoprisan/skeyti"
+      version: "0.1.0"
+      commit: "e3054f4d4d137fa4541e2b82827acb3811d2b3aa"
+      hash: "blake3:3b4b86600d85d570727d2f53ed2284f9fb1a259fa828a0a23b11c319f696ea09"
+      deps: ["tls"]
+      caps: [.Clock, .Fs, .Net, .Random]
+    }
+    LockedDep {
+      name: "sponn"
+      url: "https://github.com/aoprisan/spoon.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "f6da102e2f7875f51ab60230778fd77af0f13051"
+      hash: "blake3:7616c4094d57eb6b70f3f31ec2ebf21694cacd4c29d227fbd292dbf2d7e50bee"
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:0fc3519b29a4a027a03da5eaa22d50248e6969b880cc2a98cc9ad513e634369e"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+  ]
+}

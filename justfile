@@ -34,6 +34,10 @@ interop-mochi:
 interop-scram:
     interop/scram.sh
 
+# The greenhouse of `showcase/`, with a broker that restarts; needs mosquitto and its clients
+showcase:
+    showcase/check.sh
+
 # Does what the tutorials say; needs mosquitto, its clients, openssl 3 and python3
 docs:
     docs/check.sh

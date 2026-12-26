@@ -1,0 +1,119 @@
+/// greenhouse ADDRESS SECONDS
+///
+/// Watches the beds of a greenhouse: skeyti, kvisl and leikari in one program.
+///
+/// Reads whole degrees from `greenhouse/BED/temperature`. Publishes the average of each second on
+/// `greenhouse/BED/average`, and `silent` or `back` on `greenhouse/BED/state`. Ends after SECONDS (0: never).
+///
+/// This thread does all that is MQTT. The rest is in `works.blood`, on threads of its own. Only channels lie
+/// between the two, so each can be tested without the other.
+namespace showcase.greenhouse
+
+const FILTER: str = "greenhouse/+/temperature"
+/// How long to wait for the last posts to be acknowledged.
+const PATIENCE: u64 = 5 * skeyti.SECOND
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// The reading in `m`, or `.None` if it is none.
+fn reading(m: skeyti.Message) -> Option<showcase.works.Reading> {
+    let levels = m.topic.split("/")
+    if levels.len() != 3 { return .None }
+    try {
+        let bed = std.num.parse_u64(levels[1])?
+        let degrees = std.num.parse_u64(std.text.from_utf8(m.payload.clone())?)?
+        .Some(showcase.works.Reading { bed, degrees })
+    } catch { _ => .None }
+}
+
+/// What the MQTT side has seen.
+struct Tally { readings: u64 = 0, odd: u64 = 0, no_room: u64 = 0, posts: u64 = 0, unknown: u64 = 0 }
+
+fn heed(mut c: skeyti.Client, move event: skeyti.Event, readings: std.sync.Channel<kvisl.Stamped<showcase.works.Reading>>, mut t: Tally) needs { std.sys.Stdio } {
+    match move event {
+        .Connected(session_present) => if !session_present {
+            let asked = try c.subscribe([skeyti.Subscription { filter: FILTER, qos: 1 }])
+            if !(asked is .Ok(_)) { say("cannot subscribe") }
+        },
+        .Subscribed { .. } => say("watching"),
+        .Disconnected(why) => say("no connection: $why"),
+        .Published { outcome, .. } => if outcome is .Acknowledged { t.posts += 1 } else { t.unknown += 1 },
+        .Received { message, .. } => match reading(message) {
+            .None => { t.odd += 1 },
+            // Never wait here: this thread keeps the connection alive.
+            .Some(r) => if readings.try_send(kvisl.Stamped { at: showcase.works.now(), value: r }) is .Ok { t.readings += 1 } else { t.no_room += 1 },
+        },
+        _ => (),
+    }
+}
+
+/// Publishes a post, or leaves it in `held` while the queue is full.
+fn publish(mut c: skeyti.Client, mut held: Option<showcase.works.Post>) {
+    let .Some(p) = move std.mem.take(mut held) else { return }
+    let m = skeyti.Message { topic: p.topic.clone(), payload: std.bytes.of_str(p.text), qos: 1 }
+    let taken = try c.publish(m)
+    if !(taken is .Ok(_)) { held = .Some(move p) }
+}
+
+fn serve(mut c: skeyti.Client, seconds: u64) -> (leikari.Exit, Tally)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, skeyti.Store }
+{
+    let readings: std.sync.Channel<kvisl.Stamped<showcase.works.Reading>> = kvisl.channel(256)
+    let outbox: std.sync.Channel<showcase.works.Post> = kvisl.channel(256)
+    let tally = Tally {}
+    let end = if seconds == 0 { std.u64.MAX } else { std.sys.Clock.now() + seconds * skeyti.SECOND }
+    // Without a server the last posts are never acknowledged.
+    let last = if seconds == 0 { std.u64.MAX } else { end + PATIENCE }
+    let exit = scope {
+        let works = fork { showcase.works.run(readings, outbox) }
+        let held: Option<showcase.works.Post> = .None
+        let open = true
+        while (open || held.is_some() || c.unfinished() > 0) && !c.is_stopped() && std.sys.Clock.now() < last {
+            if std.sys.Clock.now() >= end { std.sync.Channel.close(readings) }
+            while open && held.is_none() {
+                match move outbox.try_recv() {
+                    .Ok(p) => { held = .Some(move p); publish(mut c, mut held) },
+                    .Err(why) => { if why is .Closed { open = false }; break },
+                }
+            }
+            publish(mut c, mut held)
+            // `next` waits for the network only, so look at the outbox now and then.
+            if move c.next(skeyti.SECOND / 20) is .Some(event) { heed(mut c, move event, readings, mut tally) }
+        }
+        // If the client stopped for good, let the works end too.
+        std.sync.Channel.close(readings)
+        std.sync.Channel.close(outbox)
+        std.tasks.Task.join_ok(move works)
+    }
+    std.sync.Channel.release(move readings)
+    std.sync.Channel.release(move outbox)
+    (move exit, tally)
+}
+
+fn watch(address: str, seconds: u64) -> u8
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, skeyti.Store }
+    fails { skeyti.EncodeError, skeyti.RestoreError, std.Malformed, std.sys.IoError }
+{
+    let connect = skeyti.Connect { client_id: "greenhouse-watch" }
+    let c = skeyti.Client.new(skeyti.Place.parse(address)?, skeyti.ClientOptions { session: skeyti.Options { connect: move connect } })?
+    let (exit, t) = serve(mut c, seconds)
+    let stopped = c.is_stopped()
+    let _ = c.close()
+    say("readings: ${t.readings}, odd: ${t.odd}, no room: ${t.no_room}, posts: ${t.posts}, unknown: ${t.unknown}")
+    say("keeper: $exit")
+    if stopped { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, skeyti.Store } {
+    let a = std.os.args()
+    if a.len() == 2 {
+        let time: Option<u64> = try { .Some(std.num.parse_u64(a[1])?) } catch { _ => .None }
+        if time is .Some(seconds) {
+            provide { std.tasks.PoolTasks } {
+                return try { watch(a[0], seconds)? } catch { _ => { say("cannot start"); 1 } }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("usage: greenhouse ADDRESS SECONDS   (such as 127.0.0.1:1883 and 0 for ever)")
+    2
+}

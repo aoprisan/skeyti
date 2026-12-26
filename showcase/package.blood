@@ -1,0 +1,12 @@
+Package {
+    name: "showcase"
+    version: "0.1.0"
+    entry: "showcase.greenhouse.main"
+    caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", rev: "e3054f4d4d137fa4541e2b82827acb3811d2b3aa" }, caps: [.Net, .Clock, .Random, .Fs] },
+        Dep { name: "kvisl", source: .Git { url: "https://github.com/aoprisan/kvisl", rev: "8e546ec45d381d6caf75d2303454902b6be98064" } },
+        Dep { name: "leikari", source: .Git { url: "https://github.com/aoprisan/leikari", rev: "bc4e236478f74bceb5a5e7af6fe2e420af285244" }, caps: [.Clock, .Random, .Scheduler] },
+    ]
+    grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }]
+}

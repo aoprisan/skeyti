@@ -338,7 +338,13 @@ just interop-mochi   # against a mochi-mqtt broker that it builds; needs go and 
 just interop-scram   # a SCRAM login at Mosquitto; also needs a C compiler and the headers of mosquitto and OpenSSL
 just interop-tls   # TLS at Mosquitto and OpenSSL; needs openssl 3
 just interop-sparkplug   # also needs paho-mqtt and pysparkplug for python3
+just showcase  # the greenhouse below; needs mosquitto and its clients
 ```
+
+## A larger program
+
+[`showcase/`](showcase/README.md) watches a greenhouse with skeyti, [kvisl](https://github.com/aoprisan/kvisl) for the averages and the silent
+sensors, and [leikari](https://github.com/aoprisan/leikari) to restart what crashes.
 
 ## Licence
 

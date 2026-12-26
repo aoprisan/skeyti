@@ -1,0 +1,146 @@
+/// What the greenhouse does with its readings. Nothing in this file knows of MQTT.
+///
+/// readings ─▶ send_each ─┬▶ averages ─┐
+///                        └▶ silences ─┼▶ keeper ─▶ outbox
+///                 a tick every second ─┘
+///
+/// kvisl makes streams of the readings: the average of each bed per second, and the beds that have gone
+/// silent. leikari supervises the keeper, whose journal breaks now and then.
+namespace showcase.works
+
+/// Times are in milliseconds here, but waiting is in nanoseconds.
+const NS_PER_MS: u64 = 1000000
+const WINDOW: u64 = 1000
+pub const SILENT: u64 = 3000
+const BEDS: u64 = 100
+/// How often the pipelines look at the clock while no reading comes.
+const LOOK_NS: u64 = 50 * NS_PER_MS
+
+@derive(Copy, Eq, Show)
+pub struct Reading { pub bed: u64, pub degrees: u64 }
+
+/// What the keeper hears.
+@derive(Copy, Eq, Show)
+pub enum Found {
+    Average { bed: u64, degrees: u64 },
+    Silent { bed: u64 },
+    Back { bed: u64 },
+    Tick,
+}
+
+/// What goes out.
+@derive(Eq, Show)
+pub struct Post { pub topic: str, pub text: str }
+
+/// Milliseconds on the clock that the readings are stamped with.
+pub fn now() -> u64 { std.sync.wait_clock_ns() / NS_PER_MS }
+
+/// The same a little late, so that no reading on its way through the channels counts as late.
+struct Behind {}
+
+impl kvisl.Clock for Behind {
+    fn now(mut _b: Self) -> u64 {
+        let at = now()
+        if at > 50 { at - 50 } else { 0 }
+    }
+}
+
+struct Nanoseconds {}
+
+impl kvisl.Clock for Nanoseconds {
+    fn now(mut _n: Self) -> u64 { std.sync.wait_clock_ns() }
+}
+
+@derive(Copy)
+struct ByBed {}
+
+impl kvisl.Route<kvisl.Stamped<Reading>> for ByBed {
+    fn key(mut _r: Self, x: kvisl.Stamped<Reading>) -> u64 { x.value.bed }
+}
+
+@derive(Copy)
+struct Mean { sum: u64 = 0, count: u64 = 0 }
+
+impl kvisl.Fold<kvisl.Stamped<Reading>, u64> for Mean {
+    fn add(mut m: Self, move x: kvisl.Stamped<Reading>) { m.sum += x.value.degrees; m.count += 1 }
+    fn finish(mut m: Self) -> u64 {
+        // There is a result only for a bed with a reading.
+        let mean = m.sum / std.num.max(m.count, 1)
+        m = Mean {}
+        mean
+    }
+}
+
+fn averages(readings: std.sync.Channel<kvisl.Stamped<Reading>>, keeper: std.sync.Channel<Found>) {
+    let live = kvisl.from_channel_live(readings, LOOK_NS, Behind {})
+    let means = kvisl.tumbling_fold_by_live(move live, WINDOW, BEDS, ByBed {}, Mean {})
+    while means.next() is .Some(m) { let _ = keeper.send(.Average { bed: m.key, degrees: m.value }) }
+}
+
+fn silences(readings: std.sync.Channel<kvisl.Stamped<Reading>>, keeper: std.sync.Channel<Found>) {
+    let live = kvisl.from_channel_live(readings, LOOK_NS, Behind {})
+    let quiet = kvisl.quiet_by_live(move live, SILENT, BEDS, ByBed {})
+    while quiet.next() is .Some(q) {
+        let _ = keeper.send(if q.until is .None { Found.Silent { bed: q.key } } else { Found.Back { bed: q.key } })
+    }
+}
+
+/// Stands in for a file or a database. It breaks at the sixth entry.
+struct Journal { entries: u64 = 0 }
+
+fn Journal.write(mut j: Journal) -> bool { j.entries += 1; j.entries < 6 }
+
+/// Posts what was found and writes it down. When the journal breaks, it crashes and starts over with a
+/// new one. What is in its mailbox waits meanwhile.
+fn keep(mailbox: std.sync.Channel<Found>, outbox: std.sync.Channel<Post>) -> leikari.Exit needs { std.sys.Clock } {
+    // Outlives a crash, as it is no part of the state.
+    let kept: u64 = 0
+    leikari.run(mailbox, .{ max_restarts: 10, window: std.time.seconds(10), backoff: std.time.millis(50) },
+        { => Journal {} },
+        { (mut journal: Journal, move found: Found) -> leikari.Step =>
+            // First out with it: a message that crashes is not handled again.
+            let _ = outbox.send(match found {
+                .Average { bed, degrees } => Post { topic: "greenhouse/$bed/average", text: "$degrees" },
+                .Silent { bed } => Post { topic: "greenhouse/$bed/state", text: "silent" },
+                .Back { bed } => Post { topic: "greenhouse/$bed/state", text: "back" },
+                .Tick => Post { topic: "greenhouse/kept", text: "$kept" },
+            })
+            if found == .Tick { return leikari.Step.Continue }
+            if !journal.write() { return leikari.Step.Crash { reason: "the journal broke" } }
+            kept += 1
+            leikari.Step.Continue
+        })
+}
+
+/// Works until `readings` is closed and all is said and done. Then it closes `outbox`, which somebody has to
+/// read all the time.
+pub fn run(readings: std.sync.Channel<kvisl.Stamped<Reading>>, outbox: std.sync.Channel<Post>) -> leikari.Exit needs { std.sys.Clock, std.tasks.Tasks } {
+    let one: std.sync.Channel<kvisl.Stamped<Reading>> = kvisl.channel(16)
+    let two: std.sync.Channel<kvisl.Stamped<Reading>> = kvisl.channel(16)
+    let mailbox: std.sync.Channel<Found> = kvisl.channel(16)
+    let exit = scope {
+        let keeper = fork { keep(mailbox, outbox) }
+        let mean = fork { averages(one, mailbox) }
+        let quiet = fork { silences(two, mailbox) }
+        let heart = fork {
+            let ticks = kvisl.every(WINDOW * NS_PER_MS, Nanoseconds {})
+            while ticks.next() is .Some(_) { let _ = mailbox.send(.Tick) }
+        }
+        let source = kvisl.from_channel(readings)
+        let sinks = Vec.new_linear<std.sync.Sink<kvisl.Stamped<Reading>>>()
+        sinks.push_linear(one.sink())
+        sinks.push_linear(two.sink())
+        let _ = kvisl.send_each(mut source, move sinks)
+        // The readings have ended, and with them the pipelines. The ticks never end by themselves.
+        std.tasks.Task.join_ok(move mean)
+        std.tasks.Task.join_ok(move quiet)
+        std.tasks.Task.cancel(move heart)
+        std.sync.Channel.close(mailbox)
+        std.tasks.Task.join_ok(move keeper)
+    }
+    std.sync.Channel.close(outbox)
+    std.sync.Channel.release(move one)
+    std.sync.Channel.release(move two)
+    std.sync.Channel.release(move mailbox)
+    exit
+}

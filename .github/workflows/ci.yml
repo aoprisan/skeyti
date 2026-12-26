@@ -51,3 +51,9 @@ jobs:
 
       - name: Test
         run: blood test ${{ matrix.flags }}
+
+      # A workspace of its own. Its test needs the simulated scheduler, which only runs in dev.
+      - name: Showcase
+        if: matrix.build == 'dev'
+        working-directory: showcase
+        run: blood pkg fetch && blood check && blood test && blood build showcase.greenhouse.main -o "$RUNNER_TEMP/greenhouse"

@@ -1,0 +1,14 @@
+# 19. A showcase with kvisl and leikari
+
+**Decision.** `showcase/` is one program that uses skeyti, kvisl and leikari together, to see whether they fit.
+
+- **A workspace of its own.** In ours, a package may only grant what the root package has, so skeyti would have to declare `.Scheduler`, which it does not use. This also keeps the two others out of our lock file.
+- **All three come from GitHub**, by commit until there are releases. A path that leaves the workspace is refused. So the showcase tests what others get, and a change here reaches it only when the commit in its `package.blood` moves.
+- **The client has a thread of its own**, with a channel in each direction. No reading may block it, as it also keeps the connection alive: a reading that finds no room is counted.
+
+**What did not fit so well.**
+- `Client.next` waits for the network only. Nothing can wake it for a message to publish, so the program looks at its outbox every 50 ms.
+- A `Client` is linear, and the state of a leikari actor may not be. So the client is not supervised. It connects again by itself, so little is lost.
+- kvisl counts time in the caller's unit, but what waits counts nanoseconds. The program needs two clocks.
+
+**Checked by** a test of all but the network in virtual time, and by `showcase/check.sh` against Mosquitto, with a restart of the broker.
