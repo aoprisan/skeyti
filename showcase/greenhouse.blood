@@ -55,38 +55,54 @@ fn publish(mut c: skeyti.Client, mut held: Option<showcase.works.Post>) {
     if !(taken is .Ok(_)) { held = .Some(move p) }
 }
 
-fn serve(mut c: skeyti.Client, seconds: u64) -> (leikari.Exit, Tally)
+/// Hands the posts over to the thread of the client, and wakes it for each: first the post, then the wake.
+fn carry(outbox: std.sync.Channel<showcase.works.Post>, ready: std.sync.Channel<showcase.works.Post>, waker: std.sys.Waker) {
+    let posts = kvisl.from_channel(outbox)
+    while move posts.next() is .Some(p) {
+        if !(ready.send(move p) is .Ok) { break }
+        waker.wake()
+    }
+    std.sync.Channel.close(ready)
+    waker.wake()
+}
+
+fn serve(mut c: skeyti.Client, waker: std.sys.Waker, seconds: u64) -> (leikari.Exit, Tally)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, skeyti.Store }
 {
     let readings: std.sync.Channel<kvisl.Stamped<showcase.works.Reading>> = kvisl.channel(256)
     let outbox: std.sync.Channel<showcase.works.Post> = kvisl.channel(256)
+    let ready: std.sync.Channel<showcase.works.Post> = kvisl.channel(256)
     let tally = Tally {}
     let end = if seconds == 0 { std.u64.MAX } else { std.sys.Clock.now() + seconds * skeyti.SECOND }
     // Without a server the last posts are never acknowledged.
     let last = if seconds == 0 { std.u64.MAX } else { end + PATIENCE }
     let exit = scope {
         let works = fork { showcase.works.run(readings, outbox) }
+        let carrier = fork { carry(outbox, ready, waker) }
         let held: Option<showcase.works.Post> = .None
         let open = true
         while (open || held.is_some() || c.unfinished() > 0) && !c.is_stopped() && std.sys.Clock.now() < last {
             if std.sys.Clock.now() >= end { std.sync.Channel.close(readings) }
             while open && held.is_none() {
-                match move outbox.try_recv() {
+                match move ready.try_recv() {
                     .Ok(p) => { held = .Some(move p); publish(mut c, mut held) },
                     .Err(why) => { if why is .Closed { open = false }; break },
                 }
             }
             publish(mut c, mut held)
-            // `next` waits for the network only, so look at the outbox now and then.
-            if move c.next(skeyti.SECOND / 20) is .Some(event) { heed(mut c, move event, readings, mut tally) }
+            // The carrier wakes it for a post. A second is for the end, which nobody announces.
+            if move c.next(skeyti.SECOND) is .Some(event) { heed(mut c, move event, readings, mut tally) }
         }
         // If the client stopped for good, let the works end too.
         std.sync.Channel.close(readings)
         std.sync.Channel.close(outbox)
+        std.sync.Channel.close(ready)
+        std.tasks.Task.join_ok(move carrier)
         std.tasks.Task.join_ok(move works)
     }
     std.sync.Channel.release(move readings)
     std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move ready)
     (move exit, tally)
 }
 
@@ -96,7 +112,10 @@ fn watch(address: str, seconds: u64) -> u8
 {
     let connect = skeyti.Connect { client_id: "greenhouse-watch" }
     let c = skeyti.Client.new(skeyti.Place.parse(address)?, skeyti.ClientOptions { session: skeyti.Options { connect: move connect } })?
-    let (exit, t) = serve(mut c, seconds)
+    errdefer { let _ = c.close() }
+    let waker = c.waker()?
+    let (exit, t) = serve(mut c, waker, seconds)
+    std.sys.Waker.release(move waker)
     let stopped = c.is_stopped()
     let _ = c.close()
     say("readings: ${t.readings}, odd: ${t.odd}, no room: ${t.no_room}, posts: ${t.posts}, unknown: ${t.unknown}")

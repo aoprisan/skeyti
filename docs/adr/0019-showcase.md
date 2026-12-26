@@ -7,7 +7,8 @@
 - **The client has a thread of its own**, with a channel in each direction. No reading may block it, as it also keeps the connection alive: a reading that finds no room is counted.
 
 **What did not fit so well.**
-- `Client.next` waits for the network only. Nothing can wake it for a message to publish, so the program looks at its outbox every 50 ms.
+- `Client.next` waited for the network only, so the program had to look at its outbox every 50 ms. `waker()` came out of this (ADR 0020), and
+  now a small task carries each post over and wakes the client.
 - A `Client` is linear, and the state of a leikari actor may not be. So the client is not supervised. It connects again by itself, so little is lost.
 - kvisl counts time in the caller's unit, but what waits counts nanoseconds. The program still needs two clocks, but since
   `every_in`, which came out of this, the ticks are in its own unit.

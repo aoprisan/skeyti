@@ -4,15 +4,15 @@ Lock {
       name: "kvisl"
       url: "https://github.com/aoprisan/kvisl"
       version: "0.1.0"
-      commit: "93e021c572aba83a16b1d21d98971fce7734a794"
-      hash: "blake3:a536747d29f4a44ca266309c88aef21d190a39485333ab20aa09a4413a37cf58"
+      commit: "0bf487baf1951590547383ee9e34dfdd9fb33fa6"
+      hash: "blake3:5eb6d52fb1fbf38b748ff72930dc715bf979f28dc793a2d77a2b967b80e8ec9a"
     }
     LockedDep {
       name: "leikari"
       url: "https://github.com/aoprisan/leikari"
       version: "0.1.0"
-      commit: "dd26a23960ad8090f9eee605f00c2b42e0973347"
-      hash: "blake3:2919e2575ed0c406bc8d86b6fc2bca70302550fb52b482c2f7800853f566cca0"
+      commit: "fad82c5a6ab5513b4097524fb531c439645c237a"
+      hash: "blake3:63060eaa528912c76fd276a502bd83876b7eeb4bcddf15e41f11f22172905e0a"
       deps: ["sponn"]
       caps: [.Clock, .Random, .Scheduler]
     }
@@ -20,8 +20,8 @@ Lock {
       name: "skeyti"
       url: "https://github.com/aoprisan/skeyti"
       version: "0.1.0"
-      commit: "e3054f4d4d137fa4541e2b82827acb3811d2b3aa"
-      hash: "blake3:3b4b86600d85d570727d2f53ed2284f9fb1a259fa828a0a23b11c319f696ea09"
+      commit: "866d54ea90791b7f567b8ae71a606498ae0cf2a2"
+      hash: "blake3:81195ea33359bce4168a47180abf7675820c8a8213cb93ebfcf24915ef380ced"
       deps: ["tls"]
       caps: [.Clock, .Fs, .Net, .Random]
     }
