@@ -80,6 +80,9 @@ for n in $(seq 1 "$last"); do
     [ "$(cat "$work/diary.out" "$work/again.out" | grep -c "entry $n: Outcome.Acknowledged")" = 1 ] || fail "entry $n of the diary"
 done
 until_in "$work/display.out" "no connection"
+# This broker has never heard of the display. The reading is kept for when it has.
+mosquitto_pub -r -h 127.0.0.1 -p "$port" -t greenhouse/4/temperature -m 7
+until_in "$work/display.out" "greenhouse/4/temperature: 7"
 echo "docs: tutorial 2"
 
 sh -e certs.sh > "$work/certs.log" 2>&1 || fail "certs.sh"

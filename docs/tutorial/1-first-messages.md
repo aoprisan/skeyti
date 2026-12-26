@@ -125,15 +125,13 @@ pub fn main() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std
     fails { skeyti.EncodeError, skeyti.RestoreError, skeyti.RequestError, std.sys.IoError }
 {
     let connect = skeyti.Connect { client_id: "display" }
-    let options = skeyti.ClientOptions { session: skeyti.Options { connect: move connect } }
+    let options = skeyti.ClientOptions { session: skeyti.Options { connect: move connect, resubscribe: true } }
     let c = skeyti.Client.new(.Name { host: "localhost", port: 1883 }, move options)?
     errdefer { let _ = c.close() }
+    let _ = c.subscribe([skeyti.Subscription { filter: "greenhouse/+/temperature", qos: 1 }])?
 
     while !c.is_stopped() {
         match move c.next(skeyti.SECOND) {
-            .Some(.Connected { session_present }) => if !session_present {
-                let _ = c.subscribe([skeyti.Subscription { filter: "greenhouse/+/temperature", qos: 1 }])?
-            },
             .Some(.Subscribed { .. }) => std.sys.Stdio.write_out("waiting for readings\n")?,
             .Some(.Received { message, .. }) => {
                 let text = std.text.from_utf8_lossy(message.payload)
@@ -166,13 +164,14 @@ Any other MQTT client works too:
 mosquitto_pub -t greenhouse/3/temperature -m 19.5
 ```
 
-**Subscribe after every `Connected` that has no session.** The display does it inside that event and not once at
-the start, because after a cut the broker may have forgotten it.
+**`resubscribe: true` keeps the subscription.** After a cut the broker may have forgotten it, and the display would wait for ever without an
+error. With this option it subscribes once, before there is a connection, and the client asks again whenever that is needed. What was published
+while the broker had no subscription does not come later.
 
 ## Try this
 
 - Stop the broker while the display runs. You see `no connection`, a few times with longer and longer waits. Start the broker, and the display
-  finds it again and subscribes by itself.
+  finds it again, says `waiting for readings` once more, and goes on.
 - Add `retain: true` to the message. A display started *after* the thermometer now gets the last reading at once.
 - Change the filter to `greenhouse/#`.
 
