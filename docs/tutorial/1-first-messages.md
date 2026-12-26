@@ -48,14 +48,14 @@ Package {
     entry: "greenhouse.main"
     deps: [Dep {
         name: "skeyti",
-        source: .Git { url: "https://github.com/aoprisan/skeyti", rev: "6bb4087bd3ee395d4084d0a91863d066475ab024" },
+        source: .Git { url: "https://github.com/aoprisan/skeyti", tag: "v0.1.0" },
         caps: [.Net, .Clock, .Random, .Fs],
     }]
     grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }]
 }
 ```
 
-- There is no release yet, so `rev` names one exact state of skeyti.
+- `tag` names the release of skeyti to use.
 - `caps` are the capabilities skeyti may use: network, clock, random numbers, files. Blood lets no package have one that you did not grant.
 - `grants` does the same for the TLS package that skeyti uses. It is needed even if you never use TLS.
 

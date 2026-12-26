@@ -149,7 +149,7 @@ Every program that depends on skeyti has to grant what the TLS package names, us
 
 ```blood
 caps: [.Net, .Clock, .Random, .Fs],
-deps: [Dep { name: "skeyti", source: .Git { url: "...", tag: "..." }, caps: [.Net, .Clock, .Random, .Fs] }],
+deps: [Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", tag: "v0.1.0" }, caps: [.Net, .Clock, .Random, .Fs] }],
 grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }],
 ```
 
@@ -339,3 +339,7 @@ just interop-scram   # a SCRAM login at Mosquitto; also needs a C compiler and t
 just interop-tls   # TLS at Mosquitto and OpenSSL; needs openssl 3
 just interop-sparkplug   # also needs paho-mqtt and pysparkplug for python3
 ```
+
+## Licence
+
+[MIT](LICENSE)

@@ -25,8 +25,8 @@ git -C "$work/skeyti" -c user.name=docs -c user.email=docs@localhost commit -qm 
 rev=$(git -C "$work/skeyti" rev-parse HEAD)
 export BLOOD_PKG_ALLOW_LOCAL=1
 cd "$work/app"
-sed -i.bak -E "s|https://github.com/aoprisan/skeyti|file://$work/skeyti|; s|rev: \"[0-9a-f]{40}\"|rev: \"$rev\"|" package.blood
-grep -q "$rev" package.blood || fail "package.blood names no commit"
+sed -i.bak -E "s|https://github.com/aoprisan/skeyti|file://$work/skeyti|; s|tag: \"v[0-9.]+\"|rev: \"$rev\"|" package.blood
+grep -q "$rev" package.blood || fail "package.blood names no release"
 sed -i.bak -E "s/port: 1883/port: $port/; s/port: 8883/port: $lock/" ./*.blood
 sed -i.bak "s/listener 8883/listener $lock/" vault.conf
 rm -f ./*.bak
