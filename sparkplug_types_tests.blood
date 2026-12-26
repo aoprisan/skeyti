@@ -431,14 +431,14 @@ test "Sparkplug host: changed members, properties and quality" {
         let .Some(m) = say(mut e, 25) else { return () }
         let raw = read(m.payload, 10) ?? Incoming {}
         assert properties_of(raw.metrics[0].properties, []).0 == [Quality.Good.property()]
-        p.hear(m, 25, 25)
+        p.hear(0, m, 25, 25)
         assert (seen(p, "m1") ?? c.clone()).quality() == .Some(.Good)
     }
     // Other nodes send a changed member alone, without its type (tck-id-payloads-template-instance-members-data).
     let _ = told(mut p)
     let part = Reading { name: "on", value: .Boolean(false), timestamp: .Some(5), properties: [prop("n", .Int8(1))] }
     let lone = Entry { name: .Some("m1"), alias: .None, timestamp: 26, typed: false, historical: false, transient: false, value: change_of([part.clone()]) }
-    p.hear(skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: payload(26, .Some(e.seq), [lone]) }, 26, 26)
+    p.hear(0, skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: payload(26, .Some(e.seq), [lone]) }, 26, 26)
     assert told(mut p) == [HostEvent.Data { node: node_id(), device: .None, readings: [Reading { name: "m1", value: change_of([part.clone()]), timestamp: .Some(26) }], skipped: 0 }]
     if (seen(p, "m1") ?? c.clone()).value is .Template(now) {
         assert now.members[0] == want.members[0] && now.members[1] == part && now.parameters == want.parameters && now.version == want.version

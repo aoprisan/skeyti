@@ -53,7 +53,7 @@ version numbers work is in the [changelog](CHANGELOG.md), how to report a weakne
   leisure: use a long one. Names and passwords for it have to be printable ASCII.
 - With MQTT 5 the time in the client's own queue counts towards a `MessageExpiry`, but only while the program runs, not across a restart
   ([ADR 0021](docs/adr/0021-queue-limits.md)).
-- **Sparkplug without metadata and extensions.** An edge node can have several servers, a `HostApp` has one.
+- **Sparkplug without metadata and extensions.** Edge nodes and hosts can have several servers.
   The official test kit was not run. Values that change while the node is offline are lost, except the last
   of each metric, unless you keep them yourself.
 - **Looking up a name blocks.** `next` can then take longer than its timeout, and nothing can end it, but only while there is no
@@ -322,12 +322,12 @@ fn control_room(move at: skeyti.Place) needs { std.sys.Net, std.sys.Dns, std.sys
 - The host asks for a rebirth by itself when it missed something. A node that was there before the host, does
   not wait for it and says nothing stays unknown until it speaks.
 - Edge nodes name the host's `id` as their `primary_host`. No two hosts may share one.
-- With several servers a host has to be on all of them: make one `HostApp` for each, with the same `id`, and
-  call `next` on each in turn. A node is alive on one of them. Hosts keep no session, so give them `NoStore`.
+- With several servers a host has to be on all of them: name the others in `HostOptions.others`. A node is alive on one of
+  them, `server_of` says which, and commands go there. While the name of one server is looked up, nothing is heard from the others.
 
 `examples/edge.blood` and `examples/host.blood` are whole programs. The decisions are in
 [ADR 0009](docs/adr/0009-sparkplug.md), [ADR 0010](docs/adr/0010-sparkplug-host.md),
-[ADR 0012](docs/adr/0012-sparkplug-compound-values.md) and [ADR 0013](docs/adr/0013-sparkplug-servers.md).
+[ADR 0012](docs/adr/0012-sparkplug-compound-values.md), [ADR 0013](docs/adr/0013-sparkplug-servers.md) and [ADR 0025](docs/adr/0025-host-servers.md).
 
 ## Command line
 

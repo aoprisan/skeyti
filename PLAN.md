@@ -32,5 +32,6 @@ All milestones are done.
 25. **Confirming.** Done: messages acknowledged when the program is done with them, `confirm_tests.blood`, ADR 0022.
 26. **A session file that grows by changes.** Done: `journal.blood`, `Store.append`, `journal_tests.blood`, ADR 0023.
 27. **Subscribing again by itself.** Done: `Options.resubscribe`, `wishes.blood`, `resubscribe_tests.blood`, ADR 0024.
+28. **A Sparkplug host on several servers.** Done: `HostOptions.others`, `sparkplug_sites_tests.blood`, ADR 0025. Not yet tried with Mosquitto.
 
 Out of scope: a broker.

@@ -1,0 +1,356 @@
+/// A host that is on several servers at once (ADR 0025): what it makes of a node that moves, and whole runs of a real
+/// edge node and a real host, with servers between them that fail.
+namespace skeyti.sparkplug
+
+/// The node of `met`, with births for another server.
+fn move_house(mut e: Edge, connects: u64) { e.lost(connects); e.listening = true }
+
+fn deliver_at(mut e: Edge, mut p: Plant, server: u64, now: u64) { while say(mut e, now) is .Some(m) { p.hear(server, m, now, now) } }
+
+fn will_message(e: Edge, now: u64) -> skeyti.Message {
+    let w = e.will(now)
+    skeyti.Message { topic: w.topic.clone(), payload: w.payload.clone(), qos: 1 }
+}
+
+test "Sparkplug host: a node that moves is born on the next server, and its old death is no news" {
+    let pair = met(false)?
+    let e = pair.0.clone()
+    let p = move pair.1
+    let _ = told(mut p)
+    let old = will_message(e, 1)
+    move_house(mut e, 1)
+    deliver_at(mut e, mut p, 1, 100)
+    assert told(mut p).len() == 2 && p.stations.len() == 1 && p.stations[0].server == 1
+    p.hear(0, old, 101, 101)
+    // A node may count `bdSeq` for each server, so that the numbers are the same.
+    p.hear(0, will_message(e, 1), 102, 102)
+    assert told(mut p) == [] && fresh(p, .None, "count").is_some()
+    // Being cut off from the first server says nothing about it now, from the second it does.
+    p.blind(0, 103)
+    assert fresh(p, .None, "count").is_some() && fresh(p, .Some("pump"), "count").is_some()
+    p.blind(1, 104)
+    assert fresh(p, .None, "count").is_none() && fresh(p, .Some("pump"), "count").is_none()
+}
+
+test "Sparkplug host: data from a server where the node was not born asks for its births" {
+    let pair = met(false)?
+    let e = pair.0.clone()
+    let p = move pair.1
+    let _ = told(mut p)
+    move_house(mut e, 1)
+    // Both births are lost.
+    let _ = say(mut e, 100)
+    let _ = say(mut e, 100)
+    if count_to(mut e, 5, 200) is .Some(m) { p.hear(1, m, 200, 200) }
+    assert told(mut p) == [HostEvent.NodeStale { node: node_id(), at: 200 }] && p.rebirths == [node_id()]
+    assert fresh(p, .None, "count").is_none() && command_error(p, .None, Reading { name: "count", value: .Int32(1) }) == .Some(.NotAlive)
+    let _ = e.hear(rebirth_request(node_id(), 201))
+    deliver_at(mut e, mut p, 1, 300)
+    assert fresh(p, .None, "count") == .Some(.Int32(5)) && p.stations[0].server == 1
+}
+
+test "Sparkplug host: what is left over from the last server is not taken" {
+    let pair = met(false)?
+    let e = pair.0.clone()
+    let p = move pair.1
+    let left: Vec<skeyti.Message> = []
+    if count_to(mut e, 1, 50) is .Some(m) { left.push(m) }
+    // At the same moment as the birth to come.
+    if count_to(mut e, 2, 100) is .Some(m) { left.push(m) }
+    // The second is held for the first, which comes too late.
+    p.hear(0, left[1], 60, 60)
+    move_house(mut e, 1)
+    if report_error(mut e, .None, [Reading { name: "count", value: .Int32(3) }]).is_some() { assert false }
+    deliver_at(mut e, mut p, 1, 100)
+    let _ = told(mut p)
+    assert p.deadline() == .None && p.stations[0].held.is_empty()
+    p.hear(0, left[0], 101, 101)
+    assert told(mut p) == [] && fresh(p, .None, "count") == .Some(.Int32(3)) && p.stations[0].held.is_empty() && p.stations[0].server == 1
+}
+
+test "Sparkplug host: a server that comes and goes does not put off a request for ever" {
+    let pair = met(false)?
+    let p = move pair.1
+    p.blind(0, 100)
+    p.ask_all(100)
+    let due = p.deadline()
+    for i in 1u64..5 { p.ask_all(100 + i * 100) }
+    assert due == .Some(100 + LATE) && p.deadline() == due
+}
+
+test "secrets for several clients: nobody draws those of another" {
+    provide { std.sys.Random.Fixed } {
+        let one: skeyti.Auth = .Scram(skeyti.Scram.new("user", "pencil")?)
+        let said: Vec<str> = []
+        for n in 0u64..4 {
+            let a: skeyti.Auth = if n == 0 { one.clone() } else { one.split(n) }
+            if a is .Scram(l) { said.push(l.nonce(5, 1)) }
+        }
+        for i in 0..4 { for j in 0..i { assert said[i] != said[j] } }
+    }
+}
+
+// ---- on the network ----
+
+/// One broker, as two servers: one that the host dials, one that the node dials. It hands on what each says.
+struct Town {
+    north: skeyti.tests.Server, south: skeyti.tests.Server,
+    /// The STATE it keeps.
+    state: Option<skeyti.Publish>,
+    host: Side, node: Side,
+    /// What the host is to get, and when.
+    late: Vec<(u64, skeyti.Publish)>,
+    commands: u64,
+}
+
+/// How far the messages and wills of one side are read, whether its last will is still to be published, and how many
+/// SUBSCRIBE packets there were before this connection, or when the state was last told.
+@derive(Copy)
+struct Side { read: u64 = 0, wills: u64 = 0, alive: bool = false, before: u64 = 0 }
+
+fn Town.start(i: u64, v5: bool) -> Town needs { std.sys.Net } fails { std.sys.IoError } {
+    let north = skeyti.tests.Server.start_at(skeyti.tests.PORT + i.to_u16())?
+    let south = skeyti.tests.Server.start_at(skeyti.tests.PORT + 10 + i.to_u16())?
+    north.listens = true
+    south.listens = true
+    if v5 { north.speak5([]); south.speak5([]) }
+    Town { north, south, state: .None, host: Side {}, node: Side {}, late: [], commands: 0 }
+}
+
+fn Town.stop(move t: Town) needs { std.sys.Net } {
+    let Town { north, south, .. } = move t
+    north.stop()
+    south.stop()
+}
+
+fn will_packet(w: skeyti.Will) -> skeyti.Publish { skeyti.Publish { topic: w.topic.clone(), payload: w.payload.clone(), retain: w.retain } }
+
+/// What a client said since the last time, with its will where a connection ended.
+fn news_of(v: skeyti.tests.Server, mut s: Side) -> Vec<skeyti.Publish> {
+    let all: Vec<skeyti.Publish> = []
+    loop {
+        if s.wills < v.wills.len() && v.heard_before[s.wills] == s.read {
+            if s.alive { all.push(will_packet(v.wills[s.wills - 1])) }
+            s.alive = true
+            s.wills = s.wills + 1
+            s.before = v.subscribes
+            continue()
+        }
+        if s.read >= v.heard.len() { break }
+        all.push(v.heard[s.read].clone())
+        s.read = s.read + 1
+        continue()
+    }
+    if s.alive && v.conn.is_none() { s.alive = false; all.push(will_packet(v.wills[s.wills - 1])) }
+    all
+}
+
+/// Every lost message is one in `loss`, 0 for none. A death takes up to `lag` turns.
+fn Town.serve(mut t: Town, turn: u64, mut rng: std.rand.Rng, loss: u64, lag: u64) needs { std.sys.Net } {
+    t.north.serve()
+    t.south.serve()
+    for m in news_of(t.north, mut t.host) {
+        if m.topic.contains("/STATE/") { t.state = .Some(skeyti.Publish { topic: m.topic.clone(), payload: m.payload.clone(), retain: true }) } else { t.commands = t.commands + 1 }
+        if t.south.conn.is_some() && t.south.subscribes > t.node.before { t.south.say(.Publish(skeyti.Publish { topic: m.topic.clone(), payload: m.payload.clone() })) }
+    }
+    let before = t.node.before
+    for m in news_of(t.south, mut t.node) {
+        let death = m.topic.contains("/NDEATH/")
+        if !death && loss > 0 && rng.below(loss) == 0 { continue() }
+        t.late.push((if death && lag > 0 { turn + rng.below(lag) } else { turn }, skeyti.Publish { topic: m.topic.clone(), payload: m.payload.clone() }))
+    }
+    // The node listens now, and gets what is retained.
+    if t.south.conn.is_some() && t.south.subscribes > t.node.before && !t.south.upgraded {
+        t.south.upgraded = true
+        if t.state is .Some(s) { t.south.say(.Publish(s.clone())) }
+    }
+    if t.south.conn.is_none() || t.node.before != before { t.south.upgraded = false }
+    let waiting: Vec<(u64, skeyti.Publish)> = []
+    for x in t.late {
+        if x.0 > turn { waiting.push(x.clone()); continue() }
+        if t.north.conn.is_some() && t.north.subscribes > t.host.before { t.north.say(.Publish(x.1.clone())) }
+    }
+    t.late = move waiting
+}
+
+fn site(i: u64) -> skeyti.Place { port(i) }
+
+fn hosting(servers: u64, v5: bool) -> HostOptions {
+    let o = host_options(300 * skeyti.tests.MS)
+    o.rebirth_wait = 300 * skeyti.tests.MS
+    if v5 { o.client.session.connect.version = .V5 }
+    for i in 1..servers { o.others.push(Server { place: site(i) }) }
+    o
+}
+
+fn follow_node(seed: u64, faults: std.sim.NetFaults, v5: bool) -> str
+    needs { std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl, skeyti.Store }
+    fails { EdgeError, HostError, skeyti.EncodeError, skeyti.RestoreError, std.os.Errno, std.sys.IoError }
+{
+    std.sim.Env.seed(seed)
+    let towns: Vec<Town> = [Town.start(0, v5)?, Town.start(1, v5)?, Town.start(2, v5)?]
+    let with = options(.Some("scada"), seed % 2 == 0, v5)
+    for i in 1u64..3 { with.others.push(Server { place: port(10 + i) }) }
+    let n = EdgeNode.new(port(10), move with, metrics())?
+    errdefer { n.close() }
+    let h = HostApp.new(site(0), hosting(3, v5))?
+    errdefer { h.close() }
+    std.sim.Env.set_net_faults(faults)
+    let rng = std.rand.seeded(seed)
+    let wrong = ""
+    let last: i32 = 0
+    let seen: i32 = 0
+    let down: Vec<bool> = [false, false, false]
+    let goal = rng.below(3)
+    let homes: Vec<bool> = [false, false, false]
+    let written = false
+    let obeyed = false
+    for turn in 0u64..7000 {
+        let calm = turn >= 5000
+        if turn == 5000 {
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            std.sim.Env.heal_all()
+            // Only one server is left.
+            for i in 0u64..3 {
+                down[i] = i != goal
+                let how: skeyti.tests.Manner = if down[i] { .HangUp } else { .Normal }
+                towns[i].north.manner = how
+                towns[i].south.manner = how
+                if down[i] { towns[i].north.hang_up(); towns[i].south.hang_up() }
+            }
+        }
+        if turn % 9 == 0 && turn < 6500 { last = last + 1; n.report(.None, [Reading { name: "count", value: .Int32(last) }])? }
+        for i in 0u64..3 {
+            if !calm && rng.below(500) == 0 {
+                down[i] = !down[i]
+                let how: skeyti.tests.Manner = if down[i] { .HangUp } else { .Normal }
+                towns[i].north.manner = how
+                towns[i].south.manner = how
+                if down[i] { towns[i].north.hang_up(); towns[i].south.hang_up() }
+            }
+            // Only the node, or only the host.
+            if !calm && rng.below(700) == 0 { towns[i].south.hang_up() }
+            if !calm && rng.below(700) == 0 { towns[i].north.hang_up() }
+            towns[i].serve(turn, mut rng, if calm { 0 } else { 40 }, if calm { 0 } else { 60 })
+        }
+        match n.next(5 * skeyti.tests.MS) {
+            .Some(.Command { writes, .. }) => for w in writes { if w.value == .Int32(-5) { obeyed = true } },
+            .Some(.CannotListen) | .Some(.CannotSend { .. }) => wrong.push("the node cannot listen or send; "),
+            _ => (),
+        }
+        let readings: Vec<Reading> = match h.next(5 * skeyti.tests.MS) {
+            .Some(.NodeBorn { metrics, .. }) => { if h.server_of(node_id()).is_some() { homes[h.plant.stations[0].server] = true }; metrics.clone() },
+            .Some(.Data { readings, .. }) => readings.clone(),
+            .Some(.CannotListen { .. }) | .Some(.CannotSend { .. }) | .Some(.Conflict { .. }) | .Some(.Ignored { .. }) => { wrong.push("refused; "); [] },
+            _ => [],
+        }
+        for r in readings {
+            if r.name == "count" && r.value is .Int32(x) {
+                if x < seen { wrong.push("$x after $seen at $turn; ") }
+                seen = std.num.max(seen, x)
+            }
+        }
+        if turn == 6800 && h.server_of(node_id()) == .Some(site(goal)) {
+            h.write(node_id(), .None, [Reading { name: "count", value: .Int32(-5) }])?
+            written = true
+        }
+    }
+    if !n.is_live() || n.server() != port(10 + goal) { wrong.push("the node is not live on $goal; ") }
+    if h.online_at() != [site(goal)] || !h.is_online() { wrong.push("online at ${h.online_at()}, not $goal; ") }
+    if h.nodes() != [node_id()] || h.server_of(node_id()) != .Some(site(goal)) { wrong.push("nodes ${h.nodes()}; ") }
+    let now = h.current(node_id(), .None, "count")
+    if !(now is .Some(c)) || c.stale_since.is_some() || c.value != .Int32(last) { wrong.push("ends with $now, not $last; ") }
+    if !written || !obeyed { wrong.push("the command: $written, $obeyed; ") }
+    let visited: u64 = 0
+    for x in homes { if x { visited = visited + 1 } }
+    if visited < 2 { wrong.push("this tested nothing; ") }
+    h.close()
+    n.close()
+    for t in move towns { t.stop() }
+    wrong
+}
+
+test "Sparkplug: a node that wanders between three servers, and a host that is on all of them" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore, std.sys.Random.Fixed } {
+        let faults = std.sim.NetFaults { short_io: true, reset_one_in: 600, base_delay_ns: 2 * skeyti.tests.MS, max_jitter_ns: 20 * skeyti.tests.MS }
+        assert follow_node(seed, faults, false)? == ""
+        assert follow_node(seed, faults, true)? == ""
+    }
+}
+
+test "Sparkplug host: all servers wake it, it says goodbye to each, and one that refuses does not stop it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let a = skeyti.tests.Server.start_at(skeyti.tests.PORT)?
+        let b = skeyti.tests.Server.start_at(skeyti.tests.PORT + 1)?
+        a.listens = true
+        b.listens = true
+        a.manner = .Refuse(.NotAuthorized)
+        let h = HostApp.new(site(0), hosting(2, false))?
+        errdefer { h.close() }
+        let got: Vec<HostEvent> = []
+        for _ in 0..200 { a.serve(); b.serve(); if h.next(10 * skeyti.tests.MS) is .Some(e) { got.push(e) } }
+        assert got == [HostEvent.Offline { server: site(0), why: .Refused(.NotAuthorized) }, .Online { server: site(1) }]
+        assert h.is_online() && !h.is_stopped() && h.online_at() == [site(1)] && a.dials == 1
+        // The waits end when something comes, not when they are over. It is still on its way when the wait begins.
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 50 * skeyti.tests.MS })
+        let from = std.sys.Clock.now()
+        b.say(.Publish(skeyti.Publish { topic: "spBv1.0/x", payload: [] }))
+        b.serve()
+        assert h.next(8 * skeyti.SECOND) == .Some(.Ignored("spBv1.0/x"))
+        assert std.sys.Clock.now() - from < skeyti.SECOND / 5 && std.sys.Clock.now() > from
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        let w = h.waker()?
+        w.wake()
+        assert h.next(8 * skeyti.SECOND) == .None && std.sys.Clock.now() - from < skeyti.SECOND / 4
+        std.sys.Waker.release(move w)
+        let before = b.heard.len()
+        h.close()
+        b.serve()
+        b.serve()
+        assert b.heard.len() == before + 1 && stamp_of(b.heard[before].payload, false).is_some() && b.farewells.len() == 1
+        a.stop()
+        b.stop()
+    }
+}
+
+test "Sparkplug host: when all servers refused, it is stopped" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let a = skeyti.tests.Server.start_at(skeyti.tests.PORT)?
+        let b = skeyti.tests.Server.start_at(skeyti.tests.PORT + 1)?
+        a.manner = .Refuse(.NotAuthorized)
+        b.manner = .Refuse(.NotAuthorized)
+        let h = HostApp.new(site(0), hosting(2, false))?
+        errdefer { h.close() }
+        for _ in 0..100 { a.serve(); b.serve(); let _ = h.next(10 * skeyti.tests.MS) }
+        assert h.is_stopped() && !h.is_online() && a.dials == 1 && b.dials == 1
+        assert (try h.request_rebirth(node_id())) is .Err(.NotSent(.Offline))
+        h.close()
+        a.stop()
+        b.stop()
+    }
+}
+
+test "Sparkplug host: a server that falls silent is noticed in the middle of a long wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let a = skeyti.tests.Server.start_at(skeyti.tests.PORT)?
+        let b = skeyti.tests.Server.start_at(skeyti.tests.PORT + 1)?
+        a.listens = true
+        b.listens = true
+        let h = HostApp.new(site(0), hosting(2, false))?
+        errdefer { h.close() }
+        for _ in 0..100 { a.serve(); b.serve(); let _ = h.next(10 * skeyti.tests.MS) }
+        assert h.online_at() == [site(0), site(1)]
+        // A node that nobody knew speaks on one of them. The request for its births goes to both.
+        let data = skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: payload(1, .Some(1), []) }
+        b.say(.Publish(skeyti.Publish { topic: data.topic.clone(), payload: data.payload.clone() }))
+        for _ in 0..20 { a.serve(); b.serve(); let _ = h.next(10 * skeyti.tests.MS) }
+        assert a.heard[a.heard.len() - 1].topic == "spBv1.0/plant/NCMD/line 1" && b.heard[b.heard.len() - 1].topic == "spBv1.0/plant/NCMD/line 1"
+        // Keep-alive is 20 seconds: a ping after 15, and 10 for the answer.
+        let from = std.sys.Clock.now()
+        assert h.next(120 * skeyti.SECOND) is .Some(.Offline { why: .NoReply, .. })
+        assert std.sys.Clock.now() - from < 30 * skeyti.SECOND
+        h.close()
+        a.stop()
+        b.stop()
+    }
+}

@@ -23,6 +23,10 @@ pub struct HostOptions {
     pub max_metrics: u64 = 10000,
     /// The same for everything within them: members of templates, properties, rows and cells of data sets.
     pub max_values: u64 = 100000,
+    /// More servers, where the host is at the same time as on the one given to `HostApp.new`: an edge node is on one of
+    /// them, and may go to another. Client identifier, user name, password and version of MQTT are the same on all.
+    /// Name each server once: on one that is there twice the host would throw itself out.
+    pub others: Vec<Server> = [],
     /// The host sets the will and the clean session in here itself.
     pub client: skeyti.ClientOptions,
 }
@@ -71,13 +75,13 @@ impl Show for Current {
 pub enum HostEvent {
     /// The server has this host's birth. Edge nodes that waited for it start now, and those already
     /// known are asked for their births if they do not send them.
-    Online,
-    /// The connection is gone, and every value is stale. The host comes back by itself.
-    Offline { why: skeyti.Down },
-    /// The server refused the subscriptions. The host does not say that it is online.
-    CannotListen,
-    /// The server refused the birth of this host. Edge nodes that wait for it stay silent.
-    CannotSend { error: skeyti.PublishError },
+    Online { server: skeyti.Place },
+    /// The connection is gone, and every value of the nodes that were there is stale. The host comes back by itself.
+    Offline { server: skeyti.Place, why: skeyti.Down },
+    /// The server refused the subscriptions. The host does not say there that it is online.
+    CannotListen { server: skeyti.Place },
+    /// The server refused the birth of this host. Edge nodes that wait for it stay silent, or go elsewhere.
+    CannotSend { server: skeyti.Place, error: skeyti.PublishError },
     /// Everything `node` will report, with the values now. Its devices follow in events of their own;
     /// those known before are gone until then.
     NodeBorn { node: NodeId, metrics: Vec<Reading>, skipped: u64 },
@@ -95,7 +99,7 @@ pub enum HostEvent {
     NodeStale { node: NodeId, at: u64 },
     /// Somebody said something newer about this host than the host itself: another one has the same
     /// identifier, or the clock went back. Edge nodes may take no notice of this host.
-    Conflict { timestamp: u64 },
+    Conflict { server: skeyti.Place, timestamp: u64 },
     /// A message that cannot be read, that was retained, or that is over a limit.
     Ignored { topic: str },
 }
@@ -125,6 +129,8 @@ priv struct Held { seq: u64, verb: Verb, device: str, payload: Incoming }
 
 priv struct Station {
     id: NodeId,
+    /// Where it was born, or heard last: the number of one of the host's servers.
+    server: u64,
     born: bool,
     stale_since: Option<u64>,
     bd_seq: Option<u64>,
@@ -194,9 +200,9 @@ priv fn parse_topic(topic: str) -> Option<(NodeId, Verb, str)> {
     .Some((NodeId { group: parts[1].clone(), node: parts[3].clone() }, verb, device))
 }
 
-/// Takes one message from an edge node. `now` is the monotonic clock in nanoseconds, `wall` the time in
+/// Takes one message from an edge node, which came from the server with this number. `now` is the monotonic clock in nanoseconds, `wall` the time in
 /// milliseconds since 1970.
-fn Plant.hear(mut p: Plant, m: skeyti.Message, now: u64, wall: u64) {
+fn Plant.hear(mut p: Plant, server: u64, m: skeyti.Message, now: u64, wall: u64) {
     let known = parse_topic(m.topic)
     let .Some(what) = known else { p.events.push(.Ignored(m.topic.clone())); return }
     // Nothing from an edge node is ever retained. What is may be from last year.
@@ -212,7 +218,7 @@ fn Plant.hear(mut p: Plant, m: skeyti.Message, now: u64, wall: u64) {
         found = .Some(p.stations.len())
         p.places.insert(what.0.clone(), p.stations.len())
         p.stations.push(Station {
-            id: what.0.clone(), born: false, stale_since: .None, bd_seq: .None, since: 0, backwards: false, next: 0, held: [], patience: .None, asked: .None, due: .None, tags: no_tags(), devices: [],
+            id: what.0.clone(), server, born: false, stale_since: .None, bd_seq: .None, since: 0, backwards: false, next: 0, held: [], patience: .None, asked: .None, due: .None, tags: no_tags(), devices: [],
         })
     }
     let at = found ?? 0
@@ -224,6 +230,21 @@ fn Plant.hear(mut p: Plant, m: skeyti.Message, now: u64, wall: u64) {
         p.stations[at].backwards = true
         if p.stations[at].patience.is_none() { p.stations[at].patience = .Some(later(now, p.reorder_timeout)) }
         return
+    }
+    if p.stations[at].server != server {
+        // The will from where it was before. `bdSeq` does not tell: a node may count for each server.
+        if verb is .NodeDeath { return }
+        let was = p.stations[at].born
+        p.stations[at].server = server
+        // What was held has numbers of the other connection.
+        p.stations[at].held.clear()
+        if !(verb is .NodeBirth) {
+            // It moved, and this host missed the birth.
+            p.fade(at, wall)
+            if was { p.events.push(.NodeStale { node: p.stations[at].id.clone(), at: wall }) }
+            p.ask(at, now)
+            return
+        }
     }
     match verb {
         .NodeDeath => p.bury(at, payload, wall),
@@ -464,16 +485,27 @@ fn Plant.deadline(p: Plant) -> Option<u64> {
     first
 }
 
-/// This host was cut off, so anything may have happened since.
-fn Plant.blind(mut p: Plant, wall: u64) {
-    for at in 0..p.stations.len() { p.fade(at, wall); p.stations[at].asked = .None; p.stations[at].due = .None }
-    p.rebirths.clear()
+/// This host was cut off from a server, so anything may have happened to the nodes there since.
+fn Plant.blind(mut p: Plant, server: u64, wall: u64) {
+    for at in 0..p.stations.len() {
+        if p.stations[at].server != server { continue() }
+        p.fade(at, wall)
+        p.stations[at].asked = .None
+        p.stations[at].due = .None
+        let id = p.stations[at].id.clone()
+        p.rebirths.retain { x => x != id }
+    }
 }
 
 /// Asks every node known from before, but only soon: those that wait for this host come back by
 /// themselves, and data from the others is a reason to ask at once.
 fn Plant.ask_all(mut p: Plant, now: u64) {
-    for at in 0..p.stations.len() { if !p.stations[at].born { p.stations[at].due = .Some(later(now, p.reorder_timeout)) } }
+    for at in 0..p.stations.len() {
+        if p.stations[at].born { continue() }
+        // Another server that comes and goes must not put it off for ever.
+        let soon = later(now, p.reorder_timeout)
+        p.stations[at].due = .Some(std.num.min(soon, p.stations[at].due ?? soon))
+    }
 }
 
 /// The metrics of a node or device that is alive.
@@ -553,36 +585,48 @@ const REFRESH: u64 = 200000000
 
 /// A host application that keeps itself connected. Linear: end it with `close`.
 pub linear struct HostApp {
-    priv client: skeyti.Client,
+    /// One for each server, the one given to `new` first.
+    priv links: Vec<HostLink>,
     priv plant: Plant,
     priv id: str,
     priv groups: Vec<str>,
-    /// The subscriptions under way.
-    priv asked: Option<skeyti.Ticket>,
-    /// The birth of this host under way, and whether another one is due.
-    priv birth: Option<skeyti.Ticket>,
-    priv again: bool,
-    /// The server has the birth.
-    priv online: bool,
-    /// The time in the will, which the birth has to repeat, and how many CONNECT packets had gone out
-    /// when this connection was still to be made.
-    priv stamp: u64,
-    priv connects: u64,
-    /// The newest STATE somebody else sent.
-    priv rival: u64,
+    /// Waits for all of them.
+    priv poller: std.sys.Poller,
+    priv ready: Vec<std.sys.PollEvent>,
 }
 
-/// A host for the server at `place`. It connects on the first `next`. The client identifier has to
-/// be unique, like `options.id`.
+/// The host at one server. What it says about itself has times of its own there (ADR 0025).
+linear struct HostLink {
+    client: skeyti.Client,
+    place: skeyti.Place,
+    /// The subscriptions under way.
+    asked: Option<skeyti.Ticket> = .None,
+    /// The birth of this host under way, and whether another one is due.
+    birth: Option<skeyti.Ticket> = .None,
+    again: bool = false,
+    /// The server has the birth.
+    online: bool = false,
+    /// The time in the will, which the birth has to repeat, and how many CONNECT packets had gone out
+    /// when this connection was still to be made.
+    stamp: u64,
+    connects: u64 = 0,
+    /// The newest STATE somebody else sent.
+    rival: u64 = 0,
+    /// Whom to ask for their births here.
+    rebirths: Vec<NodeId> = [],
+}
+
+/// A host for the server at `place`, and for `options.others`. It connects on the first `next`. The client identifier
+/// has to be unique, like `options.id`. A host keeps no session, so it uses no `Store`.
 pub fn HostApp.new(move place: skeyti.Place, move options: HostOptions) -> HostApp
-    needs { std.sys.Poll, std.sys.Clock, skeyti.Store }
+    needs { std.sys.Poll, std.sys.Clock }
     fails { HostError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
 {
     good_id(options.id)?
     for g in options.groups { good_id(g)? }
     let plant = Plant.new(options)
     let stamp = wall_ms()
-    let HostOptions { id, groups, client: with, .. } = move options
+    let HostOptions { id, groups, client: with, others, .. } = move options
     with.session.connect.clean_session = true
     with.session.confirm = false
     // The host subscribes itself, at its place in the order of things.
@@ -591,87 +635,212 @@ pub fn HostApp.new(move place: skeyti.Place, move options: HostOptions) -> HostA
     with.session.connect.will = .Some(state_will(id, stamp))
     // `close` says goodbye itself, with the time of the goodbye.
     with.session.will_on_leaving = false
-    let client = skeyti.Client.new(move place, move with)?
-    HostApp { client, plant, id, groups, asked: .None, birth: .None, again: false, online: false, stamp, connects: 0, rival: 0 }
+    let ways: Vec<(skeyti.Place, skeyti.ClientOptions)> = []
+    let n: u64 = 0
+    for s in move others {
+        n = n + 1
+        ways.push(another(mut with, move s, n))
+    }
+    let links = Vec.new_linear<HostLink>()
+    errdefer links.drain_with { move l => { let HostLink { client, .. } = move l; client.discard() } }
+    links.push_linear(HostLink.new(move place, move with, stamp)?)
+    for w in move ways {
+        let (at, options) = move w
+        links.push_linear(HostLink.new(move at, move options, stamp)?)
+    }
+    let poller = std.sys.Poll.open()?
+    HostApp { links, plant, id, groups, poller, ready: [] }
+}
+
+/// The options for `s`, the server number `n`: those of the first, without its secrets.
+priv fn another(mut with: skeyti.ClientOptions, move s: Server, n: u64) -> (skeyti.Place, skeyti.ClientOptions) {
+    let Server { place, websocket } = move s
+    let session = with.session.clone()
+    if with.session.auth is .Some(a) { session.auth = .Some(a.split(n)) }
+    let tls: Option<skeyti.Tls> = .None
+    if move std.mem.replace(mut with.tls, .None) is .Some(t) {
+        tls = .Some(t.split())
+        with.tls = .Some(move t)
+    }
+    (place, skeyti.ClientOptions { session, max_packet: with.max_packet, dial_timeout: with.dial_timeout, websocket, tls, backoff: with.backoff })
+}
+
+priv fn HostLink.new(move place: skeyti.Place, move with: skeyti.ClientOptions, stamp: u64) -> HostLink
+    needs { std.sys.Poll, std.sys.Clock }
+    fails { skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError }
+{
+    let client = provide { skeyti.NoStore } { skeyti.Client.new(place.clone(), move with)? }
+    HostLink { client, place, stamp }
+}
+
+/// Without a word to the server.
+priv fn HostLink.drop(move l: HostLink) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let HostLink { client, .. } = move l
+    provide { skeyti.NoStore } { let _ = client.close() }
 }
 
 priv fn good_id(id: str) fails { HostError } { try { check_id(id)? } catch { _ => fail HostError.BadId { id: id.clone() } } }
 
-/// Whether the server has this host's birth.
-pub fn HostApp.is_online(h: HostApp) -> bool { h.online }
+/// Whether at least one server has this host's birth.
+pub fn HostApp.is_online(h: HostApp) -> bool {
+    for i in 0..h.links.len() { if h.links[i].online { return true } }
+    false
+}
 
-/// See `skeyti.Client.is_stopped`.
-pub fn HostApp.is_stopped(h: HostApp) -> bool { h.client.is_stopped() }
+/// The servers that have this host's birth.
+pub fn HostApp.online_at(h: HostApp) -> Vec<skeyti.Place> {
+    let all: Vec<skeyti.Place> = []
+    for i in 0..h.links.len() { if h.links[i].online { all.push(h.links[i].place.clone()) } }
+    all
+}
+
+/// See `skeyti.Client.is_stopped`. With `others`, when all of them refused.
+pub fn HostApp.is_stopped(h: HostApp) -> bool {
+    if std.tasks.scope_cancelled() { return true }
+    for i in 0..h.links.len() { if !h.links[i].client.gave_up() { return false } }
+    true
+}
 
 /// See `skeyti.Client.waker`.
-pub fn HostApp.waker(mut h: HostApp) -> std.sys.Waker fails { std.sys.IoError } { h.client.waker()? }
+pub fn HostApp.waker(mut h: HostApp) -> std.sys.Waker fails { std.sys.IoError } { h.poller.waker(std.sys.WAKE_TOKEN)? }
 
-/// The nodes that are alive.
+/// The nodes that are alive, on any server.
 pub fn HostApp.nodes(h: HostApp) -> Vec<NodeId> {
     let all: Vec<NodeId> = []
     for s in h.plant.stations { if s.born { all.push(s.id.clone()) } }
     all
 }
 
+/// The server where `node` is alive.
+pub fn HostApp.server_of(h: HostApp, node: NodeId) -> Option<skeyti.Place> {
+    let .Some(at) = h.plant.places.lookup(node) else { return .None }
+    if !h.plant.stations[at].born { return .None }
+    .Some(h.links[h.plant.stations[at].server].place.clone())
+}
+
 /// The last value of a metric, stale or not. `None` when no birth had it, or its type cannot be read.
 pub fn HostApp.current(h: HostApp, node: NodeId, device: Option<str>, name: str) -> Option<Current> { h.plant.current(node, device, name) }
 
-/// Asks a node or device to take new values. They go out at QoS 0, and nothing tells whether they
-/// arrived: wait until the node reports them back as `Data`.
+/// Asks a node or device to take new values, on the server where it is. They go out at QoS 0, and nothing tells
+/// whether they arrived: wait until the node reports them back as `Data`.
 pub fn HostApp.write(mut h: HostApp, node: NodeId, device: Option<str>, writes: Vec<Reading>) needs { std.sys.Clock } fails { HostError } {
     let m = h.plant.command(node, device, writes, wall_ms())?
-    try { let _ = h.client.publish(m)?; () } catch { error => fail HostError.NotSent { error } }
+    let .Some(at) = h.plant.places.lookup(node) else { fail HostError.NotAlive }
+    let i = h.plant.stations[at].server
+    try { let _ = h.links[i].client.publish(m)?; () } catch { error => fail HostError.NotSent { error } }
 }
 
-/// Asks a node for all its births. The host does this by itself when it missed something.
+/// Asks a node for all its births, on every server, as nobody may know where it is. Fails when none of them took it.
+/// The host does this by itself when it missed something.
 pub fn HostApp.request_rebirth(mut h: HostApp, node: NodeId) needs { std.sys.Clock } fails { HostError } {
     good_id(node.group)?
     good_id(node.node)?
-    try { let _ = h.client.publish(rebirth_request(node, wall_ms()))?; () } catch { error => fail HostError.NotSent { error } }
+    let m = rebirth_request(node, wall_ms())
+    let failed: Option<skeyti.PublishError> = .None
+    let sent = false
+    for i in 0..h.links.len() {
+        try { let _ = h.links[i].client.publish(m)?; sent = true } catch { error => { failed = .Some(error) } }
+    }
+    if !sent && failed is .Some(error) { fail HostError.NotSent { error } }
 }
 
 /// Runs the host until something happened or `timeout` nanoseconds passed. Call it again and again: see
-/// `skeyti.Client.next`.
-pub fn HostApp.next(mut h: HostApp, timeout: u64) -> Option<HostEvent> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+/// `skeyti.Client.next`. While it looks up the name of one server, it hears nothing from the others.
+pub fn HostApp.next(mut h: HostApp, timeout: u64) -> Option<HostEvent> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
     let start = std.sys.Clock.now()
     loop {
-        let now = std.sys.Clock.now()
-        h.plant.tick(now, wall_ms())
+        h.plant.tick(std.sys.Clock.now(), wall_ms())
         h.send_rebirths()
         if !h.plant.events.is_empty() {
             let first = h.plant.events[0].clone()
             h.plant.events.drop_front(1)
             return .Some(first)
         }
-        let wait = if now - start >= timeout { 0 } else { timeout - (now - start) }
-        if h.plant.deadline() is .Some(end) { wait = std.num.min(wait, if end > now { end - now } else { 0 }) }
-        if !h.plant.rebirths.is_empty() { wait = std.num.min(wait, skeyti.SECOND / 100) }
-        if h.client.connects() == h.connects {
-            // The will has the time of its CONNECT (tck-id-host-topic-phid-death-payload-connect), which
-            // is still to come. Later than all before, or edge nodes would not listen.
-            h.stamp = std.num.max(wall_ms(), h.stamp)
-            // As long as the will before it, or a digit more in the year 2286.
-            h.client.set_will(.Some(state_will(h.id, h.stamp))) ?? ()
-            wait = std.num.min(wait, REFRESH)
+        // One event from each at most, so that a busy server does not keep the others waiting.
+        let heard = false
+        for i in 0..h.links.len() {
+            h.links[i].freshen(h.id)
+            let got = provide { skeyti.NoStore } { h.links[i].client.next(0) }
+            if move got is .Some(e) { heard = true; h.handle(i, move e) }
         }
-        let got = h.client.next(wait)
-        match move got {
-            .Some(e) => h.handle(move e),
-            .None => if (h.client.was_roused() || std.sys.Clock.now() - start >= timeout) && h.plant.events.is_empty() { return .None },
-        }
+        if heard { continue() }
+        if std.tasks.scope_cancelled() { return .None }
+        let now = std.sys.Clock.now()
+        if now - start >= timeout { return .None }
+        if h.wait(now, later(start, timeout)) { return .None }
         continue()
     }
 }
 
-priv fn HostApp.send_rebirths(mut h: HostApp) needs { std.sys.Clock } {
-    if !h.online { return }
-    while !h.plant.rebirths.is_empty() {
-        let m = rebirth_request(h.plant.rebirths[0], wall_ms())
-        let e: Option<skeyti.PublishError> = try { let _ = h.client.publish(m)?; .None } catch { e => .Some(e) }
-        if e == .Some(.QueueFull) || e == .Some(.Offline) { return }
-        // Anything else would fail again. The next data from the node asks again.
-        h.plant.rebirths.drop_front(1)
+/// The will has the time of its CONNECT (tck-id-host-topic-phid-death-payload-connect), so it is written again until
+/// that is out.
+priv fn HostLink.freshen(mut l: HostLink, id: str) needs { std.sys.Clock } {
+    if !l.is_arriving() { return }
+    // Later than all before, or edge nodes would not listen.
+    l.stamp = std.num.max(wall_ms(), l.stamp)
+    // As long as the will before it, or a digit more in the year 2286.
+    l.client.set_will(.Some(state_will(id, l.stamp))) ?? ()
+}
+
+/// Whether the next CONNECT is still to come.
+priv fn HostLink.is_arriving(l: HostLink) -> bool { !l.client.gave_up() && l.client.connects() == l.connects }
+
+/// Waits until one of the clients or the plant has something to do, or until `end`. Only right after all clients had
+/// nothing. Answers whether a waker was used.
+priv fn HostApp.wait(mut h: HostApp, now: u64, latest: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let end = latest
+    if h.plant.deadline() is .Some(due) { end = std.num.min(end, due) }
+    for i in 0..h.links.len() {
+        if h.links[i].client.due() is .Some(due) { end = std.num.min(end, due) }
+        if h.links[i].is_arriving() { end = std.num.min(end, later(now, REFRESH)) }
+        if !h.links[i].rebirths.is_empty() { end = std.num.min(end, later(now, skeyti.SECOND / 100)) }
     }
+    if end <= now { return false }
+    let watched: Vec<i32> = []
+    let roused = false
+    let ok = try {
+        for i in 0..h.links.len() {
+            let (raw, read, write) = h.links[i].client.waits_for()
+            if raw is .Some(fd) && (read || write) {
+                let interest = std.sys.Interest.of(if read { .Readable } else { .Writable })
+                if read && write { interest = interest.with(.Writable) }
+                std.sys.Poll.register(mut h.poller, fd, std.sys.Token { raw: i }, interest)?
+                watched.push(fd)
+            }
+        }
+        let _ = std.sys.Poll.wait(mut h.poller, mut h.ready, .Some(end - now))?
+        for e in h.ready { if e.token == std.sys.WAKE_TOKEN { roused = true } }
+        true
+    } catch { _ => false }
+    // Not kept until the next time: the client may close the socket, and its number be used again.
+    for fd in watched { std.sys.Poll.deregister(mut h.poller, fd) ?? () }
+    // Then look again soon.
+    if !ok { std.sys.Clock.sleep(std.time.nanos(std.num.min(end - now, skeyti.SECOND / 100))) }
+    roused
+}
+
+/// Requests go to every server where the host is, as nobody may know where the node is now.
+priv fn HostApp.send_rebirths(mut h: HostApp) needs { std.sys.Clock } {
+    if !h.plant.rebirths.is_empty() && h.is_online() {
+        for node in std.mem.take(mut h.plant.rebirths) {
+            for i in 0..h.links.len() {
+                if h.links[i].online && h.links[i].rebirths.find_index({ x => x == node }).is_none() { h.links[i].rebirths.push(node.clone()) }
+            }
+        }
+    }
+    for i in 0..h.links.len() { h.links[i].send_rebirths() }
+}
+
+priv fn HostLink.send_rebirths(mut l: HostLink) needs { std.sys.Clock } {
+    let done: u64 = 0
+    for node in l.rebirths {
+        let m = rebirth_request(node, wall_ms())
+        let e: Option<skeyti.PublishError> = try { let _ = l.client.publish(m)?; .None } catch { e => .Some(e) }
+        if e == .Some(.QueueFull) || e == .Some(.Offline) { break }
+        // Anything else would fail again. The next data from the node asks again.
+        done = done + 1
+    }
+    l.rebirths.drop_front(done)
 }
 
 /// `spBv1.0/+/NBIRTH/+` and so on, but no commands, and this host's own STATE
@@ -689,49 +858,54 @@ priv fn subscriptions(id: str, groups: Vec<str>) -> Vec<skeyti.Subscription> {
 
 /// Says that this host is online, with the time of the will (tck-id-host-topic-phid-birth-payload-timestamp).
 /// One at a time: a publish that waited in a queue could go out on the next connection, with the wrong time.
-priv fn HostApp.announce(mut h: HostApp) {
-    if h.birth.is_some() { h.again = true; return }
-    h.again = false
-    try { h.birth = .Some(h.client.publish(state_message(h.id, true, h.stamp))?) } catch { error => h.plant.events.push(.CannotSend { error }) }
+priv fn HostApp.announce(mut h: HostApp, i: u64) {
+    if h.links[i].birth.is_some() { h.links[i].again = true; return }
+    h.links[i].again = false
+    let m = state_message(h.id, true, h.links[i].stamp)
+    try { h.links[i].birth = .Some(h.links[i].client.publish(m)?) } catch { error => h.plant.events.push(.CannotSend { server: h.links[i].place.clone(), error }) }
 }
 
-priv fn HostApp.handle(mut h: HostApp, move e: skeyti.Event) needs { std.sys.Clock } {
+/// Takes an event from the client of the server number `i`.
+priv fn HostApp.handle(mut h: HostApp, i: u64, move e: skeyti.Event) needs { std.sys.Clock } {
+    let server = h.links[i].place.clone()
     match move e {
         .Connected(_) => {
-            h.asked = try { .Some(h.client.subscribe(subscriptions(h.id, h.groups))?) } catch { _ => .None }
-            if h.asked.is_none() { h.plant.events.push(.CannotListen) }
+            let filters = subscriptions(h.id, h.groups)
+            h.links[i].asked = try { .Some(h.links[i].client.subscribe(filters)?) } catch { _ => .None }
+            if h.links[i].asked.is_none() { h.plant.events.push(.CannotListen { server }) }
         },
-        .Subscribed { ticket, grants } => if h.asked == .Some(ticket) {
+        .Subscribed { ticket, grants } => if h.links[i].asked == .Some(ticket) {
             let refused = grants.find_index { g => !(g is .Granted(_)) }
-            if refused.is_none() { h.announce() } else { h.plant.events.push(.CannotListen) }
+            if refused.is_none() { h.announce(i) } else { h.plant.events.push(.CannotListen { server }) }
         },
-        .Published { ticket, outcome } => if h.birth == .Some(ticket) {
-            h.birth = .None
+        .Published { ticket, outcome } => if h.links[i].birth == .Some(ticket) {
+            h.links[i].birth = .None
             match outcome {
-                .Acknowledged => if !h.online {
-                    h.online = true
-                    h.plant.events.push(.Online)
+                .Acknowledged => if !h.links[i].online {
+                    h.links[i].online = true
+                    h.plant.events.push(.Online { server })
                     h.plant.ask_all(std.sys.Clock.now())
                 },
-                .Refused(reason) => h.plant.events.push(.CannotSend { error: .Refused(reason) }),
+                .Refused(reason) => h.plant.events.push(.CannotSend { server, error: .Refused(reason) }),
                 // The connection is gone too.
                 _ => (),
             }
-            if h.again { h.announce() }
+            if h.links[i].again { h.announce(i) }
         },
         .Disconnected(why) => {
-            h.asked = .None
-            h.birth = .None
-            h.again = false
-            h.online = false
-            h.connects = h.client.connects()
+            h.links[i].asked = .None
+            h.links[i].birth = .None
+            h.links[i].again = false
+            h.links[i].online = false
+            h.links[i].rebirths.clear()
+            h.links[i].connects = h.links[i].client.connects()
             // A will of the last connection has to be older than the birth on the next.
-            h.stamp = later(h.stamp, 1)
-            h.plant.blind(wall_ms())
-            h.plant.events.push(.Offline(why))
+            h.links[i].stamp = later(h.links[i].stamp, 1)
+            h.plant.blind(i, wall_ms())
+            h.plant.events.push(.Offline { server, why })
         },
         .Received { message, .. } => {
-            if message.topic == "$NAMESPACE/STATE/${h.id}" { h.hear_state(message) } else { h.plant.hear(message, std.sys.Clock.now(), wall_ms()) }
+            if message.topic == "$NAMESPACE/STATE/${h.id}" { h.hear_state(i, message) } else { h.plant.hear(i, message, std.sys.Clock.now(), wall_ms()) }
         },
         _ => (),
     }
@@ -739,30 +913,38 @@ priv fn HostApp.handle(mut h: HostApp, move e: skeyti.Event) needs { std.sys.Clo
 
 /// Somebody says that this host is offline: the server, with the will of an old connection. It is
 /// retained, so without an answer edge nodes would believe it (Sparkplug 5.4).
-priv fn HostApp.hear_state(mut h: HostApp, m: skeyti.Message) {
+priv fn HostApp.hear_state(mut h: HostApp, i: u64, m: skeyti.Message) {
     let read: Option<HostState> = try { .Some(std.json.decode_bytes<HostState>(m.payload)?) } catch { _ => .None }
     let .Some(s) = move read else { h.plant.events.push(.Ignored(m.topic.clone())); return }
-    if s.timestamp > h.stamp && s.timestamp != h.rival {
-        h.rival = s.timestamp
-        h.plant.events.push(.Conflict { timestamp: s.timestamp })
+    if s.timestamp > h.links[i].stamp && s.timestamp != h.links[i].rival {
+        h.links[i].rival = s.timestamp
+        h.plant.events.push(.Conflict { server: h.links[i].place.clone(), timestamp: s.timestamp })
     }
     // Before the subscriptions are granted the birth is still to come.
-    if !s.online && (h.online || h.birth.is_some()) { h.announce() }
+    if !s.online && (h.links[i].online || h.links[i].birth.is_some()) { h.announce(i) }
 }
 
-/// Says that this host is offline (tck-id-host-topic-phid-death-payload-disconnect-clean), waits for the
-/// server to have that, and closes the connection. Takes at most about two seconds.
-pub fn HostApp.close(move h: HostApp) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } {
+/// Says everywhere that this host is offline (tck-id-host-topic-phid-death-payload-disconnect-clean), waits for the
+/// servers to have that, and closes the connections. Takes at most about a second, and one more for each server that
+/// does not hang up.
+pub fn HostApp.close(move h: HostApp) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
     let start = std.sys.Clock.now()
-    let last: Option<skeyti.Ticket> = .None
-    if h.client.is_online() { last = try { .Some(h.client.publish(state_message(h.id, false, std.num.max(wall_ms(), h.stamp)))?) } catch { _ => .None } }
-    while last.is_some() && std.sys.Clock.now() - start < skeyti.SECOND {
-        match move h.client.next(skeyti.SECOND / 10) {
-            .Some(.Published { ticket, .. }) => if last == .Some(ticket) { last = .None },
-            .Some(.Disconnected(_)) => { last = .None },
-            _ => (),
+    let last: Vec<Option<skeyti.Ticket>> = []
+    for i in 0..h.links.len() {
+        let m = state_message(h.id, false, std.num.max(wall_ms(), h.links[i].stamp))
+        last.push(if h.links[i].client.is_online() { try { .Some(h.links[i].client.publish(m)?) } catch { _ => .None } } else { .None })
+    }
+    while last.find_index({ t => t.is_some() }).is_some() && std.sys.Clock.now() - start < skeyti.SECOND {
+        for i in 0..h.links.len() {
+            if last[i].is_none() { continue() }
+            match move (provide { skeyti.NoStore } { h.links[i].client.next(skeyti.SECOND / 100) }) {
+                .Some(.Published { ticket, .. }) => if last[i] == .Some(ticket) { last[i] = .None },
+                .Some(.Disconnected(_)) => { last[i] = .None },
+                _ => (),
+            }
         }
     }
-    let HostApp { client, .. } = move h
-    let _ = client.close()
+    let HostApp { links, poller, .. } = move h
+    std.sys.Poll.close(mut poller) ?? ()
+    links.drain_with { move l => l.drop() }
 }

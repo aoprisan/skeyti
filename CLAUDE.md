@@ -47,7 +47,7 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
 - What `Session.save` writes, `Session.changes` has to write as well (`journal.blood`, ADR 0023). The model compares the two.
 - In-flight messages and the offline queue are bounded, the queue in bytes too. Go through `put_in_queue` and `next_in_queue`, which count (ADR 0021).
 - Sparkplug (`sparkplug*.blood`, namespace `skeyti.sparkplug`) sits on the client: `Edge` and `Plant` are pure, `EdgeNode`
-  and `HostApp` the shells (ADR 0009, 0010, 0012, 0013). The tests name requirements by `tck-id-...`.
+  and `HostApp` the shells (ADR 0009, 0010, 0012, 0013). A node is on one server, a host on all of them, with one `Plant` (ADR 0025). The tests name requirements by `tck-id-...`.
 - Never log payloads, passwords or authentication data (`Secret`).
 - Work from the OASIS specification and cite section numbers in tests. Do not copy code from another client.
 

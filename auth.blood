@@ -25,6 +25,19 @@ fn Auth.method(a: Auth) -> str {
     match a { .Scram(_) => SCRAM.clone(), .Own { method, .. } => method.clone() }
 }
 
+/// The same for the client number `n` of several, which must not draw the nonces of another.
+fn Auth.split(a: Auth, n: u64) -> Auth {
+    match a {
+        .Scram(login) => {
+            let own = login.clone()
+            own.seed.push_u64_be(n)
+            own.seed = std.crypto.sha256(own.seed).to_vec()
+            .Scram(own)
+        },
+        .Own { method, data } => .Own { method: method.clone(), data: data.clone() },
+    }
+}
+
 /// Bytes that are nobody's business: printing them gives their number.
 @derive(Eq, Hash)
 pub struct Secret { pub bytes: Vec<u8> }

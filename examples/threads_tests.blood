@@ -117,3 +117,47 @@ test "another thread hands over messages and wakes the client" {
         std.sys.Net.close_quiet(move listener)
     }
 }
+
+/// The same for a Sparkplug host with two servers, of which nobody listens at the second.
+fn host_until_stopped(port: u16, nobody: u16, connected: std.sync.Channel<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    try {
+        let client = skeyti.ClientOptions { session: skeyti.Options { connect: skeyti.Connect { client_id: "threads" } }, backoff: skeyti.Backoff { first: 60 * skeyti.SECOND } }
+        let options = skeyti.sparkplug.HostOptions { id: "threads", others: [skeyti.sparkplug.Server { place: .Address(std.sys.SocketAddr.localhost(nobody)) }], client: move client }
+        let h = skeyti.sparkplug.HostApp.new(.Address(std.sys.SocketAddr.localhost(port)), move options)?
+        while !h.is_stopped() {
+            if h.next(60 * skeyti.SECOND) is .Some(.Offline { .. }) { let _ = connected.send(1) }
+        }
+        h.close()
+    } catch { _ => { let _ = connected.send(0) } }
+}
+
+@timeout(ms: 20000)
+test "cancelling the scope ends a host that waits for two servers" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(listener)
+        let port = std.sys.Net.local_port(listener)?
+        let gone = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(gone)
+        let nobody = std.sys.Net.local_port(gone)?
+        std.sys.Net.close_quiet(move gone)
+        let connected = std.sync.Channel.new<u64>(4)
+        let from: u64 = 0
+        let heard = scope {
+            let server = fork { try { serve_one(listener)? } catch { _ => [] } }
+            scope {
+                let program = fork { host_until_stopped(port, nobody, connected) }
+                assert try { connected.recv()? } catch { _ => 0 } == 1
+                std.sys.Clock.sleep(std.time.nanos(300 * MS))
+                from = std.sys.Clock.now()
+                std.tasks.Task.cancel(move program)
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+        assert std.sys.Clock.now() - from < 5 * skeyti.SECOND
+        // It said that it is offline, and goodbye.
+        assert std.text.from_utf8_lossy(heard).contains("\"online\":false") && said_goodbye(heard)
+        std.sync.Channel.release(move connected)
+        std.sys.Net.close_quiet(move listener)
+    }
+}

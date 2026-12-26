@@ -26,7 +26,7 @@ fn say(mut e: Edge, now: u64) -> Option<skeyti.Message> {
     .Some(m)
 }
 
-fn deliver(mut e: Edge, mut p: Plant, now: u64) { while say(mut e, now) is .Some(m) { p.hear(m, now, now) } }
+fn deliver(mut e: Edge, mut p: Plant, now: u64) { while say(mut e, now) is .Some(m) { p.hear(0, m, now, now) } }
 
 /// An edge with a device and a host that heard its births.
 fn met(aliases: bool) -> (Edge, Plant) fails { EdgeError } {
@@ -71,11 +71,11 @@ test "Sparkplug host: births, data, commands and deaths" {
         // The time of a DDEATH is that of the node.
         e.remove_device("pump")?
         let last = say(mut e, 50)
-        if last is .Some(m) { p.hear(m, 60, 60) }
+        if last is .Some(m) { p.hear(0, m, 60, 60) }
         assert told(mut p) == [HostEvent.DeviceDied { node: node_id(), device: "pump", at: 50 }]
         assert (p.current(node_id(), .Some("pump"), "on") is .Some(x)) && x.stale_since == .Some(50) && fresh(p, .None, "count").is_some()
         let will = e.will(1)
-        p.hear(skeyti.Message { topic: will.topic.clone(), payload: will.payload.clone(), qos: 1 }, 70, 70)
+        p.hear(0, skeyti.Message { topic: will.topic.clone(), payload: will.payload.clone(), qos: 1 }, 70, 70)
         assert told(mut p) == [HostEvent.NodeDied { node: node_id(), at: 70 }]
         assert (p.current(node_id(), .None, "count") is .Some(y)) && y.stale_since == .Some(70) && p.rebirths.is_empty()
     }
@@ -90,7 +90,7 @@ test "Sparkplug host: what it refuses to send" {
     assert command_error(p, .None, Reading { name: "nope", value: .Int32(1) }) == .Some(.UnknownMetric("nope"))
     assert command_error(p, .None, Reading { name: "count", value: .Int64(1) }) == .Some(.WrongType { name: "count", declared: .Int32 })
     assert command_error(p, .None, Reading { name: "Node Control/Rebirth", value: .Boolean(true) }) == .Some(.ReservedName("Node Control/Rebirth"))
-    p.blind(5)
+    p.blind(0, 5)
     assert command_error(p, .None, good) == .Some(.NotAlive)
     assert command_error(plant(), .None, good) == .Some(.NotAlive)
 }
@@ -105,19 +105,19 @@ test "Sparkplug host: a message that is late, and one that never comes" {
     let ms: Vec<skeyti.Message> = []
     for n in 1i32..6 { if count_to(mut e, n, 100) is .Some(m) { ms.push(m) } }
     // 2, 3, then 1: nothing is told before 1, and then all in order.
-    p.hear(ms[1], 100, 100)
-    p.hear(ms[2], 200, 200)
+    p.hear(0, ms[1], 100, 100)
+    p.hear(0, ms[2], 200, 200)
     assert told(mut p) == [] && p.deadline() == .Some(100 + LATE)
     p.tick(99 + LATE, 0)
-    p.hear(ms[0], 100 + LATE, 300)
+    p.hear(0, ms[0], 100 + LATE, 300)
     assert p.deadline() == .None && fresh(p, .None, "count") == .Some(.Int32(3)) && told(mut p).len() == 3 && p.rebirths.is_empty()
     // 5 without 4.
-    p.hear(ms[4], 5000, 400)
+    p.hear(0, ms[4], 5000, 400)
     p.tick(5000 + LATE, 500)
     assert told(mut p) == [HostEvent.NodeStale { node: node_id(), at: 500 }] && p.rebirths == [node_id()] && fresh(p, .None, "count") == .None
     p.rebirths.clear()
     // Data is no good until the birth, and one request is enough for a while.
-    if count_to(mut e, 6, 6500) is .Some(m) { p.hear(m, 6500, 6500) }
+    if count_to(mut e, 6, 6500) is .Some(m) { p.hear(0, m, 6500, 6500) }
     assert told(mut p) == [] && p.rebirths.is_empty() && p.deadline() == .Some(5000 + LATE + 5000)
     // Even if the node says nothing more.
     p.tick(5000 + LATE + 5000, 6500)
@@ -130,11 +130,11 @@ test "Sparkplug host: a message that is late, and one that never comes" {
 test "Sparkplug host: a birth that was lost shows in the numbers of two sequences" {
     let p = plant()
     let topic: str = "spBv1.0/plant/NDATA/line 1"
-    p.hear(birth_of([wanted("count", .Int32(0))]), 1, 1)
+    p.hear(0, birth_of([wanted("count", .Int32(0))]), 1, 1)
     let _ = told(mut p)
     // 3 waits for 1 and 2. Then comes a 1 that was sent later, so it is from after another birth.
-    p.hear(skeyti.Message { topic: topic.clone(), payload: payload(200, .Some(3), [wanted("count", .Int32(3))]) }, 2, 2)
-    p.hear(skeyti.Message { topic: topic.clone(), payload: payload(300, .Some(1), [wanted("count", .Int32(9))]) }, 3, 3)
+    p.hear(0, skeyti.Message { topic: topic.clone(), payload: payload(200, .Some(3), [wanted("count", .Int32(3))]) }, 2, 2)
+    p.hear(0, skeyti.Message { topic: topic.clone(), payload: payload(300, .Some(1), [wanted("count", .Int32(9))]) }, 3, 3)
     let all = told(mut p)
     assert all.len() == 2 && all[1] == .NodeStale { node: node_id(), at: 3 }
     assert p.rebirths == [node_id()] && p.current(node_id(), .None, "count") is .Some(c) && c.value == .Int32(9) && c.stale_since == .Some(3)
@@ -148,8 +148,8 @@ test "Sparkplug host: births that overtake each other" {
     let _ = e.hear(rebirth_request(node_id(), 1))
     let node = say(mut e, 100)
     let device = say(mut e, 100)
-    if device is .Some(m) { p.hear(m, 100, 100) }
-    if node is .Some(m) { p.hear(m, 101, 101) }
+    if device is .Some(m) { p.hear(0, m, 100, 100) }
+    if node is .Some(m) { p.hear(0, m, 101, 101) }
     assert told(mut p).len() == 2 && p.deadline() == .None && fresh(p, .Some("pump"), "count").is_some()
 }
 
@@ -162,7 +162,7 @@ test "Sparkplug host: the will of an old connection comes after the new birth" {
     e.listening = true
     deliver(mut e, mut p, 100)
     let _ = told(mut p)
-    p.hear(skeyti.Message { topic: old.topic.clone(), payload: old.payload.clone(), qos: 1 }, 101, 101)
+    p.hear(0, skeyti.Message { topic: old.topic.clone(), payload: old.payload.clone(), qos: 1 }, 101, 101)
     assert told(mut p) == [] && fresh(p, .None, "count").is_some()
 }
 
@@ -174,7 +174,7 @@ test "Sparkplug host: old values are history" {
     let r = Reading { name: "count", value: .Int32(77), timestamp: .Some(2) }
     let m = e.history(.None, [r.clone()], 30)?
     e.count()
-    p.hear(m, 30, 30)
+    p.hear(0, m, 30, 30)
     assert told(mut p) == [HostEvent.History { node: node_id(), device: .None, readings: [r] }] && fresh(p, .None, "count") == .Some(.Int32(0))
 }
 
@@ -187,13 +187,13 @@ test "Sparkplug host: data that a birth overtook, and a clock that went back" {
     e.listening = true
     let birth = say(mut e, 100)
     let old: Option<skeyti.Message> = say(mut e, 100)
-    if old is .Some(m) { p.hear(m, 100, 100) }
+    if old is .Some(m) { p.hear(0, m, 100, 100) }
     // As if sent before: number 1 fits after the birth, and is not taken.
     let late = skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: payload(99, .Some(1), [wanted("count", .Int32(55))]) }
-    if birth is .Some(m) { p.hear(m, 101, 101) }
+    if birth is .Some(m) { p.hear(0, m, 101, 101) }
     let _ = told(mut p)
     p.stations[0].next = 1
-    p.hear(late, 102, 102)
+    p.hear(0, late, 102, 102)
     assert told(mut p) == [] && fresh(p, .None, "count") == .Some(.Int32(0))
     // Nothing newer comes: the births are asked for, whatever the clock says.
     p.tick(102 + LATE, 103)
@@ -208,12 +208,12 @@ test "Sparkplug host: limits, types it cannot read, and messages to ignore" {
     p.max_devices = 1
     // A DataSet of one column that is nowhere, with an alias: known, but skipped, in the birth and later.
     let b: Vec<u8> = [0x18u8, 0, 0x12, 12, 0x0A, 1, 'd', 0x10, 7, 0x20, 16, 0x8A, 1, 2, 8, 1]
-    p.hear(skeyti.Message { topic: "spBv1.0/plant/NBIRTH/line 1", payload: b.clone() }, 1, 1)
+    p.hear(0, skeyti.Message { topic: "spBv1.0/plant/NBIRTH/line 1", payload: b.clone() }, 1, 1)
     assert told(mut p) == [HostEvent.NodeBorn { node: node_id(), metrics: [], skipped: 1 }]
-    p.hear(skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: [0x18u8, 1, 0x12, 2, 0x10, 7] }, 1, 1)
+    p.hear(0, skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: [0x18u8, 1, 0x12, 2, 0x10, 7] }, 1, 1)
     assert told(mut p) == [HostEvent.Data { node: node_id(), device: .None, readings: [], skipped: 1 }] && p.rebirths.is_empty()
     // A metric from nowhere: the births must have changed.
-    p.hear(skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: [0x18u8, 2, 0x12, 2, 0x10, 8] }, 1, 1)
+    p.hear(0, skeyti.Message { topic: "spBv1.0/plant/NDATA/line 1", payload: [0x18u8, 2, 0x12, 2, 0x10, 8] }, 1, 1)
     assert told(mut p).len() == 1 && p.rebirths == [node_id()]
     let good = birth_of([wanted("on", .Boolean(true))])
     let ignored: Vec<skeyti.Message> = []
@@ -225,9 +225,9 @@ test "Sparkplug host: limits, types it cannot read, and messages to ignore" {
     // Without a sequence number, or with one over 255.
     ignored.push(skeyti.Message { topic: good.topic.clone(), payload: payload(1, .None, []) })
     ignored.push(skeyti.Message { topic: good.topic.clone(), payload: [0x18u8, 0x80, 2] })
-    for m in ignored { p.hear(m, 2, 2); assert told(mut p) == [HostEvent.Ignored(m.topic.clone())] }
-    p.hear(skeyti.Message { topic: "spBv1.0/plant/DBIRTH/line 1/a", payload: payload(1, .Some(3), []) }, 2, 2)
-    p.hear(skeyti.Message { topic: "spBv1.0/plant/DBIRTH/line 1/b", payload: payload(1, .Some(4), []) }, 2, 2)
+    for m in ignored { p.hear(0, m, 2, 2); assert told(mut p) == [HostEvent.Ignored(m.topic.clone())] }
+    p.hear(0, skeyti.Message { topic: "spBv1.0/plant/DBIRTH/line 1/a", payload: payload(1, .Some(3), []) }, 2, 2)
+    p.hear(0, skeyti.Message { topic: "spBv1.0/plant/DBIRTH/line 1/b", payload: payload(1, .Some(4), []) }, 2, 2)
     assert told(mut p) == [HostEvent.DeviceBorn { node: node_id(), device: "a", metrics: [], skipped: 0 }, HostEvent.Ignored("spBv1.0/plant/DBIRTH/line 1/b")]
 }
 
@@ -246,7 +246,7 @@ test "Sparkplug host: random messages never trap, and never hold more than the l
             if t.bool() { e.name = .None }
             let b = payload(t.pick(50), .Some(t.pick(4).to_u8()), [e])
             if t.pick(5) == 0 { b[t.pick(b.len())] = t.pick(256).to_u8() }
-            p.hear(skeyti.Message { topic, payload: b }, turn * 300, turn)
+            p.hear(0, skeyti.Message { topic, payload: b }, turn * 300, turn)
             p.tick(turn * 300, turn)
         }
         let ok = p.stations.len() <= 2
@@ -295,14 +295,14 @@ fn pursuit(mut t: std.Tape) -> str {
             e.lost(connects)
             e.listening = true
         }
-        if !calm && t.pick(60) == 0 { p.blind(now); p.ask_all(now) }
+        if !calm && t.pick(60) == 0 { p.blind(0, now); p.ask_all(now) }
         while say(mut e, now) is .Some(m) { up.push(m) }
         while !up.is_empty() && (calm || t.pick(3) > 0) {
             // Mostly the first, sometimes a later one, sometimes none at all.
             let i: u64 = if !calm && t.pick(6) == 0 { t.pick(up.len()) } else { 0 }
             let m = up[i].clone()
             let _ = up.remove(i) ?? m.clone()
-            if calm || t.pick(25) > 0 { p.hear(m, now, now) }
+            if calm || t.pick(25) > 0 { p.hear(0, m, now, now) }
         }
         p.tick(now, now)
         for id in p.rebirths { asked = asked + 1; down.push(rebirth_request(id, now)) }
@@ -399,7 +399,7 @@ fn watch(seed: u64, faults: std.sim.NetFaults, v5: bool) -> str
         if !calm && h.is_online() && rng.below(200) == 0 {
             let before = v.heard.len()
             v.say(.Publish(state_packet(false, std.num.max(last, 1) - 1)))
-            for _ in 0..60 { v.serve(); if h.next(10 * skeyti.tests.MS) is .Some(x) && x is .Offline(_) { offline = offline + 1; break } }
+            for _ in 0..60 { v.serve(); if h.next(10 * skeyti.tests.MS) is .Some(x) && x is .Offline { .. } { offline = offline + 1; break } }
             v.serve()
             if h.is_online() && offline == 0 && v.heard.len() == before { wrong.push("no answer to its own death; ") }
         }
@@ -408,9 +408,9 @@ fn watch(seed: u64, faults: std.sim.NetFaults, v5: bool) -> str
             try { h.write(node_id(), .None, [Reading { name: "count", value: .Int32(-1) }])? } catch { _ => () }
         }
         match h.next(10 * skeyti.tests.MS) {
-            .Some(.Online) => { online = online + 1 },
-            .Some(.Offline(_)) => { offline = offline + 1 },
-            .Some(.CannotListen) | .Some(.CannotSend { .. }) | .Some(.Conflict { .. }) | .Some(.Ignored { .. }) => wrong.push("refused; "),
+            .Some(.Online(_)) => { online = online + 1 },
+            .Some(.Offline { .. }) => { offline = offline + 1 },
+            .Some(.CannotListen(_)) | .Some(.CannotSend { .. }) | .Some(.Conflict { .. }) | .Some(.Ignored { .. }) => wrong.push("refused; "),
             _ => (),
         }
     }

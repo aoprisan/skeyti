@@ -32,7 +32,7 @@ counter, and a copy would use them again.
 anyway.
 
 **Left out:** other credentials or another version of MQTT for each server, and one `HostApp` on several servers. A host
-makes one for each, with the same `id`.
+makes one for each, with the same `id`. (The second came with ADR 0025.)
 
 **Checked** as a pure walk; with three servers on the simulated network, which fail while the host comes and goes; and in
 `interop/sparkplug_walk.py`, with two Mosquittos, one over WebSocket, of which one is killed.

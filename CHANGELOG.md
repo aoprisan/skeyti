@@ -6,6 +6,9 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0 a minor ve
 
 - `Options.resubscribe`: the client keeps what the program subscribed to, and subscribes again when the server lost the session. `subscribe` then also
   works without a connection.
+- `HostOptions.others`: one Sparkplug `HostApp` on several servers, with one view of all nodes. `online_at` and `server_of` say what is where.
+  **Breaking:** `HostEvent.Online`, `Offline`, `CannotListen`, `CannotSend` and `Conflict` have a new field, `server`. The compiler finds them.
+- A `HostApp` does not use a `Store` any more. It never had anything to keep.
 
 ## 0.2.0 (2026-12-26)
 

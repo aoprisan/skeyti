@@ -184,6 +184,28 @@ fn Client.gave_up(c: Client) -> bool { c.link is .Stopped }
 /// each thread its own with `share`. `release` every one of them. After `close` it does nothing.
 pub fn Client.waker(mut c: Client) -> std.sys.Waker fails { std.sys.IoError } { c.poller.waker(std.sys.WAKE_TOKEN)? }
 
+/// For whoever waits for several clients at once, right after `next(0)` had nothing: the socket, if there is one, and
+/// whether to wait until it can be read or written.
+fn Client.waits_for(c: Client) -> (Option<i32>, bool, bool) {
+    let raw: Option<i32> = if c.fd is .Some(fd) { .Some(fd.borrow().raw_fd()) } else { .None }
+    match c.link {
+        .Stopped | .Waiting(_) => (.None, false, false),
+        .Dialing(_) => (raw, false, true),
+        .Securing(_) | .Upgrading(_) => (raw, true, c.pending() > 0),
+        .Open => (raw, c.pending() < OUT_HIGH, c.pending() > 0),
+    }
+}
+
+/// When `next` has something to do even if the socket stays quiet.
+fn Client.due(c: Client) -> Option<u64> {
+    match c.link {
+        .Stopped => .None,
+        .Waiting(until) => .Some(until),
+        .Dialing(since) | .Securing(since) | .Upgrading(since) => .Some(add(since, c.dial_timeout)),
+        .Open => c.session.deadline(),
+    }
+}
+
 /// Whether the last `next` came back because of a `waker`, or because its scope was cancelled.
 fn Client.was_roused(c: Client) -> bool { c.rose }
 
@@ -271,6 +293,14 @@ pub fn Client.close(move c: Client) -> Vec<Event> needs { std.sys.Net, std.sys.P
     }
     if failed is .Some(why) { events.push(.Disconnected(why)) }
     events
+}
+
+/// Ends a client that never had a connection, without a word. Asks for less than `close`.
+fn Client.discard(move c: Client) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut c.poller) ?? ()
+    let Client { fd, channel, .. } = move c
+    channel.drain_with { move x => x.close() }
+    if move fd is .Some(left) { let _ = std.os.into_raw(move left) }
 }
 
 /// Whether `e` is a message that the server sends again to whoever continues the session.
