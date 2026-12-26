@@ -21,7 +21,7 @@ application decides instead. Publishes that never left the queue survive in ever
 
 **Receiving QoS 2.** The message is delivered on the first PUBLISH, and its identifier is kept until
 PUBREL (method B of 4.3.3). PUBACK and PUBREC are sent when the packet is taken in, not when the
-application has read the event.
+application has read the event, unless it asked to confirm each (ADR 0022).
 
 **Unknown identifiers.** PUBACK, PUBCOMP, SUBACK and UNSUBACK for an identifier not in use are ignored.
 PUBREC and PUBREL for one are answered, or the server would hold it for good. An acknowledgement that

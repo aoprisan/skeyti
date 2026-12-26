@@ -1,9 +1,12 @@
-/// restart ADDRESS COUNT DIRECTORY
+/// restart ADDRESS COUNT DIRECTORY [confirm]
 ///
 /// The crash check, and an example of a program that can be killed at any moment. It keeps its
 /// session in DIRECTORY/session and writes what it does to DIRECTORY/log. It publishes COUNT numbers
 /// at QoS 1 and 2 in turn to a topic it subscribes to itself, and starts where the last run stopped.
 /// `interop/killer.py` kills it over and over and then reads the log.
+///
+/// With `confirm` it takes up to five messages in hand, and confirms them from the last to the first. A
+/// message is "done" in the log once that is saved.
 namespace examples.restart_cli
 
 /// The number after `word` in every line of `log` that starts with it.
@@ -16,7 +19,7 @@ fn logged(log: str, word: str) -> Vec<u64> {
     found
 }
 
-fn go_on(to: examples.Target, count: u64, dir: str) -> u8
+fn go_on(to: examples.Target, count: u64, dir: str, confirm: bool) -> u8
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.TlsRoots, skeyti.Store }
     fails { skeyti.TlsError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError, std.os.Errno }
 {
@@ -28,14 +31,17 @@ fn go_on(to: examples.Target, count: u64, dir: str) -> u8
     let tried = logged(before, "try")
     let next: u64 = if tried.is_empty() { 0 } else { tried[tried.len() - 1] + 1 }
     let subscribed = !logged(before, "subscribed").is_empty()
-    let name = if to.version is .V5 { "skeyti-restart-5" } else { "skeyti-restart" }
+    let name = "skeyti-restart${if to.version is .V5 { "-5" } else { "" }}${if confirm { "-confirm" } else { "" }}"
     let connect = skeyti.Connect { client_id: name.clone(), clean_session: false, keep_alive: 5, version: to.version }
     let backoff = skeyti.Backoff { first: skeyti.SECOND / 100, max: skeyti.SECOND / 10 }
-    let c = skeyti.Client.new(to.at.clone(), skeyti.ClientOptions { session: skeyti.Options { connect: move connect, aliases_in: to.aliases(), aliases_out: to.aliases() }, backoff, tls: to.tls()? })?
+    let c = skeyti.Client.new(to.at.clone(), skeyti.ClientOptions { session: skeyti.Options { connect: move connect, confirm, aliases_in: to.aliases(), aliases_out: to.aliases() }, backoff, tls: to.tls()? })?
     errdefer { let _ = c.close() }
     std.sys.Fs.write_all(log, "start $next\n")?
     // Published, and not known to be saved yet: number and ticket.
     let fresh: Vec<(u64, u64)> = []
+    // In hand and not confirmed, and confirmed but not known to be saved.
+    let hands: Vec<(skeyti.Receipt, str)> = []
+    let done: Vec<str> = []
     let quiet_since = std.sys.Clock.now()
     loop {
         let now = std.sys.Clock.now()
@@ -52,6 +58,17 @@ fn go_on(to: examples.Target, count: u64, dir: str) -> u8
         if c.is_saved() {
             for f in fresh { std.sys.Fs.write_all(log, "saved ${f.0} ${f.1}\n")? }
             fresh.clear()
+            for n in done { std.sys.Fs.write_all(log, "done $n\n")? }
+            done.clear()
+        }
+        if hands.len() >= 5 || event.is_none() {
+            for i in 0..hands.len() {
+                let h = hands[hands.len() - 1 - i]
+                std.sys.Fs.write_all(log, "confirm ${h.1}\n")?
+                // Too late at QoS 1 when the connection is gone: then it comes again.
+                if c.confirm(h.0) { done.push(h.1.clone()) }
+            }
+            hands.clear()
         }
         let .Some(e) = move event else { continue() }
         quiet_since = now
@@ -64,7 +81,11 @@ fn go_on(to: examples.Target, count: u64, dir: str) -> u8
                 subscribed = true
             },
             .Published { ticket, outcome } => std.sys.Fs.write_all(log, "outcome ${ticket.number()} $outcome\n")?,
-            .Received { message, dup } => std.sys.Fs.write_all(log, "got ${std.text.from_utf8_lossy(message.payload)} $dup\n")?,
+            .Received { message, dup, receipt } => {
+                let n = std.text.from_utf8_lossy(message.payload)
+                std.sys.Fs.write_all(log, "got $n $dup\n")?
+                if receipt is .Some(r) { hands.push((r, move n)) }
+            },
             _ => (),
         }
         continue()
@@ -76,11 +97,11 @@ fn go_on(to: examples.Target, count: u64, dir: str) -> u8
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots } {
     let a = std.os.args()
-    if a.len() == 3 {
+    if a.len() == 3 || (a.len() == 4 && a[3] == "confirm") {
         let count: u64 = std.num.parse_u64(a[1]) ?? 0
         if examples.target(a[0]) is .Some(to) && count > 0 {
             return provide { skeyti.FileStore("${a[2]}/session") } {
-                try { go_on(to, count, a[2])? } catch {
+                try { go_on(to, count, a[2], a.len() == 4)? } catch {
                     std.sys.IoError { kind, .. } => { examples.complain("restart: ${kind.message()}"); 1 },
                     skeyti.RestoreError.Damaged | skeyti.RestoreError.OtherClient | skeyti.RestoreError.OtherVersion { .. } => {
                         examples.complain("restart: the saved session cannot be used")
@@ -91,6 +112,6 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Cloc
             }
         }
     }
-    examples.complain("usage: restart ADDRESS COUNT DIRECTORY   (ADDRESS like 127.0.0.1:1883, or 5:127.0.0.1:1883 for MQTT 5)")
+    examples.complain("usage: restart ADDRESS COUNT DIRECTORY [confirm]   (ADDRESS like 127.0.0.1:1883, or 5:127.0.0.1:1883 for MQTT 5)")
     2
 }

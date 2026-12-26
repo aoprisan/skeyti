@@ -156,15 +156,16 @@ for seed in 1 2 3; do
 done
 for seed in 1 2 3; do
     # A new session for each seed: this one empties what the broker kept for the last.
-    mosquitto_sub -h 127.0.0.1 -p "$port" -i skeyti-restart -t none -E
-    mosquitto_sub -h 127.0.0.1 -p "$port" -i skeyti-restart-5 -t none -E
-    mkdir "$work/restart-$seed" "$work/restart5-$seed"
-    python3 interop/killer.py "$work/restart" $at 6000 "$work/restart-$seed" $seed &
-    old=$!
-    python3 interop/killer.py "$work/restart" 5:$at 6000 "$work/restart5-$seed" $seed &
-    new=$!
-    wait $old || fail "restart, seed $seed"
-    wait $new || fail "restart over MQTT 5, seed $seed"
+    running=""
+    for how in "$at" "5:$at" "$at confirm" "5:$at confirm"; do
+        set -- $how
+        name=skeyti-restart$(case $1 in 5:*) echo -5;; esac)${2:+-$2}
+        mosquitto_sub -h 127.0.0.1 -p "$port" -i "$name" -t none -E
+        mkdir "$work/$name-$seed"
+        python3 interop/killer.py "$work/restart" "$1" 6000 "$work/$name-$seed" $seed ${2:+"$2"} &
+        running="$running $!:$name"
+    done
+    for r in $running; do wait "${r%%:*}" || fail "${r#*:}, seed $seed"; done
 done
 if grep -iq "protocol error\|malformed" "$work/broker.log"; then fail "the broker saw a protocol error"; fi
 echo "interop: ok"

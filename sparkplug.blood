@@ -583,6 +583,7 @@ pub fn EdgeNode.new(move place: skeyti.Place, move options: EdgeOptions, metrics
     let walk = Walk.new(servers.len())
     // A node keeps no session (tck-id-principles-persistence-clean-session-311 and -50).
     with.session.connect.clean_session = true
+    with.session.confirm = false
     with.session.connect.properties.retain { p => !(p is .SessionExpiry(_)) }
     with.session.connect.will = .Some(edge.will(now))
     with.session.will_on_leaving = true

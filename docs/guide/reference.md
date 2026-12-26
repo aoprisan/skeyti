@@ -32,6 +32,7 @@ Times are in nanoseconds; `skeyti.SECOND` is one second.
 | `max_queue_bytes` | 16 MiB | How large those may be together |
 | `reply_timeout` | 10 s | For the answer to CONNECT and to a ping |
 | `will_on_leaving` | `false` | Publishes the will also when you leave on purpose |
+| `confirm` | `false` | `true`: messages at QoS 1 and 2 are acknowledged when you call `confirm` |
 | `aliases_in`, `aliases_out` | 0 | MQTT 5: long topics as numbers |
 | `auth` | `.None` | MQTT 5: `.Scram(...)` or a method of your own |
 
@@ -62,6 +63,7 @@ Times are in nanoseconds; `skeyti.SECOND` is one second.
 | `publish(message)` | Gives a `Ticket` |
 | `subscribe(filters)`, `unsubscribe(filters)` | Only while connected |
 | `subscribe_as(filters, id)` | MQTT 5: messages say which subscription they came for |
+| `confirm(receipt)` | You are done with a message. `false` if it was too late: at QoS 1 it comes again |
 | `unfinished()` | Publishes at QoS 1 and 2 whose end you have not seen |
 | `is_online()` | Connected now |
 | `is_stopped()` | Gave up for good, or its task scope was cancelled. Time to `close` |
@@ -80,7 +82,7 @@ Times are in nanoseconds; `skeyti.SECOND` is one second.
 |---|---|
 | `Connected { session_present }` | If `false`, subscribe again |
 | `Disconnected { why }` | The connection ended or could not be made. See [Troubleshooting](troubleshooting.md) |
-| `Received { message, dup }` | A message for you |
+| `Received { message, dup, receipt }` | A message for you. With `confirm: true` the receipt is for `confirm` |
 | `Published { ticket, outcome }` | A publish at QoS 1 or 2 has ended |
 | `Subscribed { ticket, grants }` | One answer for each filter. It can be `Failed` |
 | `Unsubscribed { ticket, reasons }` | |

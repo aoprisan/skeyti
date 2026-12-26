@@ -238,10 +238,10 @@ test "a message the application had not finished with comes again after a restar
     assert give(mut s, publish_of("a", .ExactlyOnce { id: 9, dup: false })) == .None
     let disk = s.save()
     s.mark_saved()
-    assert events(mut s) == [skeyti.Event.Received { message: msg("a", 2), dup: false }]
+    assert events(mut s) == [skeyti.Event.Received { message: msg("a", 2), dup: false, receipt: .None }]
     assert s.needs_save()
     let back = skeyti.Session.restore(options(false), disk)?
-    assert events(mut back) == [skeyti.Event.Received { message: msg("a", 2), dup: true }]
+    assert events(mut back) == [skeyti.Event.Received { message: msg("a", 2), dup: true, receipt: .None }]
 }
 
 test "a crash between CONNECT and CONNACK leaves a doubt (ADR 0004)" {

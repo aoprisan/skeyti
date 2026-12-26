@@ -157,4 +157,22 @@ flowchart LR
 It works the same way for messages that arrive: they are saved before they are acknowledged. When you call `next` again, you say that you are done with the last event.
 After a crash that last one comes once more, marked `dup: true`.
 
+If your work takes longer than that, set `confirm: true` in the `Options`. Then a message is only acknowledged when you say so, and until then the
+broker keeps it for you:
+
+```mermaid
+sequenceDiagram
+    participant B as Broker
+    participant S as skeyti
+    participant P as Your program
+    B->>S: message
+    S->>P: Received, with a receipt
+    Note over P: works, perhaps on another thread
+    P->>S: confirm(receipt)
+    S->>B: acknowledged
+```
+
+Confirm in any order you like, but do not forget one: the broker stops sending when too many are open (20 with Mosquitto).
+[ADR 0022](../adr/0022-confirming.md) says what happens to a receipt when the connection goes.
+
 This costs one synced write of the whole session for each step. [ADR 0006](../adr/0006-session-on-disk.md) has the details.

@@ -1,0 +1,185 @@
+/// `Options.confirm`: the program says when a message is dealt with (ADR 0022).
+namespace skeyti.tests
+
+fn confirming(clean: bool) -> skeyti.Session fails { skeyti.EncodeError } {
+    let o = options(clean)
+    o.confirm = true
+    let s = skeyti.Session.new(move o)?
+    open_again(mut s, false)
+    s
+}
+
+fn open_again(mut s: skeyti.Session, present: bool) {
+    s.connected(0)
+    let _ = sent(mut s)
+    let _ = give(mut s, .ConnAck(.Accepted(present)))
+    let _ = events(mut s)
+}
+
+fn first(id: u16, qos: skeyti.Qos) -> skeyti.Packet { arriving(id, qos, false) }
+fn copy_of(id: u16, qos: skeyti.Qos) -> skeyti.Packet { arriving(id, qos, true) }
+
+/// A message whose topic names its identifier.
+fn arriving(n: u16, qos: skeyti.Qos, dup: bool) -> skeyti.Packet {
+    let id = skeyti.PacketId(n)
+    publish_of("$n", if qos == 1 { .AtLeastOnce { id, dup } } else { .ExactlyOnce { id, dup } })
+}
+
+/// The receipts of what `p` gave the program: one or none.
+fn taken(mut s: skeyti.Session, p: skeyti.Packet) -> Vec<skeyti.Receipt> {
+    let all: Vec<skeyti.Receipt> = []
+    assert give(mut s, p) == .None
+    for e in events(mut s) { if e is .Received { receipt: .Some(r), .. } { all.push(r) } }
+    all
+}
+
+test "nothing is acknowledged before the program confirms it" {
+    let s = confirming(false)?
+    let a = taken(mut s, first(1, 1))
+    let b = taken(mut s, first(2, 2))
+    assert a.len() == 1 && b.len() == 1 && sent(mut s) == []
+    assert s.confirm(b[0]) && sent(mut s) == [skeyti.Packet.PubRec(2)]
+    assert s.confirm(a[0]) && sent(mut s) == [skeyti.Packet.PubAck(1)]
+    // Once is enough.
+    assert !s.confirm(a[0]) && !s.confirm(b[0]) && sent(mut s) == []
+}
+
+test "a message at QoS 0 has no receipt, and without the option none has" {
+    let s = confirming(false)?
+    assert give(mut s, publish_of("a", .AtMostOnce)) == .None
+    assert events(mut s) == [skeyti.Event.Received { message: msg("a", 0), dup: false, receipt: .None }]
+    let plain = online(false)?
+    assert taken(mut plain, first(1, 1)).is_empty() && sent(mut plain) == [skeyti.Packet.PubAck(1)]
+}
+
+test "4.6: acknowledgements go out in the order the messages came, each QoS for itself" {
+    let s = confirming(false)?
+    let a = taken(mut s, first(1, 1))
+    let b = taken(mut s, first(2, 2))
+    let c = taken(mut s, first(3, 1))
+    let d = taken(mut s, first(4, 2))
+    assert s.confirm(c[0]) && s.confirm(d[0]) && sent(mut s) == []
+    assert s.confirm(a[0]) && sent(mut s) == [skeyti.Packet.PubAck(1), .PubAck(3)]
+    assert s.confirm(b[0]) && sent(mut s) == [skeyti.Packet.PubRec(2), .PubRec(4)]
+}
+
+test "a second copy on the same connection changes nothing" {
+    let s = confirming(false)?
+    let a = taken(mut s, first(1, 1))
+    let b = taken(mut s, first(2, 2))
+    assert taken(mut s, copy_of(1, 1)).is_empty() && taken(mut s, copy_of(2, 2)).is_empty() && sent(mut s) == []
+    assert s.confirm(a[0]) && s.confirm(b[0]) && sent(mut s) == [skeyti.Packet.PubAck(1), .PubRec(2)]
+    // 4.3.3: until PUBREL it is answered again.
+    assert taken(mut s, copy_of(2, 2)).is_empty() && sent(mut s) == [skeyti.Packet.PubRec(2)]
+}
+
+test "after a cut QoS 1 comes again, and QoS 2 is confirmed with the old receipt" {
+    let s = confirming(false)?
+    let a = taken(mut s, first(1, 1))
+    let b = taken(mut s, first(2, 2))
+    let c = taken(mut s, first(3, 2))
+    s.disconnected(.ServerClosed)
+    assert !s.confirm(a[0])
+    // While offline. Nothing is sent for it before its copy is there.
+    assert s.confirm(c[0])
+    open_again(mut s, true)
+    assert sent(mut s) == []
+    let again = taken(mut s, copy_of(1, 1))
+    assert again.len() == 1 && again != a
+    assert taken(mut s, copy_of(2, 2)).is_empty() && taken(mut s, copy_of(3, 2)).is_empty() && sent(mut s) == []
+    assert s.confirm(b[0]) && sent(mut s) == [skeyti.Packet.PubRec(2), .PubRec(3)]
+    assert s.confirm(again[0]) && sent(mut s) == [skeyti.Packet.PubAck(1)]
+}
+
+test "receipts end with the session" {
+    let s = confirming(false)?
+    let a = taken(mut s, first(1, 2))
+    s.disconnected(.ServerClosed)
+    open_again(mut s, false)
+    assert !s.confirm(a[0]) && sent(mut s) == []
+    // The identifier means another message now.
+    let b = taken(mut s, first(1, 2))
+    assert b.len() == 1 && s.confirm(b[0]) && sent(mut s) == [skeyti.Packet.PubRec(1)]
+    let clean = confirming(true)?
+    let c = taken(mut clean, first(1, 2))
+    clean.disconnected(.ServerClosed)
+    assert !clean.confirm(c[0])
+}
+
+test "a message that was not confirmed is not saved, and comes again" {
+    let s = confirming(false)?
+    s.mark_saved()
+    let a = taken(mut s, first(1, 2))
+    let b = taken(mut s, first(2, 2))
+    // The server has them, so there is nothing to write yet.
+    assert !s.needs_save()
+    assert s.confirm(b[0]) && s.needs_save()
+    let o = options(false)
+    o.confirm = true
+    let back = skeyti.Session.restore(move o, s.save())?
+    assert !back.confirm(a[0]) && !back.has_event()
+    open_again(mut back, true)
+    assert taken(mut back, copy_of(1, 2)).len() == 1 && sent(mut back) == []
+    // This one the last process had confirmed, though its PUBREC never went out.
+    assert taken(mut back, copy_of(2, 2)).is_empty() && sent(mut back) == [skeyti.Packet.PubRec(2)]
+}
+
+/// What a plain list says of one message on this connection.
+struct Row { id: u16, qos: skeyti.Qos, receipt: skeyti.Receipt, done: bool }
+
+test "in whatever order receipts come back, the acknowledgements are in order and complete" {
+    verify.property(seed: 82, trials: 500) { mut t =>
+        let s = try { confirming(false)? } catch { _ => return false }
+        let rows: Vec<Row> = []
+        let next: u16 = 1
+        for _ in 0..t.pick(60) {
+            if t.pick(2) == 0 {
+                let qos: skeyti.Qos = if t.pick(2) == 0 { 1 } else { 2 }
+                let r = taken(mut s, first(next, qos))
+                if r.len() != 1 { return false }
+                rows.push(Row { id: next, qos, receipt: r[0], done: false })
+                next = next + 1
+            } else if !rows.is_empty() {
+                let at = t.pick(rows.len())
+                if s.confirm(rows[at].receipt) == rows[at].done { return false }
+                rows[at].done = true
+            }
+            // What may go: of each QoS everything up to the first that is open.
+            let want: Vec<skeyti.Packet> = []
+            for q in 1u8..3 {
+                let open = false
+                let kept: Vec<Row> = []
+                for r in move rows {
+                    let n: u8 = r.qos
+                    if n == q && !r.done { open = true }
+                    if n == q && !open { want.push(if q == 1 { .PubAck(skeyti.PacketId(r.id)) } else { .PubRec(skeyti.PacketId(r.id)) }) } else { kept.push(move r) }
+                }
+                rows = move kept
+            }
+            if sent(mut s) != want { return false }
+        }
+        true
+    }
+}
+
+test "a client confirms over the network, and close keeps quiet about what comes again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
+        let v = Server.start()?
+        let connect = skeyti.Connect { client_id: "c", clean_session: false }
+        let c = skeyti.Client.new(.Address(std.sys.SocketAddr.localhost(PORT)), skeyti.ClientOptions { session: skeyti.Options { connect: move connect, confirm: true } })?
+        errdefer { let _ = c.close() }
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
+        v.say(arriving(9, 1, false))
+        let receipt: Option<skeyti.Receipt> = .None
+        if run(mut c, mut v, skeyti.SECOND) is .Some(.Received { receipt: r, .. }) { receipt = r }
+        assert run(mut c, mut v, skeyti.SECOND) == .None && v.acks == 0
+        assert receipt is .Some(r) && c.confirm(r)
+        assert run(mut c, mut v, skeyti.SECOND) == .None && v.acks == 1
+        v.say(arriving(10, 1, false))
+        v.say(arriving(11, 1, false))
+        // The first of the two is shown, the other not.
+        assert run(mut c, mut v, skeyti.SECOND) is .Some(.Received { .. })
+        assert c.close() == [skeyti.Event.Disconnected(.Asked)]
+        v.stop()
+    }
+}

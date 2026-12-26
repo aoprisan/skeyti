@@ -43,6 +43,9 @@ pub struct Options {
     /// MQTT 5 only: how many topics may be sent as an alias, if the server allows as many. The first ones
     /// published on a connection get them, so this pays off for a client with few topics that are long.
     pub aliases_out: u16 = 0,
+    /// Acknowledges a message at QoS 1 or 2 when the program calls `confirm`, not when it is read. The server
+    /// sends no more once as many wait as it allows, so every `Receipt` has to come back.
+    pub confirm: bool = false,
     /// MQTT 5 only: enhanced authentication (4.12), beside or instead of a user name and password.
     pub auth: Option<Auth> = .None,
 }
@@ -79,6 +82,10 @@ pub struct Ticket { priv n: u64 }
 /// The number behind the ticket, for a program that writes it down. A publish keeps its ticket
 /// across a restart when the session is saved.
 pub fn Ticket.number(t: Ticket) -> u64 { t.n }
+
+/// Names one received message for `confirm`. Good for the client that gave it, while its process runs.
+@derive(Copy, Eq, Hash, Show)
+pub struct Receipt { priv n: u64 }
 
 /// How a QoS 1 or 2 publish ended.
 @derive(Copy, Eq, Hash, Show)
@@ -167,7 +174,9 @@ pub enum Event {
     /// A message from the server. `dup` on QoS 1 means it may have been delivered before; QoS 2 is
     /// delivered once within a session. After `Session.restore`, a message at either QoS that the last
     /// process may have been handling when it stopped comes again, with `dup` set.
-    Received { message: Message, dup: bool },
+    /// With `Options.confirm` there is a `receipt` if the server waits for an answer: call `confirm` with it
+    /// once the message is dealt with.
+    Received { message: Message, dup: bool, receipt: Option<Receipt> },
     /// The end of a QoS 1 or 2 publish. A QoS 0 publish has no event: nobody learns what became of it.
     Published { ticket: Ticket, outcome: Outcome },
     /// One grant per filter, in the order asked. A grant can be `Failed` or `Refused`.
@@ -380,6 +389,11 @@ priv struct Request { ticket: Ticket, id: PacketId, asked: Asked }
 @derive(Copy, Eq, Hash)
 priv struct Held { id: PacketId, stale: bool }
 
+/// A message the program has, and the server has no PUBACK or PUBREC for. `here` when it came on this
+/// connection, `done` when the program confirmed it.
+@derive(Copy, Eq, Hash)
+priv struct Unconfirmed { receipt: Receipt, id: PacketId, qos: Qos, here: bool, done: bool }
+
 @derive(Eq, Hash)
 pub struct Session {
     priv options: Options,
@@ -403,6 +417,10 @@ pub struct Session {
     priv fresh: bool,
     /// QoS 2 identifiers delivered and not released by the server yet (4.3.3). At most 65535.
     priv incoming: Vec<Held>,
+    /// Only with `options.confirm`, in the order they came. One for an identifier, so at most 65535. Those at
+    /// QoS 2 are in `incoming` too, and outlive a connection.
+    priv unconfirmed: Vec<Unconfirmed>,
+    priv next_receipt: u64,
     priv requests: Vec<Request>,
     priv outbox: Fifo<Packet>,
     priv events: Fifo<Event>,
@@ -472,7 +490,7 @@ pub fn Session.new(move options: Options) -> Session fails { EncodeError } {
     let limits = Limits { keep_alive: options.connect.keep_alive }
     Session {
         options, phase: .Offline, next_ticket: 1, next_id: 1, open: 0,
-        outgoing: Flights {}, freeing: [], hints: Hints {}, queue: Fifo.new(), queued_bytes: 0, expiring: 0, aged: 0, fresh: false, incoming: [], requests: [], outbox: Fifo.new(), events: Fifo.new(),
+        outgoing: Flights {}, freeing: [], hints: Hints {}, queue: Fifo.new(), queued_bytes: 0, expiring: 0, aged: 0, fresh: false, incoming: [], unconfirmed: [], next_receipt: 1, requests: [], outbox: Fifo.new(), events: Fifo.new(),
         last_sent: 0, last_received: 0, ping_since: .None, in_doubt: false, said: [], limits, names_in: [], names_out: [],
         method: "", talk: [], auth_out: Fifo.new(), logins: 0, salted: [], unsaved: false,
     }
@@ -548,6 +566,44 @@ pub fn Session.take_event(mut s: Session) -> Option<Event> {
         if exact || s.events.is_empty() { s.unsaved = true }
     }
     e
+}
+
+/// The program has dealt with the message of `r`, and the server may forget it. Give receipts back in any order:
+/// acknowledgements go out in the order the messages came (4.6), so one waits for those before it.
+///
+/// `false` when it is too late, or was done before. At QoS 1 a receipt ends with its connection, and the message
+/// comes again. At QoS 2 it ends with the session: until then the message does not come again, and it can be
+/// confirmed while there is no connection too.
+pub fn Session.confirm(mut s: Session, r: Receipt) -> bool {
+    let .Some(at) = s.unconfirmed.find_index({ u => u.receipt == r && !u.done }) else { return false }
+    s.unconfirmed[at].done = true
+    // From now on a copy of it must not reach the program, not after a restart either.
+    if s.unconfirmed[at].qos == 2 { s.unsaved = true }
+    s.send_confirmed()
+    true
+}
+
+/// Acknowledges what is confirmed and has nothing unconfirmed of its QoS before it on this connection.
+priv fn Session.send_confirmed(mut s: Session) {
+    for qos in 1u8..3 {
+        loop {
+            let .Some(at) = s.unconfirmed.find_index({ u => u.here && u.qos == qos }) else { break }
+            let u = s.unconfirmed[at]
+            if !u.done { break }
+            s.outbox.push(if qos == 1 { .PubAck(u.id) } else { .PubRec(u.id) })
+            s.unconfirmed.retain { x => x.receipt != u.receipt }
+            continue()
+        }
+    }
+}
+
+/// The receipt for a new message. An identifier the server uses again says that it gave up what had it before.
+priv fn Session.new_receipt(mut s: Session, id: PacketId, qos: Qos) -> Receipt {
+    let receipt = Receipt { n: s.next_receipt }
+    s.next_receipt = s.next_receipt + 1
+    s.unconfirmed.retain { u => u.id != id }
+    s.unconfirmed.push(Unconfirmed { receipt, id, qos, here: true, done: false })
+    receipt
 }
 
 priv fn Session.new_ticket(mut s: Session) -> Ticket {
@@ -913,6 +969,9 @@ pub fn Session.disconnected(mut s: Session, why: Down) {
     }
     s.events = move left
     s.events.push(.Disconnected(why))
+    // The server sends them all again (4.4). At QoS 2 the copy must not reach the program.
+    s.unconfirmed.retain { u => u.qos == 2 }
+    for u in mut s.unconfirmed { u.here = false }
     for r in move std.mem.take(mut s.requests) { s.events.push(.RequestLost(r.ticket)) }
     if s.options.connect.clean_session { end_session(mut s) }
 }
@@ -921,6 +980,7 @@ pub fn Session.disconnected(mut s: Session, why: Down) {
 /// needs it and a private method stays in its file.
 priv fn end_session(mut s: Session) {
     s.incoming.clear()
+    s.unconfirmed.clear()
     s.lose { _ => true }
 }
 
@@ -982,6 +1042,7 @@ priv fn Session.accepted(mut s: Session, session_present: bool, move said: Vec<P
         // The server forgot which QoS 2 identifiers it had seen. Sending those publishes again could
         // deliver them twice, so they end here. QoS 1 may arrive twice and is sent again.
         s.incoming.clear()
+        s.unconfirmed.clear()
         if !s.freeing.is_empty() { s.unsaved = true }
         s.freeing.clear()
         s.lose { o => o.message.qos == 2 }
@@ -1071,22 +1132,49 @@ priv fn Session.delivered(mut s: Session, move p: Publish) fails { ProtocolError
         }
     }
     if topic.is_empty() { fail ProtocolError.TopicAlias }
-    if delivery.qos() > 0 { s.unsaved = true }
+    // What waits to be confirmed is not saved: the server still has it.
+    if delivery.qos() > 0 && !s.options.confirm { s.unsaved = true }
+    let receipt: Option<Receipt> = .None
     let dup = match delivery {
         .AtMostOnce => false,
-        .AtLeastOnce { id, dup } => { s.outbox.push(.PubAck(id)); dup },
+        .AtLeastOnce { id, dup } => {
+            if s.options.confirm {
+                // A second copy on the same connection, as those of an earlier one are gone from the list.
+                if s.unconfirmed.find_index({ u => u.id == id && u.qos == 1 }).is_some() { return }
+                receipt = .Some(s.new_receipt(id, 1))
+            } else {
+                s.outbox.push(.PubAck(id))
+            }
+            dup
+        },
         .ExactlyOnce { id, dup } => {
-            s.outbox.push(.PubRec(id))
             // Seen and not released: the same message again, whatever its duplicate flag says. Only a
             // stale identifier without the flag, which every resend must carry (3.3.1.1), is new.
             let again = s.incoming.find_index { h => h.id == id && (dup || !h.stale) }
-            if again.is_some() { return }
+            if again.is_some() {
+                let .Some(at) = s.unconfirmed.find_index({ u => u.id == id && u.qos == 2 }) else {
+                    s.outbox.push(.PubRec(id))
+                    return
+                }
+                if !s.unconfirmed[at].here {
+                    // Its turn is where it came on this connection.
+                    let u = s.unconfirmed[at]
+                    s.unconfirmed.retain { x => x.receipt != u.receipt }
+                    u.here = true
+                    s.unconfirmed.push(u)
+                    s.send_confirmed()
+                }
+                return
+            }
+            let before = s.incoming.len()
             s.incoming.retain { h => h.id != id }
+            if s.incoming.len() < before { s.unsaved = true }
             s.incoming.push(Held { id, stale: false })
+            if s.options.confirm { receipt = .Some(s.new_receipt(id, 2)) } else { s.outbox.push(.PubRec(id)) }
             dup
         },
     }
-    s.events.push(.Received { message: Message { topic, payload, qos: delivery.qos(), retain, properties }, dup })
+    s.events.push(.Received { message: Message { topic, payload, qos: delivery.qos(), retain, properties }, dup, receipt })
 }
 
 /// Takes one packet from the server. After a failure, close the connection and pass the failure to
@@ -1163,6 +1251,7 @@ priv fn Session.handle(mut s: Session, move p: Packet) fails { ProtocolError } {
         .PubRel(id) => {
             s.unsaved = true
             s.incoming.retain { h => h.id != id }
+            s.unconfirmed.retain { u => u.id != id || u.qos != 2 }
             s.outbox.push(.PubComp(id))
         },
         .SubAck { id, grants } => s.answered(id, .Grants(move grants))?,

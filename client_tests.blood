@@ -30,6 +30,8 @@ struct Server {
     delivered: Map<u64, u64>,
     dials: u64,
     goodbyes: u64,
+    /// PUBACKs from the client.
+    acks: u64,
     pings: u64,
     /// Whether it speaks MQTT inside a WebSocket.
     web: bool,
@@ -71,7 +73,7 @@ fn Server.start_on(at: std.sys.SocketAddr) -> Server needs { std.sys.Net } fails
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     Server {
         listener: std.os.into_raw(move listener), conn: .None, manner: .Normal, decoder: skeyti.Decoder.new(100000), out: std.bytes.Bytes.new(),
-        has_session: false, seen: [], delivered: Map.new(), dials: 0, goodbyes: 0, pings: 0,
+        has_session: false, seen: [], delivered: Map.new(), dials: 0, goodbyes: 0, acks: 0, pings: 0,
         web: false, denial: .None, upgraded: false, raw: [], framed: std.bytes.Bytes.new(), closes: 0,
         v5: false, said: [], flying: [], most: 0, listens: false, heard: [], wills: [], heard_before: [], subscribes: 0, farewells: [], peer: [], logins: 0, entering: [],
     }
@@ -187,6 +189,7 @@ fn Server.take(mut v: Server, p: skeyti.Packet) {
             v.land(id)
         },
         .PubRec(id) => v.say(.PubRel(id)),
+        .PubAck(_) => { v.acks = v.acks + 1 },
         .Subscribe { id, filters } => {
             let grants: Vec<skeyti.Grant> = []
             for f in filters { grants.push(.Granted(f.qos)) }
@@ -409,7 +412,7 @@ test "connect, subscribe, publish at every QoS, receive, unsubscribe, disconnect
         assert run(mut c, mut v, skeyti.SECOND) == .Some(.Published { ticket: two, outcome: .Acknowledged })
         for n in 1u64..4 { assert v.delivered.lookup(n) == .Some(1) }
         v.say(publish_of("n", .ExactlyOnce { id: 9, dup: false }))
-        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Received { message: msg("n", 2), dup: false })
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Received { message: msg("n", 2), dup: false, receipt: .None })
         let u = c.unsubscribe(["n"])?
         assert run(mut c, mut v, skeyti.SECOND) == .Some(.Unsubscribed { ticket: u, reasons: [] })
         assert c.close() == [skeyti.Event.Disconnected(.Asked)]
@@ -836,7 +839,7 @@ test "MQTT 6: over a WebSocket, a refused upgrade, silence, then everything work
         assert run(mut c, mut v, skeyti.SECOND) == .Some(.Connected(false))
         assert run(mut c, mut v, skeyti.SECOND) == .Some(.Published { ticket: t, outcome: .Acknowledged })
         v.say(publish_of("n", .ExactlyOnce { id: 9, dup: false }))
-        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Received { message: msg("n", 2), dup: false })
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Received { message: msg("n", 2), dup: false, receipt: .None })
         // The server ends the WebSocket.
         let bytes: Vec<u8> = []
         frame(mut bytes, 0x88, [3u8, 0xE9])
@@ -866,7 +869,7 @@ test "MQTT 5: connect, limits, publish, receive, unsubscribe" {
         assert run(mut c, mut v, skeyti.SECOND) == .Some(.Published { ticket: t, outcome: .Acknowledged })
         let m = skeyti.Publish { topic: "n", payload: [], properties: [.User { name: "a", value: "b" }] }
         v.say(.Publish(m))
-        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Received { message: skeyti.Message { topic: "n", payload: [], properties: [.User { name: "a", value: "b" }] }, dup: false })
+        assert run(mut c, mut v, skeyti.SECOND) == .Some(.Received { message: skeyti.Message { topic: "n", payload: [], properties: [.User { name: "a", value: "b" }] }, dup: false, receipt: .None })
         let u = c.unsubscribe(["n"])?
         assert run(mut c, mut v, skeyti.SECOND) == .Some(.Unsubscribed { ticket: u, reasons: [skeyti.Reason { code: 0 }] })
         assert c.close() == [skeyti.Event.Disconnected(.Asked)]

@@ -31,9 +31,10 @@ pub enum RestoreError {
 }
 
 /// Whether `e` has to outlive the process: a message the server was told we have, or an outcome.
+/// One that waits to be confirmed the server sends again.
 priv fn is_kept(e: Event) -> bool {
     match e {
-        .Received { message, .. } => message.qos > 0,
+        .Received { message, receipt, .. } => message.qos > 0 && receipt.is_none(),
         .Published { .. } => true,
         _ => false,
     }
@@ -78,8 +79,13 @@ pub fn Session.save(s: Session) -> Vec<u8> {
         out.push_u64_be(q.ticket.n)
         put_message(mut out, q.message)
     }
-    out.push_u32_be(s.incoming.len().to_u32())
-    for h in s.incoming {
+    // Those the program has not confirmed are left out: to the next process they are new.
+    let open: Vec<PacketId> = []
+    for u in s.unconfirmed { if u.qos == 2 && !u.done { open.push(u.id) } }
+    let held: Vec<Held> = []
+    for h in s.incoming { if open.find_index({ id => id == h.id }).is_none() { held.push(h) } }
+    out.push_u32_be(held.len().to_u32())
+    for h in held {
         out.push_u16_be(h.id)
         put_bool(mut out, h.stale)
     }
@@ -94,7 +100,7 @@ pub fn Session.save(s: Session) -> Vec<u8> {
                 out.push_u64_be(ticket.n)
                 if outcome is .Refused(reason) { out.push(reason.code) }
             },
-            .Received { message, .. } => if message.qos > 0 {
+            .Received { message, .. } => if is_kept(e) {
                 out.push(0)
                 put_message(mut out, message)
             },
@@ -171,7 +177,7 @@ priv fn read_lists(mut s: Session, mut r: std.bytes.Reader, form: u8) fails { De
         let kind = get_u8(mut r)?
         if kind == 0 {
             // The last process may have shown it to the application and not lived to save that.
-            s.events.items.push_back(.Received { message: get_message(mut r, form)?, dup: true })
+            s.events.items.push_back(.Received { message: get_message(mut r, form)?, dup: true, receipt: .None })
         } else {
             let outcome: Outcome = match kind { 1 => .Acknowledged, 2 => .Unknown, 3 => .NotSent, 4 => .Refused(Reason { code: 0x80 }), 5 if form == SAVED_VERSION => .Expired, _ => fail DecodeError.BadLength }
             let ticket = get_ticket(mut r, next)?

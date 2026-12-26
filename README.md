@@ -40,7 +40,9 @@ version numbers work is in the [changelog](CHANGELOG.md), how to report a weakne
   CONNACK arrives, a message from the server can be mistaken for an old one and dropped. Neither version of
   MQTT gives a client a way to tell ([ADR 0004](docs/adr/0004-session-present-in-doubt.md)).
 - **Received messages are acknowledged when they are read from the network**, before your code has them.
-  With a `FileStore` they are saved first, so a crash does not lose them.
+  With a `FileStore` they are saved first, so a crash does not lose them. If work goes on after the next call of `next`, on another thread
+  say, set `confirm: true` and call `Client.confirm` when it is done ([ADR 0022](docs/adr/0022-confirming.md)). A program that is killed between its work and
+  `confirm` gets the message again, at QoS 2 too.
 - **Subscriptions are not repeated for you.** Subscribe again after `Connected { session_present: false }`.
 - **The queue is bounded**: 1000 messages and 16 MiB unless you choose otherwise. When it is full, `publish` fails; nothing is dropped to make room.
 - **You have to call `next` regularly.** There is no background thread, so nothing is sent, received or

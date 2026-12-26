@@ -67,6 +67,8 @@ wakes the client: see the [README](../../README.md#with-other-threads-and-at-the
 **`publish` fails with `QueueFull`.** You publish faster than the broker takes it, or were offline for long. Wait, drop something, or
 raise `max_queue` or `max_queue_bytes`. With MQTT 5 a `MessageExpiry` makes old messages leave by themselves.
 
+**No more messages come after the first 20 or so.** With `confirm: true` every `receipt` has to go to `confirm`, or the broker waits.
+
 **It is slow with TLS and Mosquitto.** Put `set_tcp_nodelay true` in Mosquitto's configuration.
 
 **`RestoreError.OtherClient`.** The file belongs to another `client_id`. Each needs its own.

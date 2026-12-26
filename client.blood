@@ -200,6 +200,10 @@ pub fn Client.subscribe_as(mut c: Client, filters: Vec<Subscription>, id: u32) -
 /// See `Session.unsubscribe`.
 pub fn Client.unsubscribe(mut c: Client, filters: Vec<str>) -> Ticket fails { RequestError } { c.session.unsubscribe(filters)? }
 
+/// See `Session.confirm`. The acknowledgement goes out during `next`: from another thread, send the receipt to the
+/// one that owns the client, and wake it.
+pub fn Client.confirm(mut c: Client, r: Receipt) -> bool { c.session.confirm(r) }
+
 /// Runs the connection until something happened or `timeout` nanoseconds passed. Call it again and
 /// again: reading, writing, saving, keep-alive and reconnecting only happen in here. With a store,
 /// calling it again also says that the last event was dealt with: one that was not comes again after
@@ -239,7 +243,8 @@ pub fn Client.next(mut c: Client, timeout: u64) -> Option<Event> needs { std.sys
 /// With a store that keeps the session nothing is given up: open publishes, and outcomes and
 /// messages not yet read, stay saved for the next run and are not in the answer. If that last save
 /// failed, the answer ends with `Disconnected { Storage }`, and publishes since the last good one
-/// are lost.
+/// are lost. A message with a `receipt` that you have not seen is not in the answer either, unless the session
+/// is a clean one: the server sends it again.
 pub fn Client.close(move c: Client) -> Vec<Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Store } {
     c.leave()
     if c.is_linked() { c.drop_link(.Asked) }
@@ -252,12 +257,15 @@ pub fn Client.close(move c: Client) -> Vec<Event> needs { std.sys.Net, std.sys.P
     if move fd is .Some(left) { std.sys.Net.close_quiet(move left) }
     loop {
         let .Some(e) = session.take_event() else { break }
-        if !keeps || !is_kept(e) { events.push(move e) }
+        if (!keeps || !is_kept(e)) && !comes_again(session.options, e) { events.push(move e) }
         continue()
     }
     if failed is .Some(why) { events.push(.Disconnected(why)) }
     events
 }
+
+/// Whether `e` is a message that the server sends again to whoever continues the session.
+priv fn comes_again(o: Options, e: Event) -> bool { !o.connect.clean_session && e is .Received { receipt: .Some(_), .. } }
 
 priv fn Client.is_linked(c: Client) -> bool { !(c.link is .Stopped || c.link is .Waiting(_)) }
 

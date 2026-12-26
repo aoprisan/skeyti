@@ -362,7 +362,7 @@ test "MQTT over TLS: nothing readable on the wire, a proper end, and names that 
         assert run_by(mut c, mut v, mut g, skeyti.SECOND) == .Some(.Connected(false))
         assert run_by(mut c, mut v, mut g, skeyti.SECOND) == .Some(.Published { ticket: t, outcome: .Acknowledged })
         v.say(publish_of("n", .ExactlyOnce { id: 9, dup: false }))
-        assert run_by(mut c, mut v, mut g, skeyti.SECOND) == .Some(.Received { message: msg("n", 2), dup: false })
+        assert run_by(mut c, mut v, mut g, skeyti.SECOND) == .Some(.Received { message: msg("n", 2), dup: false, receipt: .None })
         // Idle long enough for pings.
         assert run_by(mut c, mut v, mut g, 60 * skeyti.SECOND) == .None
         assert v.pings >= 2
@@ -475,7 +475,7 @@ test "the last packet counts, also with the end of TLS right behind it" {
         g[0].cover(mut last)
         g[0].live[0].close_notify_in_place(mut last)
         if v.conn is .Some(raw) { let _ = write_on(raw, last) }
-        assert c.next(skeyti.SECOND) == .Some(.Received { message: msg("n", 0), dup: false })
+        assert c.next(skeyti.SECOND) == .Some(.Received { message: msg("n", 0), dup: false, receipt: .None })
         assert c.next(skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
         let _ = c.close()
         v.stop()

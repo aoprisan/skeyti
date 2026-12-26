@@ -16,6 +16,8 @@
 ///   freed          and then the broker holds no QoS 2 identifier of ours either
 ///   quota          with MQTT 5, never more publishes on their way than the broker's receive maximum
 ///   refused        with MQTT 5, a publish reported as `Refused` was not delivered
+///   handled        when the application confirms (ADR 0022): what the broker may forget was dealt with, and a
+///                  QoS 2 message is confirmed once at most. It comes twice only if the process ended between
 ///   accepted       the client never refuses what a correct broker sends
 namespace skeyti.tests
 
@@ -39,6 +41,8 @@ enum Break {
     BrokerHidesQuota,
     /// MQTT 5: the broker refuses a publish that it has passed on.
     BrokerRefusesLate,
+    /// The client acknowledges on its own, while the application is still at work.
+    ClientConfirmsEarly,
 }
 
 /// Publishes from the client and from the broker, by QoS, and how much may go wrong.
@@ -56,6 +60,8 @@ struct World {
     v5: bool = false,
     /// Publishes the broker may refuse, new ones and copies alike.
     refusals: u8 = 0,
+    /// The application confirms each message when it is done with it, in any order.
+    confirm: bool = false,
 }
 
 @derive(Eq, Hash)
@@ -87,6 +93,9 @@ struct State {
     outcomes: Vec<Option<skeyti.Outcome>>,
     /// How often the client application saw each broker publish.
     received: Vec<u8>,
+    /// What it is still at work on, and how often it finished each.
+    hands: Vec<(Option<skeyti.Receipt>, u64)>,
+    handled: Vec<u8>,
     sent_down: u8,
     cuts: u8,
     doubles: u8,
@@ -101,7 +110,7 @@ struct State {
 }
 
 @derive(Copy, Eq, Show)
-enum Act { Publish, BrokerPublish, Dial, Cut, LoseSession, Crash, ToBroker, Refuse, ToClient, DoubleUp, DoubleDown }
+enum Act { Finish, FinishLast, Publish, BrokerPublish, Dial, Cut, LoseSession, Crash, ToBroker, Refuse, ToClient, DoubleUp, DoubleDown }
 
 /// Saves when the session asks for it.
 fn record(w: World, mut s: State) {
@@ -114,16 +123,18 @@ fn connect_of(w: World) -> skeyti.Connect {
     skeyti.Connect { client_id: "c", clean_session: w.clean, keep_alive: 0, version: if w.v5 { .V5 } else { .V311 } }
 }
 
+fn confirms(w: World) -> bool { w.confirm && w.broken != .ClientConfirmsEarly }
+
 /// The client process after a crash.
 fn reborn(w: World, disk: Vec<u8>) -> Option<skeyti.Session> {
     if disk.is_empty() { return new_client(w) }
     let connect = connect_of(w)
-    try { .Some(skeyti.Session.restore(skeyti.Options { connect: move connect, window: 2 }, disk)?) } catch { _ => .None }
+    try { .Some(skeyti.Session.restore(skeyti.Options { connect: move connect, window: 2, confirm: confirms(w) }, disk)?) } catch { _ => .None }
 }
 
 fn new_client(w: World) -> Option<skeyti.Session> {
     let connect = connect_of(w)
-    try { .Some(skeyti.Session.new(skeyti.Options { connect: move connect, window: 2 })?) } catch { _ => .None }
+    try { .Some(skeyti.Session.new(skeyti.Options { connect: move connect, window: 2, confirm: confirms(w) })?) } catch { _ => .None }
 }
 
 /// Moves what the client wants written onto the wire, and what it reports into the books.
@@ -157,8 +168,9 @@ fn pump(w: World, mut s: State) {
                 .Published { ticket, outcome } => {
                     for i in 0..s.tickets.len() { if s.tickets[i] == ticket { s.outcomes[i] = .Some(outcome) } }
                 },
-                .Received { message, .. } => {
+                .Received { message, receipt, .. } => {
                     let k = message.payload[0].to_u64()
+                    if w.confirm { s.hands.push((receipt, k)) }
                     s.received[k] = s.received[k] + 1
                 },
                 _ => (),
@@ -283,7 +295,7 @@ impl verify.Model<State, Act> for World {
                 has_session: false, next_id: 500, seen: [], out: [],
                 delivered: Vec.filled(ups, 0u8), completed: Vec.filled(downs, false),
             },
-            tickets: [], outcomes: Vec.filled(ups, Option.None), received: Vec.filled(downs, 0u8),
+            tickets: [], outcomes: Vec.filled(ups, Option.None), received: Vec.filled(downs, 0u8), hands: [], handled: Vec.filled(downs, 0u8),
             sent_down: 0, cuts: w.cuts, doubles: w.doubles, losses: w.losses, crashes: w.crashes, lost_session: false, unanswered: false, refused: false, refusals: w.refusals, flying: [],
         })
     }
@@ -293,6 +305,8 @@ impl verify.Model<State, Act> for World {
         if s.tickets.len() < w.up.len() { out.push(.Publish) }
         if s.broker.has_session && s.sent_down.to_u64() < w.down.len() { out.push(.BrokerPublish) }
         if s.crashes > 0 { out.push(.Crash) }
+        if !s.hands.is_empty() { out.push(.Finish) }
+        if s.hands.len() > 1 { out.push(.FinishLast) }
         if !s.linked {
             out.push(.Dial)
             if s.broker.has_session && s.losses > 0 { out.push(.LoseSession) }
@@ -312,6 +326,15 @@ impl verify.Model<State, Act> for World {
         let n = s.clone()
         if w.broken == .ClientSavesLate && s.to_broker.is_empty() { record(w, mut n) }
         match a {
+            .Finish | .FinishLast => {
+                let at = if a == .Finish { 0 } else { n.hands.len() - 1 }
+                let (receipt, k) = n.hands[at]
+                let rest: Vec<(Option<skeyti.Receipt>, u64)> = []
+                for i in 0..n.hands.len() { if i != at { rest.push(n.hands[i]) } }
+                n.hands = move rest
+                let counts = if receipt is .Some(r) { n.client.confirm(r) } else { true }
+                if counts { n.handled[k] = n.handled[k] + 1 }
+            },
             .Publish => {
                 let k = n.tickets.len()
                 let m = skeyti.Message { topic: "t", payload: [k.to_u8()], qos: w.up[k] }
@@ -348,6 +371,7 @@ impl verify.Model<State, Act> for World {
                 if n.linked && !n.client.is_online() { n.unanswered = true }
                 cut(mut n)
                 n.crashes = n.crashes - 1
+                n.hands.clear()
                 let .Some(next) = reborn(w, s.disk) else { return .None }
                 n.client = move next
             },
@@ -415,9 +439,15 @@ impl verify.Model<State, Act> for World {
             let got = s.received[k]
             let done = s.broker.completed[k]
             if w.down[k] == 1 && done && got == 0 { broken.push(verify.FailureId.invariant("at-least-once", .Custom("down"))) }
-            if w.down[k] == 2 && (got > 1 || (done && got == 0)) { broken.push(verify.FailureId.invariant("exactly-once", .Custom("down"))) }
+            if w.down[k] == 2 && ((got > 1 && (!w.confirm || s.crashes == w.crashes)) || (done && got == 0)) { broken.push(verify.FailureId.invariant("exactly-once", .Custom("down"))) }
         }
-        let quiet = s.linked && s.to_broker.is_empty() && s.to_client.is_empty()
+        if w.confirm {
+            for k in 0..s.handled.len() {
+                let twice = w.down[k] == 2 && s.handled[k] > 1
+                if twice || (s.broker.completed[k] && s.handled[k] == 0) { broken.push(verify.FailureId.invariant("handled", .Custom("down"))) }
+            }
+        }
+        let quiet = s.hands.is_empty() && s.linked && s.to_broker.is_empty() && s.to_client.is_empty()
         if quiet && (!s.client.is_online() || s.client.unfinished() > 0 || !s.broker.out.is_empty()) {
             broken.push(verify.FailureId.invariant("progress", .Custom("stuck")))
         }
@@ -544,4 +574,20 @@ test "model: a crash with a clean session" {
 test "model: saving after sending is caught, in both directions" {
     caught(World { up: [2], down: [], cuts: 0, crashes: 1, broken: .ClientSavesLate }, "exactly-once")
     caught(World { up: [], down: [2], cuts: 0, crashes: 1, broken: .ClientSavesLate }, "exactly-once")
+}
+
+test "model: the application confirms, in any order" {
+    explored(World { up: [], down: [1, 2], confirm: true }, "confirm").assert_proved()
+    explored(World { up: [], down: [2, 2], confirm: true, cuts: 1 }, "confirm, QoS 2").assert_proved()
+    explored(World { up: [], down: [1, 1], confirm: true, cuts: 1 }, "confirm, QoS 1").assert_proved()
+}
+
+test "model: the application confirms, and the process can end before it does" {
+    explored(World { up: [], down: [1, 2], confirm: true, cuts: 1, crashes: 1, losses: 0 }, "confirm, crash").assert_proved()
+    explored(World { up: [2], down: [2], confirm: true, cuts: 0, crashes: 1, v5: true }, "confirm, crash, v5").assert_proved()
+}
+
+test "model: without confirming, or with saving late, it is caught" {
+    caught(World { up: [], down: [1], confirm: true, broken: .ClientConfirmsEarly }, "handled")
+    caught(World { up: [], down: [2], confirm: true, cuts: 0, crashes: 1, broken: .ClientSavesLate }, "handled")
 }
