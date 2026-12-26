@@ -33,5 +33,6 @@ All milestones are done.
 26. **A session file that grows by changes.** Done: `journal.blood`, `Store.append`, `journal_tests.blood`, ADR 0023.
 27. **Subscribing again by itself.** Done: `Options.resubscribe`, `wishes.blood`, `resubscribe_tests.blood`, ADR 0024.
 28. **A Sparkplug host on several servers.** Done: `HostOptions.others`, `sparkplug_sites_tests.blood`, ADR 0025. Not yet tried with Mosquitto.
+29. **The showcase on releases.** Done: skeyti v0.2.0, kvisl v0.1.0 and leikari v0.1.0 by tag. Not yet run against Mosquitto.
 
 Out of scope: a broker.

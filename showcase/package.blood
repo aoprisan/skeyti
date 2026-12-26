@@ -4,9 +4,9 @@ Package {
     entry: "showcase.greenhouse.main"
     caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Scheduler]
     deps: [
-        Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", rev: "866d54ea90791b7f567b8ae71a606498ae0cf2a2" }, caps: [.Net, .Clock, .Random, .Fs] },
-        Dep { name: "kvisl", source: .Git { url: "https://github.com/aoprisan/kvisl", rev: "0bf487baf1951590547383ee9e34dfdd9fb33fa6" } },
-        Dep { name: "leikari", source: .Git { url: "https://github.com/aoprisan/leikari", rev: "fad82c5a6ab5513b4097524fb531c439645c237a" }, caps: [.Clock, .Random, .Scheduler] },
+        Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", tag: "v0.2.0" }, caps: [.Net, .Clock, .Random, .Fs] },
+        Dep { name: "kvisl", source: .Git { url: "https://github.com/aoprisan/kvisl", tag: "v0.1.0" } },
+        Dep { name: "leikari", source: .Git { url: "https://github.com/aoprisan/leikari", tag: "v0.1.0" }, caps: [.Clock, .Random, .Scheduler] },
     ]
     grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }]
 }

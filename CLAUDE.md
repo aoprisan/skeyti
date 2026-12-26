@@ -8,7 +8,7 @@ An MQTT 3.1.1 and MQTT 5 client for Blood.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`). GitHub runs both on every push, in dev and with `--release`
   (`.github/workflows/ci.yml`), with sanitizers, `just docs` and the interop runs but the one with mochi. `nightly.yml` runs `just deep`. A version bump changes both files.
-- `showcase/` is a workspace of its own that takes skeyti, kvisl and leikari from GitHub by commit (ADR 0019). `blood test` here does not run it: `just showcase` does.
+- `showcase/` is a workspace of its own that takes skeyti, kvisl and leikari from GitHub by release tag (ADR 0019). `blood test` here does not run it: `just showcase` does.
 - `just deep` runs the property and seeded tests on new input. A seed that fails there is a finding: repeat it with the same numbers.
 - No FFI and no `unsafe`.
 

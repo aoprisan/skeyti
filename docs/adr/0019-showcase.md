@@ -3,7 +3,7 @@
 **Decision.** `showcase/` is one program that uses skeyti, kvisl and leikari together, to see whether they fit.
 
 - **A workspace of its own.** In ours, a package may only grant what the root package has, so skeyti would have to declare `.Scheduler`, which it does not use. This also keeps the two others out of our lock file.
-- **All three come from GitHub**, by commit until there are releases. A path that leaves the workspace is refused. So the showcase tests what others get, and a change here reaches it only when the commit in its `package.blood` moves.
+- **All three come from GitHub**, by the tag of a release. A path that leaves the workspace is refused. So the showcase tests what others get, and a change here reaches it only with the next release, when the tag in its `package.blood` moves.
 - **The client has a thread of its own**, with a channel in each direction. No reading may block it, as it also keeps the connection alive: a reading that finds no room is counted.
 
 **What did not fit so well.**
