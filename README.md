@@ -10,7 +10,7 @@ The name: Icelandic for "message" or "telegram".
 
 ## Status
 
-Version 0.2, for Blood 0.0.23 only. Within the limits below it is meant to be complete and to stay up, and this is what is checked:
+Version 0.3, for Blood 0.0.23 only. Within the limits below it is meant to be complete and to stay up, and this is what is checked:
 
 - **On every push:** all tests in dev and release, also with the address and thread sanitizers; the tutorials, Mosquitto with cut
   connections and killed clients, TLS, SCRAM, and Sparkplug against another implementation.
@@ -178,7 +178,7 @@ Every program that depends on skeyti has to grant what the TLS package names, us
 
 ```blood
 caps: [.Net, .Clock, .Random, .Fs],
-deps: [Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", tag: "v0.2.0" }, caps: [.Net, .Clock, .Random, .Fs] }],
+deps: [Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", tag: "v0.3.0" }, caps: [.Net, .Clock, .Random, .Fs] }],
 grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }],
 ```
 
@@ -298,7 +298,7 @@ fn motors() -> Vec<skeyti.sparkplug.Metric> {
 The other side is a host application:
 
 ```blood
-fn control_room(move at: skeyti.Place) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, skeyti.Store } fails { skeyti.sparkplug.HostError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
+fn control_room(move at: skeyti.Place) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { skeyti.sparkplug.HostError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError } {
     let client = skeyti.ClientOptions { session: skeyti.Options { connect: skeyti.Connect { client_id: "control-room" } } }
     let h = skeyti.sparkplug.HostApp.new(move at, skeyti.sparkplug.HostOptions { id: "control-room", groups: ["plant"], client: move client })?
     errdefer { h.close() }

@@ -8,7 +8,7 @@ All milestones are done.
 4. **Model.** Done: `model_tests.blood` drives the real session. It found the problem in ADR 0004.
 5. **Connection.** Done: `client.blood`, ADR 0005, on the simulated network.
 6. **Interop.** Done: `just interop`, against Mosquitto on 127.0.0.1 only. Ask before contacting any public broker.
-7. **Release.** Done: `v0.1.0`, under the MIT licence, then `v0.2.0` with 24 to 26.
+7. **Release.** Done: `v0.1.0`, under the MIT licence, then `v0.2.0` with 24 to 26 and `v0.3.0` with 27 to 29.
 
 8. **Session on disk.** Done: `saved.blood`, `store.blood`, ADR 0006.
 9. **WebSocket transport.** Done: `websocket.blood`, ADR 0007.
@@ -32,7 +32,7 @@ All milestones are done.
 25. **Confirming.** Done: messages acknowledged when the program is done with them, `confirm_tests.blood`, ADR 0022.
 26. **A session file that grows by changes.** Done: `journal.blood`, `Store.append`, `journal_tests.blood`, ADR 0023.
 27. **Subscribing again by itself.** Done: `Options.resubscribe`, `wishes.blood`, `resubscribe_tests.blood`, ADR 0024.
-28. **A Sparkplug host on several servers.** Done: `HostOptions.others`, `sparkplug_sites_tests.blood`, ADR 0025. Not yet tried with Mosquitto.
-29. **The showcase on releases.** Done: skeyti v0.2.0, kvisl v0.1.0 and leikari v0.1.0 by tag. Not yet run against Mosquitto.
+28. **A Sparkplug host on several servers.** Done: `HostOptions.others`, `sparkplug_sites_tests.blood`, ADR 0025. `interop/sparkplug_sites.py` runs it on two Mosquittos.
+29. **The showcase on releases.** Done: skeyti v0.2.0, kvisl v0.1.0 and leikari v0.1.0 by tag.
 
 Out of scope: a broker.
