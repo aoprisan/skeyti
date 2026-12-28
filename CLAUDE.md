@@ -4,7 +4,7 @@ An MQTT 3.1.1 and MQTT 5 client for Blood.
 
 ## Toolchain
 
-- Blood is pinned to 0.0.23 in `workspace.blood` (the examples are a second package). It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
+- Blood is pinned to 0.0.25 in `workspace.blood` (the examples are a second package). It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`). GitHub runs both on every push, in dev and with `--release`
   (`.github/workflows/ci.yml`), with sanitizers, `just docs` and the interop runs but the one with mochi. `nightly.yml` runs `just deep`. A version bump changes both files.
@@ -71,7 +71,7 @@ An MQTT client: a pure codec, a pure session state machine, and a thin I/O shell
   its own `caps`. Hence the workspace of its own for `showcase/`.
 
 Those about types, `Option` and field defaults were retried on 0.0.23 and still hold. The ones about private methods
-and capabilities were not. The one about `errdefer` does not show with a plain `Channel`, on 0.0.22 or 0.0.23.
+and capabilities were not. None were retried on 0.0.25. The one about `errdefer` does not show with a plain `Channel`, on 0.0.22 or 0.0.23.
 
 - `@derive` is refused on a refined `type`, and `Show` is not taken over from the base type:
   `@derive(Show) pub type Small = u8 where self <= 2`. Write the `impl` by hand, as `packet.blood` does.
