@@ -5,8 +5,8 @@ Package {
     caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Scheduler]
     deps: [
         Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", tag: "v0.3.0" }, caps: [.Net, .Clock, .Random, .Fs] },
-        Dep { name: "kvisl", source: .Git { url: "https://github.com/aoprisan/kvisl", tag: "v0.1.0" } },
-        Dep { name: "leikari", source: .Git { url: "https://github.com/aoprisan/leikari", tag: "v0.1.0" }, caps: [.Clock, .Random, .Scheduler] },
+        Dep { name: "kvisl", source: .Git { url: "https://github.com/aoprisan/kvisl", rev: "e837be9d348c72e4d26043e42e91fb0449452a3b" } },
+        Dep { name: "leikari", source: .Git { url: "https://github.com/aoprisan/leikari", rev: "0802ae4b5a5cc574a9839717ba6a353f5ea5ba29" }, caps: [.Clock, .Random, .Scheduler] },
     ]
     grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }]
 }

@@ -10,7 +10,7 @@ The name: Icelandic for "message" or "telegram".
 
 ## Status
 
-Version 0.3, for Blood 0.0.25 only. Within the limits below it is meant to be complete and to stay up, and this is what is checked:
+Version 0.3, for Blood 0.0.26 only. Within the limits below it is meant to be complete and to stay up, and this is what is checked:
 
 - **On every push:** all tests in dev and release, also with the address and thread sanitizers; the tutorials, Mosquitto with cut
   connections and killed clients, TLS, SCRAM, and Sparkplug against another implementation.
@@ -360,7 +360,7 @@ Instead of `127.0.0.1:1883` both take a name, as `localhost:1883`, or `ws://127.
 session code against a reference broker, crashes of the client included. The decisions are in `docs/adr`.
 
 ```sh
-just setup     # install Blood 0.0.25
+just setup     # install Blood 0.0.26
 just ci        # check and test
 just bench     # what the pure layers cost for each message
 just docs      # does what the tutorials say; needs mosquitto, its clients, openssl 3 and python3
