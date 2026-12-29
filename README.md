@@ -178,7 +178,7 @@ Every program that depends on skeyti has to grant what the TLS package names, us
 
 ```blood
 caps: [.Net, .Clock, .Random, .Fs],
-deps: [Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", tag: "v0.3.0" }, caps: [.Net, .Clock, .Random, .Fs] }],
+deps: [Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", tag: "v0.3.1" }, caps: [.Net, .Clock, .Random, .Fs] }],
 grants: [Grant { via: ["skeyti", "tls"], caps: [.Fs] }],
 ```
 
