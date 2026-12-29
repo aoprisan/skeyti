@@ -2,9 +2,9 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0 a minor version may break something; it says so here.
 
-## Unreleased
+## 0.3.1 (2026-12-29)
 
-- For Blood 0.0.26. The library is the same.
+For Blood 0.0.26. The library is the same as in 0.3.0.
 
 ## 0.3.0 (2026-12-26)
 
