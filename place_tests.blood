@@ -95,18 +95,34 @@ test "what cannot be a name stops the client" {
     }
 }
 
+/// Runs `c` until the next dial that nobody will answer: its answer would take a year. A cut cable will not
+/// do, because since Blood 0.0.26 the simulated network says after a moment that the connection timed out.
+fn dial_into_a_hole(mut c: skeyti.Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, skeyti.Store } {
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 365 * 24 * 3600 * skeyti.SECOND })
+    while (std.sim.NetCtrl.next_delivery_ns() ?? 0) <= std.sys.Clock.now() + skeyti.SECOND {
+        assert c.next(MS / 10) is .None
+    }
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: MS })
+}
+
+/// Runs `c` until it dials. Its answer comes after `MS`.
+fn dial(mut c: skeyti.Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, skeyti.Store } {
+    while std.sim.NetCtrl.in_flight_count() == 0 { assert c.next(MS / 10) is .None }
+}
+
 test "one attempt goes through all addresses before it fails" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, skeyti.NoStore } {
-        // Nobody listens on the first, packets to the second vanish, and the third is well.
+        // Nobody listens on the first, nothing comes back from the second, and the third is well.
         let hole = Server.start_on(machine(3)?)?
         let v = Server.start_on(machine(4)?)?
         // Only a connection that takes a moment can get lost on the way.
         std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: MS })
-        std.sim.Env.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.of(0x7F000003, PORT))
         std.sys.DnsTable.set("broker", ["127.0.0.2", "127.0.0.3", "127.0.0.4"])
         let c = named_client("broker")?
         errdefer { let _ = c.close() }
         let start = std.sys.Clock.now()
+        dial(mut c)
+        dial_into_a_hole(mut c)
         assert run(mut c, mut v, 10 * skeyti.SECOND) == .Some(.Connected(false))
         assert std.sys.Clock.now() - start >= 2000 * MS
         assert c.connects() == 1
@@ -115,9 +131,12 @@ test "one attempt goes through all addresses before it fails" {
         assert c.next(10 * skeyti.SECOND) == .Some(.Disconnected(.ServerClosed))
         std.sys.DnsTable.set("broker", ["127.0.0.3", "127.0.0.2"])
         let again = std.sys.Clock.now()
+        dial_into_a_hole(mut c)
         assert c.next(10 * skeyti.SECOND) is .Some(.Disconnected(.Network(_)))
         assert std.sys.Clock.now() - again >= 2000 * MS
         std.sys.DnsTable.set("broker", ["127.0.0.2", "127.0.0.3"])
+        dial(mut c)
+        dial_into_a_hole(mut c)
         assert c.next(10 * skeyti.SECOND) == .Some(.Disconnected(.NoReply))
         let _ = c.close()
         hole.stop()

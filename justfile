@@ -4,8 +4,8 @@ default: ci
 
 # Install the pinned compiler
 setup:
-    curl -fsSLo /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh
-    sh /tmp/blood-install.sh --version 0.0.25
+    curl -fsSLo /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh
+    sh /tmp/blood-install.sh --version 0.0.26
 
 check:
     blood check
