@@ -190,6 +190,7 @@ priv fn told(e: tls.Error) -> TlsError {
         } },
         .Alert { code, .. } => if code == PROTOCOL_VERSION { .OldVersion } else { .Refused { alert: code } },
         .Protocol { rule, .. } => if rule == .VersionDowngrade { .OldVersion } else { .Broken { alert: rule.alert().code() } },
-        .Truncated { .. } | .Io { .. } => .Broken { alert: 0 },
+        // Only a layer of `tls.Tls` says `Disabled`, and we use none.
+        .Truncated { .. } | .Io { .. } | .Disabled => .Broken { alert: 0 },
     }
 }
