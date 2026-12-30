@@ -4,7 +4,7 @@ An MQTT 3.1.1 and MQTT 5 client for Blood.
 
 ## Toolchain
 
-- Blood is pinned to 0.0.26 in `workspace.blood` (the examples are a second package). It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
+- Blood is pinned to 0.0.27 in `workspace.blood` (the examples are a second package). It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`). GitHub runs both on every push, in dev and with `--release`
   (`.github/workflows/ci.yml`), with sanitizers, `just docs` and the interop runs but the one with mochi. `nightly.yml` runs `just deep`. A version bump changes both files.
@@ -89,7 +89,7 @@ and capabilities were not. None were retried on 0.0.25. The one about `errdefer`
 - In this workspace a capability is checked where a layer is provided. In a package fetched from Git it is checked where the
   layer is defined, so `FileStore` needs `.Fs` in our `caps`, and `blood check` here does not show it when that is missing.
   The dependency `tls` needs it as well, for `TrustStore.system`, and so every program that uses skeyti has to grant it
-  (`Grant { via: ["skeyti", "tls"], caps: [.Fs] }`).
+  (`Grant { source: .Blood, via: ["skeyti", "tls"], caps: [.Fs] }`).
 - A package that is used from outside has to be granted the capability of every `needs` in it, called or not: without `.Random`
   an outside program is refused for `Scram.new`. The examples grant what an outside program has to.
 - `Vec<u16>` has `contains`, a `Vec` of a refined type does not: no `Eq` is taken over from the base type.
