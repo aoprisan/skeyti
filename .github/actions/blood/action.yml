@@ -7,7 +7,7 @@ runs:
     - shell: bash
       env:
         # Keep the version the same as `toolchain` in workspace.blood, and change the checksum with it.
-        BLOOD_VERSION: 0.0.27
+        BLOOD_VERSION: 0.0.28
         INSTALLER_SHA256: 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
       run: |
         grep -q "toolchain: \"$BLOOD_VERSION\"" workspace.blood
