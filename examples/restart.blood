@@ -19,12 +19,22 @@ fn logged(log: str, word: str) -> Vec<u64> {
     found
 }
 
+/// `log` without a line that a kill cut off: Linux can end a write early where a page of the file ends. What
+/// such a line would have said is not known to have happened, and the next line must not be glued to it.
+fn whole_lines(log: str) -> str {
+    let end = log.len()
+    while end > 0 && std.bytes.of_str(log)[end - 1] != 10 { end = end - 1 }
+    log[0..end].clone()
+}
+
 fn go_on(to: examples.Target, count: u64, dir: str, confirm: bool) -> u8
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.TlsRoots, skeyti.Store }
     fails { skeyti.TlsError, skeyti.EncodeError, skeyti.RestoreError, std.sys.IoError, std.os.Errno }
 {
     let path = "$dir/log"
-    let before = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path) ?? "" } else { "" }
+    let found = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path) ?? "" } else { "" }
+    let before = whole_lines(found)
+    if before.len() < found.len() { std.sys.Fs.write(path, std.bytes.of_str(before))? }
     let log = std.sys.Fs.open(path, .Append)?
     defer std.sys.Fs.close_quiet(move log)
     // A number that was tried may or may not have been saved, so the next run goes on after it.
