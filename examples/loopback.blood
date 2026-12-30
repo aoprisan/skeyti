@@ -51,7 +51,8 @@ fn check(to: examples.Target, count: u64) -> u8
     let drops: u64 = 0
     let ready = false
     // Logins repeated on a live connection, asked for and done.
-    let renewals: u64 = 0
+    // A cut can end a renewal, too. Then the next connection tries it again.
+    let renewing = false
     let renewed: u64 = 0
     let end = std.sys.Clock.now() + 60 * skeyti.SECOND
     while std.sys.Clock.now() < end && !c.is_stopped() && (sent < count || c.unfinished() > 0 || missing > 0) {
@@ -63,9 +64,8 @@ fn check(to: examples.Target, count: u64) -> u8
             if !ok { break }
             sent = sent + 1
         }
-        if auth.is_some() && ready && sent >= (renewals + 1) * 100 {
-            renewals = renewals + 1
-            try { c.reauthenticate()? } catch { _ => () }
+        if auth.is_some() && ready && !renewing && sent >= (renewed + 1) * 100 {
+            renewing = try { c.reauthenticate()?; true } catch { _ => false }
         }
         match move c.next(skeyti.SECOND / 10) {
             .Some(.Connected(_)) => if !ready {
@@ -76,8 +76,14 @@ fn check(to: examples.Target, count: u64) -> u8
                 } catch { _ => () }
             },
             .Some(.Subscribed { .. }) => { ready = true },
-            .Some(.Reauthenticated(_)) => { renewed = renewed + 1 },
-            .Some(.Disconnected(_)) => { drops = drops + 1 },
+            .Some(.Reauthenticated(_)) => {
+                renewing = false
+                renewed = renewed + 1
+            },
+            .Some(.Disconnected(_)) => {
+                renewing = false
+                drops = drops + 1
+            },
             .Some(.Published { ticket, outcome }) => if outcome is .Acknowledged { acknowledged = acknowledged + 1 } else {
                 unknown = unknown + 1
                 for n in 0..tickets.len() {
@@ -105,7 +111,7 @@ fn check(to: examples.Target, count: u64) -> u8
     for n in 0..count { if n % 2 == 1 && received[n] > 1 { twice = twice + 1 } }
     let _ = c.close()
     examples.say("loopback: $count sent, $acknowledged acknowledged, $unknown unknown, $missing missing, $twice at QoS 2 received twice, $drops connections lost")
-    if auth.is_some() { examples.say("loopback: $renewed of $renewals logins renewed") }
+    if auth.is_some() { examples.say("loopback: $renewed of ${count / 100} logins renewed") }
     if auth.is_some() && renewed == 0 { return 1 }
     // A cut between CONNECT and CONNACK makes a QoS 2 outcome Unknown (ADR 0004). Such a message may never
     // have left this machine, so it need not come back. If it does, once is still the limit.
