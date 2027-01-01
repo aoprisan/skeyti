@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0 a minor version may break something; it says so here.
 
+## 0.3.4 (2027-01-01)
+
+For Blood 0.0.30, which refuses 0.3.3: two comparisons in the Sparkplug host had to be written in another way. They do the same as before.
+
 ## 0.3.3 (2026-12-30)
 
 For Blood 0.0.28. The library is the same as in 0.3.2.
