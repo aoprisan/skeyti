@@ -4,7 +4,7 @@ Package {
     entry: "showcase.greenhouse.main"
     caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Scheduler]
     deps: [
-        Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", rev: "d2e74af00c662b1434ea443e32685b8f1f7752f4" }, caps: [.Net, .Clock, .Random, .Fs] },
+        Dep { name: "skeyti", source: .Git { url: "https://github.com/aoprisan/skeyti", rev: "65bc03ca71a325b48d6749cd8151e98dc50d7987" }, caps: [.Net, .Clock, .Random, .Fs] },
         Dep { name: "kvisl", source: .Git { url: "https://github.com/aoprisan/kvisl", rev: "d255fe4b4ae46679bf478eb4d4b15578fb628287" } },
         Dep { name: "leikari", source: .Git { url: "https://github.com/aoprisan/leikari", rev: "5d80b83bcd672897ae18788ee158a9273da5300e" }, caps: [.Clock, .Random, .Scheduler] },
     ]

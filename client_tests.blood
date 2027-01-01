@@ -19,9 +19,9 @@ enum Manner {
 
 /// A server that keeps one session. It counts what it delivers, by the number in the payload.
 struct Server {
-    /// Raw descriptors, so that a failing test does not have to give them back.
-    listener: i32,
-    conn: Option<i32>,
+    /// The numbers of descriptors and not the descriptors, so that a failing test does not have to give them back.
+    listener: Option<u32>,
+    conn: Option<u32>,
     manner: Manner,
     decoder: skeyti.Decoder,
     out: std.bytes.Bytes,
@@ -72,15 +72,25 @@ fn Server.start_on(at: std.sys.SocketAddr) -> Server needs { std.sys.Net } fails
     let listener = std.sys.Net.listen(at, std.sys.ListenOptions {})?
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     Server {
-        listener: std.os.into_raw(move listener), conn: .None, manner: .Normal, decoder: skeyti.Decoder.new(100000), out: std.bytes.Bytes.new(),
+        listener: id_of(move listener), conn: .None, manner: .Normal, decoder: skeyti.Decoder.new(100000), out: std.bytes.Bytes.new(),
         has_session: false, seen: [], delivered: Map.new(), dials: 0, goodbyes: 0, acks: 0, pings: 0,
         web: false, denial: .None, upgraded: false, raw: [], framed: std.bytes.Bytes.new(), closes: 0,
         v5: false, said: [], flying: [], most: 0, listens: false, heard: [], wills: [], heard_before: [], subscribes: 0, farewells: [], peer: [], logins: 0, entering: [],
     }
 }
 
+/// The number of a descriptor of the simulated network, which is the only one here.
+fn id_of(move fd: std.os.Fd) -> Option<u32> {
+    let id = fd.borrow().virtual_id()
+    let _ = std.os.into_raw(move fd)
+    id
+}
+
+/// Closes what has the number `id`. Since Blood 0.0.29 only who has `std.os.Libc` may make a descriptor out of any number.
+fn close(id: u32) needs { std.sys.Net } { if std.os.Fd.virtual(id) is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+
 fn Server.hang_up(mut v: Server) needs { std.sys.Net } {
-    if v.conn is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    if v.conn is .Some(id) { close(id) }
     v.conn = .None
     v.out.clear()
     v.upgraded = false
@@ -100,7 +110,7 @@ fn Server.speak5(mut v: Server, move said: Vec<skeyti.Property>) {
 
 fn Server.stop(move v: Server) needs { std.sys.Net } {
     v.hang_up()
-    std.sys.Net.close_quiet(std.os.from_raw(v.listener))
+    if v.listener is .Some(id) { close(id) }
 }
 
 fn Server.say(mut v: Server, p: skeyti.Packet) { v.out.push_bytes(if v.v5 { wire5(p) } else { wire(p) }) }
@@ -216,25 +226,25 @@ fn Server.land(mut v: Server, id: skeyti.PacketId) {
     v.flying.retain { x => x != n }
 }
 
-/// The next connection waiting on the raw listener `raw`, which stays open.
-fn accept_on(raw: i32) -> Option<i32> needs { std.sys.Net } {
-    let l = std.os.from_raw(raw)
-    let got: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(l)?)) } catch { _ => .None }
+/// The next connection waiting on the listener `id`, which stays open.
+fn accept_on(id: u32) -> Option<u32> needs { std.sys.Net } {
+    let .Some(l) = std.os.Fd.virtual(id) else { return .None }
+    let got: Option<u32> = try { id_of(std.sys.Net.accept_nonblocking(l)?) } catch { _ => .None }
     let _ = std.os.into_raw(move l)
     got
 }
 
 /// Reads once. `false` when the connection is gone.
-fn read_on(raw: i32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
-    let fd = std.os.from_raw(raw)
+fn read_on(id: u32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let .Some(fd) = std.os.Fd.virtual(id) else { return false }
     let alive = try { std.sys.Net.recv_upto(fd, mut into, 4096)? > 0 } catch { e => e.kind == .WouldBlock }
     let _ = std.os.into_raw(move fd)
     alive
 }
 
 /// Writes once and answers how much went out, or `None` when the connection is gone.
-fn write_on(raw: i32, out: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
-    let fd = std.os.from_raw(raw)
+fn write_on(id: u32, out: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    let .Some(fd) = std.os.Fd.virtual(id) else { return .None }
     let sent: Option<u64> = try { .Some(std.sys.Net.send_from(fd, out, 0)?) } catch { e => if e.kind == .WouldBlock { .Some(0) } else { .None } }
     let _ = std.os.into_raw(move fd)
     sent
@@ -285,10 +295,11 @@ fn Server.serve(mut v: Server) needs { std.sys.Net } {
 
 /// `serve`, through the TLS of `guard` if there is one.
 fn Server.serve_by(mut v: Server, mut guard: Vec<Guard>) needs { std.sys.Net } {
-    if accept_on(v.listener) is .Some(raw) {
+    let came: Option<u32> = match v.listener { .Some(id) => accept_on(id), .None => .None }
+    if came is .Some(id) {
         v.hang_up()
         v.dials = v.dials + 1
-        v.conn = .Some(raw)
+        v.conn = .Some(id)
         if !guard.is_empty() { guard[0].meet() }
     }
     let .Some(raw) = v.conn else { return }
@@ -572,8 +583,8 @@ test "waits double up to the limit, whether the port is closed or the server han
             let c = client(true)?
             errdefer { let _ = c.close() }
             if closed {
-                std.sys.Net.close_quiet(std.os.from_raw(v.listener))
-                v.listener = -1
+                if v.listener is .Some(id) { close(id) }
+                v.listener = .None
             }
             let last: Option<u64> = .None
             for wait in [0u64, 100, 200, 400, 800, 1600, 1600] {

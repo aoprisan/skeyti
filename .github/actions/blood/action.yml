@@ -7,8 +7,8 @@ runs:
     - shell: bash
       env:
         # Keep the version the same as `toolchain` in workspace.blood, and change the checksum with it.
-        BLOOD_VERSION: 0.0.28
-        INSTALLER_SHA256: 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
+        BLOOD_VERSION: 0.0.30
+        INSTALLER_SHA256: aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e
       run: |
         grep -q "toolchain: \"$BLOOD_VERSION\"" workspace.blood
         curl -fsSL --retry 6 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"

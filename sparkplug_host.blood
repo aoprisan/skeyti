@@ -874,11 +874,11 @@ priv fn HostApp.handle(mut h: HostApp, i: u64, move e: skeyti.Event) needs { std
             h.links[i].asked = try { .Some(h.links[i].client.subscribe(filters)?) } catch { _ => .None }
             if h.links[i].asked.is_none() { h.plant.events.push(.CannotListen { server }) }
         },
-        .Subscribed { ticket, grants } => if h.links[i].asked == .Some(ticket) {
+        .Subscribed { ticket, grants } => if h.links[i].asked is .Some(wanted) && wanted == ticket {
             let refused = grants.find_index { g => !(g is .Granted(_)) }
             if refused.is_none() { h.announce(i) } else { h.plant.events.push(.CannotListen { server }) }
         },
-        .Published { ticket, outcome } => if h.links[i].birth == .Some(ticket) {
+        .Published { ticket, outcome } => if h.links[i].birth is .Some(born) && born == ticket {
             h.links[i].birth = .None
             match outcome {
                 .Acknowledged => if !h.links[i].online {
